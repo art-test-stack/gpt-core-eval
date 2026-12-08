@@ -424,7 +424,8 @@ def common_prefix_length(prepared):
 # Fingerprinted on-disk cache of prepared records
 # -----------------------------------------------------------------------------
 
-def fingerprint(bundle_dir, task_meta, cap, tokenizer_fp, max_seq_len, clamp_crop=False):
+def fingerprint(bundle_dir, task_meta, cap, tokenizer_fp, max_seq_len, clamp_crop=False,
+                dataset_revision=None, dataset_config=None):
     parts = {
         "bundle": bundle_sha256(bundle_dir),
         "data_sha256": data_file_sha256(bundle_dir, task_meta),
@@ -438,6 +439,11 @@ def fingerprint(bundle_dir, task_meta, cap, tokenizer_fp, max_seq_len, clamp_cro
         "fewshot_seed_offset": FEWSHOT_SEED_OFFSET,
         "prepare_version": PREPARE_VERSION,
     }
+    # Pin the versioned HF dataset (revision + config) when the task data is
+    # sourced from it, so prepared caches never mix dataset revisions.
+    if dataset_revision is not None:
+        parts["dataset_revision"] = dataset_revision
+        parts["dataset_config"] = dataset_config
     blob = json.dumps(parts, sort_keys=True, default=str).encode()
     return hashlib.sha256(blob).hexdigest()
 

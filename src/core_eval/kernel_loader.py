@@ -31,6 +31,29 @@ import torch
 FA3_KERNEL_REPO = "core-eval-shared-fa3"
 FLASH_REV = "0816ef12f424c6ec94b057a72c275b14f6e6edb2"  # Dao-AILab/flash-attention port
 KERNEL_VARIANT = "torch211-cxx11-cu128-x86_64-linux"
+# Immutable revision of the HF Kernels artifact. None until the artifact is
+# published; at publish time this is set to the artifact repo's commit sha and
+# every load is verified against it (see verify_kernel_revision), so a mutated
+# or retagged artifact is rejected instead of silently loaded.
+KERNEL_ARTIFACT_REVISION = None
+
+
+def verify_kernel_revision(repo=FA3_KERNEL_REPO, revision=None):
+    """Resolve `repo`@`revision` on the Hub and return the commit sha; raise if
+    it does not match the pinned revision (immutable-revision loading)."""
+    if revision is None:
+        revision = KERNEL_ARTIFACT_REVISION
+    if revision is None:
+        raise RuntimeError(
+            f"no pinned artifact revision for {repo!r}: set KERNEL_ARTIFACT_REVISION to the "
+            "published commit sha before loading the HF Kernels artifact")
+    from huggingface_hub import model_info
+    info = model_info(repo, revision=revision)
+    sha = getattr(info, "sha", None) or revision
+    if sha != revision:
+        raise RuntimeError(
+            f"kernel artifact {repo}@{revision} resolved to {sha}: pinned revision mismatch")
+    return sha
 
 
 def hopper_ready(device=None):
@@ -42,16 +65,23 @@ def hopper_ready(device=None):
     return major >= 9
 
 
-def load_fa3_varlen(device=None):
+def load_fa3_varlen(device=None, revision=None):
     """Return a callable ``forward(q, k, v, cu_q, cu_k, max_q, max_k, ...)`` for
     gathered variable-length FA3 on Hopper, or raise RuntimeError with the
-    fallback reason."""
+    fallback reason. The precompiled HF Kernels artifact is loaded at the
+    pinned immutable revision (KERNEL_ARTIFACT_REVISION, verified via
+    verify_kernel_revision) when set."""
     if not hopper_ready(device):
         raise RuntimeError("fa3 varlen kernel requires a Hopper (sm90+) CUDA device")
+    revision = revision if revision is not None else KERNEL_ARTIFACT_REVISION
     # 1) precompiled revision-pinned HF Kernels artifact (preferred when present)
     try:
         from kernels import get_kernel
-        kernel = get_kernel(FA3_KERNEL_REPO)
+        if revision is not None:
+            verify_kernel_revision(FA3_KERNEL_REPO, revision)
+            kernel = get_kernel(FA3_KERNEL_REPO, revision=revision)
+        else:
+            kernel = get_kernel(FA3_KERNEL_REPO)
         return kernel.forward  # packaged pybind extension
     except Exception:
         pass
@@ -88,6 +118,7 @@ def capability_report(device=None):
     """Structured report of which kernel paths are usable here (for benchmarks)."""
     rep = {"cuda": torch.cuda.is_available(), "hopper": hopper_ready(device),
            "fa3_varlen": None, "fa4_masked": None, "kernels_artifact": FA3_KERNEL_REPO,
+           "kernels_artifact_revision": KERNEL_ARTIFACT_REVISION,
            "flash_rev": FLASH_REV, "variant": KERNEL_VARIANT}
     for key, loader in (("fa3_varlen", load_fa3_varlen), ("fa4_masked", load_fa4_masked)):
         try:

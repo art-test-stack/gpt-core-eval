@@ -27,18 +27,29 @@ from .strategies import (LayoutStats, TaskTimer, aggregate, centered_result,
                          evaluate_task_reference, plan_batches_for, reduce_correct_total,
                          score_batch_selected, score_batch_single_token, shard_indices)
 
-STRATEGIES = ("reference", "batched", "selected", "single_token")
+STRATEGIES = ("reference", "batched", "selected", "single_token", "packed")
 
 
 class CoreEvaluator:
     def __init__(self, data_dir, cache_dir=None, strategy="reference",
                  max_questions=None, token_budget=None, padded_width=None,
                  max_example_len=None, clamp_crop=False, max_rows=None,
-                 bundle_url=None):
+                 bundle_url=None, dataset_dir=None, dataset_config=None,
+                 backend="torch", strict=False, task_labels=None):
         self.data_dir = os.fspath(data_dir)
         self.bundle_dir = ensure_bundle(self.data_dir,
                                         url=bundle_url or "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip")
         self.cache = PreparedCache(cache_dir) if cache_dir else None
+        # Optional versioned HF dataset of tokenizer-independent preprocessing
+        # (core_eval.dataset). When set, task data is loaded from the dataset
+        # (Rust CETX blob on warm hits) and the dataset revision + config are
+        # pinned into the prepared-cache fingerprint.
+        self.dataset_dir = os.fspath(dataset_dir) if dataset_dir else None
+        self.dataset_config = dataset_config
+        self.dataset_revision = None
+        if self.dataset_dir:
+            from .dataset import dataset_revision as _ds_rev
+            self.dataset_revision = _ds_rev(self.dataset_dir)
         if strategy not in STRATEGIES:
             raise ValueError(f"strategy must be one of {STRATEGIES}")
         self.strategy = strategy
@@ -48,6 +59,11 @@ class CoreEvaluator:
         self.max_example_len = max_example_len
         self.clamp_crop = clamp_crop
         self.max_rows = max_rows  # hard cap on input rows per forward (incl. expanded choices)
+        # packed strategy: attention backend for the packed shared-prefix forward
+        # (hopper.BACKENDS); strict=True rejects unexpected fallbacks (raises).
+        self.backend = backend
+        self.strict = strict
+        self.task_labels = set(task_labels) if task_labels else None
 
     def evaluate(self, adapter, tokenizer, device, max_per_task=-1, tokenizer_fp="unknown",
                  rank=0, world_size=1):
@@ -63,6 +79,8 @@ class CoreEvaluator:
         max_seq_len = getattr(adapter, "max_seq_len", None)
 
         tasks = load_tasks(self.bundle_dir)
+        if self.task_labels is not None:
+            tasks = [t for t in tasks if task_meta_of(t)["label"] in self.task_labels]
         baselines = load_random_baselines(self.bundle_dir)
 
         prep_cold_s = 0.0
@@ -77,18 +95,36 @@ class CoreEvaluator:
                 label = meta["label"]
                 data, full_len = load_task_data(self.bundle_dir, meta, max_per_task)
 
+                ds_rows = None
+                if self.dataset_dir:
+                    # versioned dataset path: rows carry the stock cap/shuffle/
+                    # few-shot/render already; only tokenization remains here
+                    from .dataset import load_dataset_rows, meta_from_row
+                    ds_rows = load_dataset_rows(self.dataset_dir, self.dataset_config,
+                                                task_label=label)
+                    data = ds_rows
+                    full_len = len(ds_rows)
+                    meta = meta_from_row(ds_rows[0]) if ds_rows else meta
+
                 fp = None
                 prepared = None
                 if self.cache is not None:
                     fp = fingerprint(self.bundle_dir, meta, max_per_task,
-                                     tokenizer_fp, max_seq_len, self.clamp_crop)
+                                     tokenizer_fp, max_seq_len, self.clamp_crop,
+                                     dataset_revision=self.dataset_revision,
+                                     dataset_config=self.dataset_config)
                     t0 = time.perf_counter()
                     prepared = self.cache.load(fp)
                     prep_warm_s += time.perf_counter() - t0
                 if prepared is None:
                     t0 = time.perf_counter()
-                    prepared = prepare_task(tokenizer, data, meta, max_seq_len,
-                                            clamp_crop=self.clamp_crop, track_crop=True)
+                    if ds_rows is not None:
+                        from .dataset import prepare_from_rows
+                        prepared = prepare_from_rows(tokenizer, ds_rows, max_seq_len,
+                                                     clamp_crop=self.clamp_crop, track_crop=True)
+                    else:
+                        prepared = prepare_task(tokenizer, data, meta, max_seq_len,
+                                                clamp_crop=self.clamp_crop, track_crop=True)
                     prep_cold_s += time.perf_counter() - t0
                     if self.cache is not None:
                         self.cache.save(fp, meta["task_type"], prepared)
@@ -122,6 +158,9 @@ class CoreEvaluator:
                     _, details = self._evaluate_selected(
                         adapter, shard, pad_token_id, device, single_token=False,
                         stats=layout_stats)
+                elif self.strategy == "packed":
+                    _, details = self._evaluate_packed(
+                        adapter, shard, pad_token_id, device, stats=layout_stats)
                 else:
                     _, details = self._evaluate_selected(
                         adapter, shard, pad_token_id, device, single_token=True,
@@ -157,7 +196,43 @@ class CoreEvaluator:
         results["core/rank"] = rank
         results["core/world_size"] = world_size
         results["core/executed_layout"] = layout_stats.as_dict()
+        if self.dataset_dir:
+            results["core/dataset"] = {"dir": self.dataset_dir,
+                                       "config": self.dataset_config,
+                                       "revision": self.dataset_revision}
+        if self.strategy == "packed":
+            from . import hopper
+            results["core/backend"] = self.backend
+            results["core/strict"] = self.strict
+            results["core/dispatch_log_tail"] = list(hopper.DISPATCH_LOG)[-16:]
         return results
+
+    def _evaluate_packed(self, adapter, prepared_list, pad_token_id, device, stats=None):
+        """Packed shared-prefix strategy through the public evaluator: plan batches
+        bounded by token_budget (default: max_seq_len * max_rows when both are set,
+        which bounds the packed input width on laptop runs), build the packed layout
+        per batch and score it with the configured attention backend."""
+        from . import hopper
+
+        token_budget = self.token_budget
+        if token_budget is None and self.max_rows and getattr(adapter, "max_seq_len", None):
+            token_budget = adapter.max_seq_len * self.max_rows  # bound packed width
+        batches = plan_batches_for(prepared_list, token_budget=token_budget,
+                                   padded_width=self.padded_width)
+        correct = torch.zeros(len(prepared_list), dtype=torch.float32)
+        details = []
+        for batch_indices in batches:
+            batch = [prepared_list[i] for i in batch_indices]
+            layout = hopper.build_layout(batch)
+            if stats is not None:
+                stats.add(1, layout.width, layout.width)
+            results = hopper.score_packed_hf(adapter, batch, layout, pad_token_id, device,
+                                             backend=self.backend, strict=self.strict)
+            for qi, res in zip(batch_indices, results):
+                correct[qi] = float(res["correct"])
+                details.append({"idx": prepared_list[qi].idx, **res})
+        accuracy = correct.mean().item() if len(correct) else 0.0
+        return accuracy, details
 
     def _evaluate_selected(self, adapter, prepared_list, pad_token_id, device, single_token,
                            stats=None):

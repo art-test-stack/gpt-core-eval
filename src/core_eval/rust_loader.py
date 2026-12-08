@@ -28,3 +28,11 @@ def load_blob(path):
     if _rust is None:
         raise RuntimeError("Rust dataloader not built (run benchmarks/build_dataloader.sh)")
     return _rust.load_blob(os.fspath(path))
+
+
+def load_text_blob(path):
+    """Load a CETX v1 dataset text blob via the Rust extension (core_eval.dataset).
+    Returns a list of row dicts (task_label, task_type, ..., options)."""
+    if _rust is None:
+        raise RuntimeError("Rust dataloader not built (run benchmarks/build_dataloader.sh)")
+    return _rust.load_text_blob(os.fspath(path))

@@ -86,14 +86,15 @@ Prepared token IDs, offsets, score spans and labels are cached per
 src/core_eval/
 ├── __init__.py     # public API
 ├── data.py         # bundle download/verify, stock-order render/tokenize/crop, fingerprinted cache
-├── model.py        # GPTLabAdapter / HFAdapter / HFTokenizerAdapter, inference-mode context
+├── dataset.py      # versioned HF dataset of tokenizer-independent preprocessing (cap16/cap500/full)
+├── model.py        # HFAdapter / HFTokenizerAdapter, inference-mode context
 ├── strategies.py   # reference, multi-question batching, selected-position head, single-token
 ├── evaluator.py    # CoreEvaluator entry point (stock-shaped results) + step-1 workload measure
-├── hopper.py       # shared-prefix layout + attention backends (torch oracle, fa3_varlen, paged_fa3, fa4_masked, prefill)
-├── scoring.py      # dedicated output-scoring kernels (fused candidate scorer, streaming LSE)
-├── rust_loader.py  # guarded loader for the optional Rust prepared-cache loader
-├── kernel_loader.py # guarded loader for the optional precompiled Hopper kernel
-└── kernels/        # CUDA sources + build/packaging for the shared-prefix FA3 kernel (SM90a)
+├── hopper.py       # shared-prefix layout + attention backends (torch oracle, fa3_varlen, paged_fa3, fa4_masked, prefill + batched suffix)
+├── scoring.py      # output-scoring modes: PyTorch reference + optional forward-only CUDA kernel
+├── rust_loader.py  # guarded loader for the optional Rust loader (CEPB prepared cache + CETX dataset blobs)
+├── kernel_loader.py # guarded loader for the optional precompiled Hopper kernel (pinned revision)
+└── kernels/        # CUDA sources + build/packaging (shared-prefix FA3 SM90a; forward-only output scorer)
 benchmarks/         # runnable benchmark entry points (see below)
 tests/              # dependency-free unit tests (python -m pytest tests/)
 results/            # measured JSON reports + README with the numbers
@@ -114,13 +115,18 @@ fixed padded width to bound shapes:
 PY=/path/to/python   # e.g. GPT-Lab's .venv/bin/python on the author's machine
 bash benchmarks/build_dataloader.sh $PY          # optional Rust prepared-cache loader
 $PY benchmarks/step1_workload.py --model hf-nano --device mps --cap 16            # -> .tmp/codex/benchmarks/m2/
+$PY benchmarks/step1_dataset.py  --device cpu --tasks 4                            # HF dataset: build, parity, warm loads, redistribution
 $PY benchmarks/step2_dataloading.py --model hf-nano --device mps --cap 16 --clamp-crop   # Rust vs Python, sync vs overlap
+$PY benchmarks/step2_dataloading_audit.py --model hf-nano --device mps --cap 16 --clamp-crop  # overlap attribution (cold vs warm, components)
 $PY benchmarks/step2_batching.py --model hf-nano --device mps --cap 16 --clamp-crop --padded-width 258
 $PY benchmarks/step3_head.py     --model hf-nano --device mps --cap 16 --clamp-crop --padded-width 258
-$PY benchmarks/step3_scoring_kernel.py --model hf-nano --device mps --cap 16 --clamp-crop  # output-scoring kernel arms
-$PY benchmarks/step4_hopper.py   --model hf-nano --device mps --cap 16 --clamp-crop --budget 1032
+$PY benchmarks/step3_scoring_kernel.py --model hf-nano --device mps --cap 16 --clamp-crop  # output-scoring arms (--backend auto|torch|cuda)
+$PY benchmarks/step4_hopper.py   --model hf-nano --device mps --cap 16 --clamp-crop --budget 1032  # incl. batched suffix scoring
+$PY benchmarks/step4_strict.py   --model hf-nano --device mps --cap 16 --clamp-crop --tasks 3  # strict dispatch through the public evaluator
 $PY benchmarks/step5_verify.py   --model hf-nano --device mps --cap 16 --clamp-crop
 $PY benchmarks/parity_stock.py   --model hf-nano --device mps --cap 16 --clamp-crop --skip-full
+# Hopper only (needs nvcc + CUDA torch): build the forward-only output-scoring kernel
+$PY -m core_eval.kernels.build_output --install    # then step3_scoring_kernel.py --backend cuda
 # no --out: local runs write to .tmp/codex/benchmarks/m2/ (never committed); on Hopper
 # (CUDA device) the default is results/ for committed verified summaries
 ```
@@ -135,6 +141,25 @@ a native GPT-Lab model there.
 
 See `results/README.md` for the measured numbers on Apple M2 Pro (MPS) and the list of
 Hopper measurements still pending.
+
+## Versioned HF dataset (`core_eval.dataset`)
+
+`build_hf_dataset(bundle_dir, out_dir)` freezes all tokenizer-independent CORE
+preprocessing into a versioned HF dataset layout (`README.md` card + `manifest.json`
+with per-config sha256 revisions + parquet under `<config>/data/` + per-task CETX
+binary blobs under `<config>/tasks/`). Configs are the stock caps applied before
+few-shot sampling: `cap16` (352-question slice), `cap500`, `full`. Rows store task /
+question IDs, task type, stock-seeded demo IDs, rendered options in stock order
+(whitespace/delimiters verbatim; LM rows keep both prompt-only and full text), gold
+labels and random baselines. Tokenization is left to the checkpoint tokenizer;
+`prepare_from_rows` derives spans/crops/prefixes afterwards and is parity-checked
+against the stock render path (`stock_parity_check`, exact string equality).
+`CoreEvaluator(..., dataset_dir=..., dataset_config=...)` sources task data from the
+dataset (Rust CETX loader on warm hits) and pins `dataset_revision` + config into the
+prepared-cache fingerprint, so warm tokenized-cache hits bypass JSONL parsing,
+rendering AND tokenization; the Python baseline is retained. The upstream bundle
+ships no license file, so the dataset is staged locally and publication is blocked
+unless the source terms permit (`redistribution_status` records the scan + auth).
 
 ## Package boundaries
 

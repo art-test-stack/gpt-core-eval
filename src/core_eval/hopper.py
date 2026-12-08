@@ -39,12 +39,23 @@ ordinary evaluator.
 """
 
 import math
+from collections import deque
 from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
 
 from .data import common_prefix_length, stack_sequences
+
+# Entry log for every attention-backend call: each backend records that its own
+# kernel entry was reached (before its precondition checks raise), so benchmarks
+# can prove a requested backend was actually called end-to-end and never
+# silently swapped for another. Entries: {"backend", "status", "reason"}.
+DISPATCH_LOG = deque(maxlen=256)
+
+
+def _record_entry(backend, status="entered", reason=None):
+    DISPATCH_LOG.append({"backend": backend, "status": status, "reason": reason})
 
 
 # ---------------------------------------------------------------------------
@@ -171,6 +182,7 @@ def varlen_attention_torch(q, k, v, layout, window_size=None, n_kv_heads=None, s
     softcap: native logits softcap applied before softmax (per-layer scale is
     the caller's `softmax_scale`); window in branch-local positions.
     """
+    _record_entry("torch")
     T, H, D = q.shape[1], q.shape[2], q.shape[3]
     Hk = n_kv_heads or v.shape[2]
     left, right = _window_tuple(window_size)
@@ -220,6 +232,7 @@ def varlen_attention_fa3(q, k, v, layout, window_size=None, n_kv_heads=None, sof
     q, k, v: (1, T, H, D). Requires CUDA sm90 + flash-attn>=3, bf16, head dim 64/128.
     softcap is passed through to FA3's native softcap (preserved per layer).
     """
+    _record_entry("fa3_varlen")
     try:
         from flash_attn import flash_attn_varlen_func
     except ImportError as e:
@@ -264,6 +277,7 @@ def varlen_attention_paged_fa3(q, k, v, layout, window_size=None, n_kv_heads=Non
     raises RuntimeError with the fallback reason on unsupported
     configurations (non-sm90, non-bf16, head dim not 64/128, artifact absent).
     """
+    _record_entry("paged_fa3")
     from .kernel_loader import load_fa3_varlen
     if q.device.type != "cuda" or torch.cuda.get_device_capability(q.device)[0] < 9:
         raise RuntimeError("paged_fa3 backend requires a Hopper (sm90) GPU")
@@ -295,6 +309,7 @@ def varlen_attention_fa4_masked(q, k, v, layout, window_size=None, n_kv_heads=No
                                 softmax_scale=None):
     """Branch-masked FA4 where supported (sm90+, flash-attn 4). Raises
     RuntimeError with the fallback reason on unsupported configurations."""
+    _record_entry("fa4_masked")
     from .kernel_loader import load_fa4_masked
     fa4 = load_fa4_masked(q.device)
     if q.dtype != torch.bfloat16:
@@ -328,13 +343,18 @@ BACKENDS = {
 }
 
 
-def resolve_backend(name, device=None, **check_kwargs):
+def resolve_backend(name, device=None, strict=False, **check_kwargs):
     """Resolve a backend by name, returning (fn, record). The record states the
-    actual dispatch ('dispatched') or the fallback reason (RuntimeError)."""
+    actual dispatch ('dispatched') or the fallback reason (RuntimeError). With
+    strict=True a fallback raises instead of returning a record — strict-dispatch
+    benchmarks use this to reject unexpected fallbacks."""
     fn = BACKENDS.get(name)
     if fn is None:
-        return None, {"backend": name, "status": "fallback",
-                      "reason": f"unknown backend {name!r}; available: {sorted(BACKENDS)}"}
+        rec = {"backend": name, "status": "fallback",
+               "reason": f"unknown backend {name!r}; available: {sorted(BACKENDS)}"}
+        if strict:
+            raise RuntimeError(rec["reason"])
+        return None, rec
     if name == "torch":
         return fn, {"backend": name, "status": "dispatched"}
     # probe the backend's preconditions without running a forward
@@ -348,6 +368,9 @@ def resolve_backend(name, device=None, **check_kwargs):
         fn(probe, probe, probe, _ProbeLayout(), n_kv_heads=1)
         return fn, {"backend": name, "status": "dispatched"}
     except RuntimeError as e:
+        _record_entry(name, "fallback", str(e))
+        if strict:
+            raise
         return fn, {"backend": name, "status": "fallback", "reason": str(e)}
 
 
@@ -443,14 +466,32 @@ def install_hf_varlen(hf_model, layout, backend="torch", window_sizes=None, soft
 
 @torch.no_grad()
 def score_packed_hf(adapter, prepared_batch, layout, pad_token_id, device, backend="torch",
-                    window_sizes=None, softcaps=None, scales=None):
+                    window_sizes=None, softcaps=None, scales=None, strict=False):
     """Forward the packed unique tokens once through the HF model, score all options.
 
     Uses the adapter's selected-position head projection on the packed forward,
     so the whole pipeline is: one trunk forward + one selected projection.
-    Returns per-question dicts {correct, mean_nll, winner, gold}.
+    With strict=True, a backend that cannot dispatch raises RuntimeError before
+    the forward (no silent fallback); every backend entry is recorded in
+    DISPATCH_LOG, so callers can verify the requested backend's kernel was
+    actually reached. Returns per-question dicts {correct, mean_nll, winner, gold}.
     """
     from .strategies import first_argmin
+
+    if strict and backend != "torch":
+        # strict dispatch: call the backend's kernel entry directly (it records
+        # the entry in DISPATCH_LOG) and raise if it cannot run — no silent
+        # fallback. On Hopper with flash-attn this executes the kernel on a
+        # probe tensor; elsewhere it raises the backend's own precondition.
+        probe_device = device if (device is not None and device.type == "cuda") \
+            else torch.device("cpu")
+        probe = torch.zeros(1, 1, 1, 64, dtype=torch.bfloat16, device=probe_device)
+        try:
+            BACKENDS[backend](probe, probe, probe, _ProbeLayout(), n_kv_heads=1)
+        except RuntimeError as e:
+            raise RuntimeError(
+                f"strict dispatch: backend {backend!r} kernel entry raised: {e}") from e
+    _record_entry(backend, "requested")
 
     hf = adapter.model
     width = layout.width
@@ -516,67 +557,116 @@ def make_varlen_attention_fn(layout, backend="torch"):
 
 
 # ---------------------------------------------------------------------------
-# Prefix prefill + batched suffix scoring (KV-cache comparator)
+# Prefix prefill + genuinely batched suffix scoring (KV-cache comparator)
 # ---------------------------------------------------------------------------
 
-@torch.no_grad()
-def prefix_prefill_score_hf(adapter, prepared_batch, pad_token_id, device):
-    """Forward each shared prompt once, then score branches from the KV cache.
+def _cache_kv_layers(cache):
+    """[(keys, values)] per layer for transformers v4 (key_cache/value_cache)
+    and v5 (cache.layers[i].keys/.values) DynamicCache alike."""
+    if hasattr(cache, "layers"):
+        return [(l.keys, l.values) for l in cache.layers]
+    return list(zip(cache.key_cache, cache.value_cache))
 
-    Works on any device (HF DynamicCache). This is the 'prefix prefill followed
-    by batched suffix scoring' comparator; temporary prefix K/V reuse.
+
+def _replicate_prefix_cache(cache, batch_size):
+    """Fresh DynamicCache with the prefix K/V replicated across the batch dim.
+
+    `.repeat` allocates new tensors, so the pristine prefix cache is never
+    mutated (transformers v5 mutates a passed cache in place even with
+    use_cache=False) and each suffix chunk gets its own temporary cache —
+    no per-answer deepcopy, no persistent generation cache.
     """
-    import copy
+    from transformers.cache_utils import DynamicCache
+    kvs = _cache_kv_layers(cache)
+    out = DynamicCache()
+    for i, (k, v) in enumerate(kvs):
+        out.update(k.repeat(batch_size, 1, 1, 1), v.repeat(batch_size, 1, 1, 1), i)
+    return out
 
+
+@torch.no_grad()
+def prefix_prefill_score_hf(adapter, prepared_batch, pad_token_id, device, max_rows=None,
+                            stats=None):
+    """Prefix prefill + genuinely batched teacher-forced suffix scoring.
+
+    For each MC question whose cropped option rows share a prompt prefix:
+      1. ONE prefill forward of the prompt (use_cache=True) -> temporary prefix K/V.
+      2. ONE batched forward of ALL branch tails (stacked, right-padded to the
+         longest tail) against a batch-replicated copy of the prefix K/V, with
+         logical RoPE positions continuing at the prefix length and an attention
+         mask for unequal tail lengths. Causality keeps real positions immune to
+         right padding; rows are batch-independent, so siblings are isolated and
+         share the prefix K/V without seeing each other's suffix tokens.
+    The prefix cache is discarded after the question (no persistent cache).
+    With max_rows, branches are scored in chunks of at most max_rows rows per
+    suffix forward, each chunk reusing the same pristine prefix K/V.
+    Non-shared questions (schema/LM/non-shared MC) fall back to
+    score_batch_selected. Works on any device.
+    """
     from .data import common_prefix_length
-    from .strategies import first_argmin
+    from .strategies import first_argmin, score_batch_selected
 
     hf = adapter.model
     results = [None] * len(prepared_batch)
     for qi, p in enumerate(prepared_batch):
         if p.task_type != "multiple_choice":
-            from .strategies import score_batch_selected
-            results[qi] = score_batch_selected(adapter, [p], pad_token_id, device)[0]
+            results[qi] = score_batch_selected(adapter, [p], pad_token_id, device,
+                                               stats=stats, max_rows=max_rows)[0]
             continue
         prefix = common_prefix_length(p)
         if prefix <= 0 or set(p.starts) != {prefix}:
-            from .strategies import score_batch_selected
-            results[qi] = score_batch_selected(adapter, [p], pad_token_id, device)[0]
+            results[qi] = score_batch_selected(adapter, [p], pad_token_id, device,
+                                               stats=stats, max_rows=max_rows)[0]
             continue
-        prompt = torch.tensor([p.tokens[0][:prefix]], dtype=torch.long, device=device)
-        pos0 = torch.arange(prefix, device=device).unsqueeze(0)
+
         with torch.inference_mode():
+            # 1) prefill: one forward of the shared prompt
+            prompt = torch.tensor([p.tokens[0][:prefix]], dtype=torch.long, device=device)
+            pos0 = torch.arange(prefix, device=device).unsqueeze(0)
             out = hf(input_ids=prompt, position_ids=pos0, use_cache=True)
-            cache = out.past_key_values
-            last_logits = out.logits[0, -1]  # predicts first token of every branch
-            branch_logits = []
-            for oi, row in enumerate(p.tokens):
-                tail = row[prefix:]
-                if len(tail) == 0:
-                    branch_logits.append(None)
-                    continue
-                ids = torch.tensor([tail], dtype=torch.long, device=device)
-                pos = torch.arange(prefix, prefix + len(tail), device=device).unsqueeze(0)
-                # transformers v5 mutates a passed cache in place even with
-                # use_cache=False, so every branch gets its own deep copy of
-                # the prompt K/V (otherwise branch i would attend to branch
-                # j's suffix tokens -> sibling leakage).
-                o = hf(input_ids=ids, position_ids=pos,
-                       past_key_values=copy.deepcopy(cache), use_cache=False)
-                branch_logits.append(o.logits[0])  # (len(tail), V)
-        # score: option oi predictors = [last_logits] + branch_logits[oi][:-1]
-        means = []
-        for oi in range(p.num_options):
-            s, e = p.starts[oi], p.ends[oi]
-            n_ans = e - s
-            preds = [last_logits]
-            if n_ans > 1 and branch_logits[oi] is not None:
-                preds.extend(branch_logits[oi][: n_ans - 1])  # rows are (V,)
-            logits = torch.stack(preds) if preds else None
-            tgts = torch.tensor(p.tokens[oi][s:e], dtype=torch.long, device=device)
-            nll = adapter.loss_from_logits(logits, tgts)
-            means.append(nll.mean())
-        mean_t = torch.stack(means)
+            prefix_cache = out.past_key_values          # temporary; dropped after this question
+            last_logits = out.logits[0, -1]             # (V,) predicts the first tail token of every branch
+            if stats is not None:
+                stats.add(1, prefix, prefix)
+
+            # 2) batched suffix scoring: all branch tails in one forward per chunk
+            tails = [row[prefix:] for row in p.tokens]
+            max_tail = max(len(t) for t in tails)
+            chunk_size = max_rows if max_rows else p.num_options
+            branch_nll = [None] * p.num_options
+            for c0 in range(0, p.num_options, chunk_size):
+                chunk = list(range(c0, min(c0 + chunk_size, p.num_options)))
+                B = len(chunk)
+                tail_ids = torch.full((B, max_tail), pad_token_id, dtype=torch.long, device=device)
+                for j, oi in enumerate(chunk):
+                    t = tails[oi]
+                    tail_ids[j, : len(t)] = torch.tensor(t, dtype=torch.long, device=device)
+                mask = torch.zeros(B, prefix + max_tail, dtype=torch.long, device=device)
+                mask[:, :prefix] = 1
+                for j, oi in enumerate(chunk):
+                    mask[j, prefix: prefix + len(tails[oi])] = 1
+                pos = torch.arange(prefix, prefix + max_tail, device=device).unsqueeze(0).repeat(B, 1)
+                batched_cache = _replicate_prefix_cache(prefix_cache, B)
+                if stats is not None:
+                    stats.add(B, max_tail, sum(len(tails[oi]) for oi in chunk))
+                o = hf(input_ids=tail_ids, attention_mask=mask, position_ids=pos,
+                       past_key_values=batched_cache, use_cache=False)
+                tail_logits = o.logits                      # (B, max_tail, V)
+                del batched_cache                           # temporary; no persistent cache
+
+                for j, oi in enumerate(chunk):
+                    s, e = p.starts[oi], p.ends[oi]
+                    n_ans = e - s
+                    # predictors: shared last prompt logit, then tail rows 0..n_ans-2
+                    rows = [last_logits.unsqueeze(0)]
+                    if n_ans > 1:
+                        rows.append(tail_logits[j, : n_ans - 1])
+                    logits = torch.cat(rows, dim=0)         # (n_ans, V)
+                    tgts = torch.tensor(p.tokens[oi][s:e], dtype=torch.long, device=device)
+                    nll = adapter.loss_from_logits(logits, tgts)
+                    branch_nll[oi] = nll.mean()
+
+        mean_t = torch.stack(branch_nll)
         winner = first_argmin(mean_t)
         results[qi] = {"correct": winner == p.gold, "mean_nll": [float(m) for m in mean_t],
                        "winner": winner, "gold": p.gold}

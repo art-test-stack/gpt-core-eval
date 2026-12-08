@@ -40,6 +40,9 @@ def main():
     p.add_argument("--tasks", type=int, default=8)
     p.add_argument("--per-task", type=int, default=16)
     p.add_argument("--near-tie-tol", type=float, default=1e-6)
+    p.add_argument("--backend", default="auto", choices=["auto", "torch", "cuda"],
+                   help="cuda = strict forward-only CUDA output kernel (kernels/output_scoring.cu); "
+                        "requires python -m core_eval.kernels.build_output --install on a GPU host")
     args = p.parse_args()
 
     device = resolve_device(args.device)
@@ -53,7 +56,13 @@ def main():
     tasks = D.load_tasks(bundle_dir)[: args.tasks]
 
     report = {"env": env_report(device), "model": model_info, "laptop_limits": laptop_limits,
-              "cap": args.cap, "single_token": {}, "multi_token": {}}
+              "cap": args.cap, "backend_requested": args.backend,
+              "cuda_output_kernel_available": scoring.cuda_output_kernel_available(),
+              "single_token": {}, "multi_token": {}}
+    if args.backend == "cuda" and not scoring.cuda_output_kernel_available():
+        report["pending"] = ("forward-only CUDA output kernel not built on this host "
+                             "(needs nvcc + CUDA torch; run "
+                             "`python -m core_eval.kernels.build_output --install` on Hopper)")
 
     single_qs = []   # (label, prepared, prompt, targets)
     multi_qs = []    # (label, prepared)
@@ -82,14 +91,13 @@ def main():
     with torch.inference_mode():
         for mode in modes:
             t0 = time.perf_counter()
-            winners, nlls_all, margins = [], [], []
+            winners, nlls_all, be_used = [], [], set()
             for label, ex, prompt, targets in single_qs:
                 r = scoring.score_single_token_question(adapter, prompt, targets, device, pad,
-                                                        mode=mode)
+                                                        mode=mode, backend=args.backend)
                 winners.append(r["winner"])
                 nlls_all.append(r["mean_nll"])
-                t = torch.tensor(r["mean_nll"])
-                margins.append(float(t.min() - t.max()) if False else float((t - t.min()).min()))
+                be_used.add(r.get("backend_used", "torch"))
             elapsed = time.perf_counter() - t0
             flips = sum(1 for (label, ex, _, _), w in zip(single_qs, winners)
                         if w != ref[(label, ex.idx)][1])
@@ -101,7 +109,8 @@ def main():
                        and len(scoring.near_ties(ns, args.near_tie_tol)) > 1)
             report["single_token"][mode] = {"s": elapsed, "winner_flips_vs_reference": flips,
                                             "max_abs_nll_drift_vs_reference": drift,
-                                            "questions_with_near_ties": near}
+                                            "questions_with_near_ties": near,
+                                            "backend_used": sorted(be_used)}
 
         # ---- multi-token / schema: selected CE vs fused proj+loss vs streaming LSE ----
         def multi_arm(arm):
@@ -125,6 +134,11 @@ def main():
                     cand = scoring.fused_candidate_logits(adapter, hidden, tgts)
                     lse = scoring.streaming_lse(adapter, hidden)
                     losses = scoring.exact_nll_from(cand, lse)
+                elif arm == "streaming_lse_cuda":
+                    hidden = adapter.hidden_at(ids, flat)
+                    cand = scoring.fused_candidate_logits_cuda(adapter, hidden, tgts)
+                    lse = scoring.streaming_lse_cuda(adapter, hidden)
+                    losses = scoring.exact_nll_from(cand, lse)
                 means = []
                 i = 0
                 for r in range(len(rows)):
@@ -138,7 +152,10 @@ def main():
         for label, ex in multi_qs:
             _, nlls, winner = score_question_reference(adapter, ex, pad, device)
             ref_multi.append((nlls, winner))
-        for arm in ("selected_ce", "fused_proj_loss", "streaming_lse"):
+        multi_arms = ["selected_ce", "fused_proj_loss", "streaming_lse"]
+        if args.backend in ("auto", "cuda") and scoring.cuda_output_kernel_available():
+            multi_arms.append("streaming_lse_cuda")
+        for arm in multi_arms:
             elapsed, out = multi_arm(arm)
             drift = max((abs(a - b) for (means, _), (rn, _) in zip(out, ref_multi)
                          for a, b in zip(means, rn)), default=0.0)

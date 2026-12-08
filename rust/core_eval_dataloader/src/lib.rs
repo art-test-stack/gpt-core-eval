@@ -17,7 +17,7 @@
 //!     i64 starts[n_rows], i64 ends[n_rows]
 
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList};
 use std::fs;
 
 const MAGIC: &[u8; 4] = b"CEPB";
@@ -178,12 +178,86 @@ fn load_blob(py: Python<'_>, path: &str) -> PyResult<PyObject> {
 /// Quick capability probe.
 #[pyfunction]
 fn ping() -> String {
-    format!("core_eval_dataloader rust ok (CEPB v{VERSION})")
+    format!("core_eval_dataloader rust ok (CEPB v{VERSION}, CETX v{CETX_VERSION})")
+}
+
+// ---------------------------------------------------------------------------
+// CETX v1 text blobs (core_eval.dataset): versioned HF dataset rows
+// ---------------------------------------------------------------------------
+
+const CETX_MAGIC: &[u8; 4] = b"CETX";
+const CETX_VERSION: u32 = 1;
+
+impl<'a> Reader<'a> {
+    fn i32(&mut self) -> PyResult<i32> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn f64(&mut self) -> PyResult<f64> {
+        Ok(f64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn string(&mut self) -> PyResult<String> {
+        let n = self.u32()? as usize;
+        let bytes = self.take(n)?;
+        String::from_utf8(bytes.to_vec())
+            .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("bad utf8: {e}")))
+    }
+}
+
+/// Load a CETX v1 text blob. Returns a list of row dicts with keys
+/// task_label, task_type, dataset_uri, continuation_delimiter, num_fewshot,
+/// question_idx, gold, random_baseline, demo_indices (list[int]),
+/// options (list[str]).
+#[pyfunction]
+fn load_text_blob(py: Python<'_>, path: &str) -> PyResult<PyObject> {
+    let buf = fs::read(path).map_err(|e| {
+        pyo3::exceptions::PyIOError::new_err(format!("cannot read {path}: {e}"))
+    })?;
+    if buf.len() < 8 || &buf[0..4] != CETX_MAGIC {
+        return Err(pyo3::exceptions::PyValueError::new_err("not a CETX blob (bad magic)"));
+    }
+    let version = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+    if version != CETX_VERSION {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "unsupported CETX version {version}"
+        )));
+    }
+    let mut r = Reader { buf: &buf, pos: 8 };
+    let n = r.u64()? as usize;
+    let rows = PyList::empty(py);
+    for _ in 0..n {
+        let d = PyDict::new(py);
+        d.set_item("task_label", r.string()?)?;
+        d.set_item("task_type", r.string()?)?;
+        d.set_item("dataset_uri", r.string()?)?;
+        d.set_item("continuation_delimiter", r.string()?)?;
+        d.set_item("num_fewshot", r.i32()?)?;
+        d.set_item("question_idx", r.i64()?)?;
+        d.set_item("gold", r.i64()?)?;
+        d.set_item("random_baseline", r.f64()?)?;
+        let nd = r.u32()? as usize;
+        let demos = PyList::empty(py);
+        for _ in 0..nd {
+            demos.append(r.i64()?)?;
+        }
+        d.set_item("demo_indices", demos)?;
+        let no = r.u32()? as usize;
+        let opts = PyList::empty(py);
+        for _ in 0..no {
+            opts.append(r.string()?)?;
+        }
+        d.set_item("options", opts)?;
+        rows.append(d)?;
+    }
+    if r.pos != buf.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err("trailing bytes in CETX blob"));
+    }
+    Ok(rows.into_py(py))
 }
 
 #[pymodule]
 fn _core_eval_dataloader(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(load_blob, m)?)?;
+    m.add_function(wrap_pyfunction!(load_text_blob, m)?)?;
     m.add_function(wrap_pyfunction!(ping, m)?)?;
     Ok(())
 }

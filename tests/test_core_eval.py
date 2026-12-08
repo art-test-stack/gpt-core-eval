@@ -383,23 +383,260 @@ def test_single_token_modes_agree_and_rank_matches_exact():
 
 
 if __name__ == "__main__":
-    test_common_length_and_spans()
-    test_prepare_mc_schema_lm_stock_order()
-    test_cropping_shifts_spans()
-    test_fewshot_sampling_matches_stock_seed()
-    test_single_token_eligibility()
-    test_strategies_bitwise_agree_mc_schema_lm()
-    test_batching_plan_token_budget()
-    test_first_argmin_tie()
-    test_cache_roundtrip()
-    test_selected_head_matches_full_forward()
-    test_single_token_mixed_batch_preserves_prompt_indices_and_option_order()
-    test_distributed_helpers_single_process()
-    test_plan_batches_max_rows()
-    test_crop_info_tracked_and_cached()
-    test_layout_stats_accounting()
-    test_kernel_loader_and_backend_dispatch_records()
-    test_hopper_sibling_perturbation_isolated()
-    test_fused_candidate_logits_matches_native_projection()
-    test_single_token_modes_agree_and_rank_matches_exact()
+    import inspect as _inspect
+    _fns = [(n, f) for n, f in sorted(globals().items())
+            if n.startswith("test_") and callable(f)
+            and not n.startswith("test_prefix_prefill_batched_suffix_matches")]
+    for _n, _f in _fns:
+        _f()
+        print("ok", _n)
     print("all tests passed")
+
+
+# -----------------------------------------------------------------------------
+# Item 1: versioned HF dataset (synthetic bundle, hermetic)
+# -----------------------------------------------------------------------------
+
+def _make_bundle(d):
+    import json as _json
+    os.makedirs(os.path.join(d, "eval_data", "t"), exist_ok=True)
+    rows = []
+    for i in range(12):
+        rows.append({"query": f"Q{i}?", "choices": ["a", "bb", "c"], "gold": i % 3})
+    with open(os.path.join(d, "eval_data", "t", "mc.jsonl"), "w") as f:
+        for r in rows:
+            f.write(_json.dumps(r) + "\n")
+    with open(os.path.join(d, "eval_data", "t", "lm.jsonl"), "w") as f:
+        for i in range(12):
+            f.write(_json.dumps({"context": f"ctx {i} ", "continuation": f" ans{i}"}) + "\n")
+    with open(os.path.join(d, "core.yaml"), "w") as f:
+        f.write("icl_tasks:\n"
+                "- label: mc_task\n  dataset_uri: t/mc.jsonl\n  num_fewshot: [2]\n"
+                "  icl_task_type: multiple_choice\n  continuation_delimiter: ' '\n"
+                "- label: lm_task\n  dataset_uri: t/lm.jsonl\n  num_fewshot: [0]\n"
+                "  icl_task_type: language_modeling\n")
+    with open(os.path.join(d, "eval_meta_data.csv"), "w") as f:
+        f.write("Eval Task,Random baseline\nmc_task,0.33\nlm_task,0.0\n")
+    return d
+
+
+def test_dataset_build_parity_and_rust_loader():
+    import core_eval.dataset as DS
+    from core_eval import rust_loader
+    with tempfile.TemporaryDirectory() as d:
+        bundle = _make_bundle(os.path.join(d, "bundle"))
+        out = os.path.join(d, "ds")
+        man = DS.build_hf_dataset(bundle, out, configs={"cap4": 4, "full": -1})
+        assert man["configs"]["cap4"]["num_rows"] == 8  # 2 tasks x 4
+        assert man["configs"]["full"]["num_rows"] == 24
+        assert man["revision"] and DS.dataset_revision(out) == man["revision"]
+        # reproducible: rebuild -> identical revision
+        man2 = DS.build_hf_dataset(bundle, out, configs={"cap4": 4, "full": -1})
+        assert man2["revision"] == man["revision"]
+        # stock parity (exact strings incl. whitespace/delimiters)
+        rep = DS.stock_parity_check(bundle, out, "cap4")
+        assert rep["parity"] and rep["rows_checked"] == 8, rep["mismatches"]
+        # LM rows keep prompt-only AND full text
+        rows = DS.load_dataset_rows(out, "cap4", task_label="lm_task", prefer_rust=False)
+        assert all(len(r["options"]) == 2 for r in rows)
+        assert rows[0]["options"][0] != rows[0]["options"][1]
+        # rust loader == python loader (skip if the extension is not built)
+        if rust_loader.available():
+            rr = DS.load_dataset_rows(out, "cap4", task_label="mc_task", prefer_rust=True)
+            rp = DS.load_dataset_rows(out, "cap4", task_label="mc_task", prefer_rust=False)
+            assert rr == rp
+        # prepare_from_rows == stock prepare_task on identical data
+        from core_eval.data import load_task_data, load_tasks, task_meta_of, prepare_task
+        task = [t for t in load_tasks(bundle) if t["label"] == "mc_task"][0]
+        meta = task_meta_of(task)
+        data, _ = load_task_data(bundle, meta, 4)
+        p_stock = prepare_task(ToyTokenizer(), data, meta, 64, clamp_crop=True, track_crop=True)
+        p_ds = DS.prepare_from_rows(ToyTokenizer(), rp if rust_loader.available() else
+                                    DS.load_dataset_rows(out, "cap4", task_label="mc_task",
+                                                         prefer_rust=False),
+                                    64, clamp_crop=True, track_crop=True)
+        assert len(p_stock) == len(p_ds)
+        for a, b in zip(p_stock, p_ds):
+            assert (a.tokens, a.starts, a.ends, a.gold, a.idx) == \
+                   (b.tokens, b.starts, b.ends, b.gold, b.idx)
+        # cache keys pin dataset revision/config
+        from core_eval.data import fingerprint
+        fp1 = fingerprint(bundle, meta, 4, "tok", 64, True)
+        fp2 = fingerprint(bundle, meta, 4, "tok", 64, True, dataset_revision="r1",
+                          dataset_config="cap4")
+        fp3 = fingerprint(bundle, meta, 4, "tok", 64, True, dataset_revision="r2",
+                          dataset_config="cap4")
+        assert len({fp1, fp2, fp3}) == 3
+        # redistribution: no license in the synthetic bundle -> staged
+        st = DS.redistribution_status(bundle, out)
+        assert st["redistribution_permitted"] is False
+        assert "blocked" in st["action"] or "staged" in st["action"]
+
+
+# -----------------------------------------------------------------------------
+# Item 2: CUDA output-scoring kernel — guarded loader + reference semantics
+# -----------------------------------------------------------------------------
+
+def test_cuda_output_kernel_guarded_and_source_present():
+    from core_eval import scoring
+    import core_eval.kernels as kernels_pkg
+    src = os.path.join(os.path.dirname(kernels_pkg.__file__), "output_scoring.cu")
+    assert os.path.exists(src)
+    text = open(src).read()
+    for fn in ("candidate_logits_kernel", "streaming_lse_kernel", "fused_candidate_nll_kernel"):
+        assert fn in text
+    assert "PYBIND11_MODULE" in text
+    if not torch.cuda.is_available():
+        assert scoring.cuda_output_kernel_available() is False
+        assert scoring._resolve_backend("auto") == "torch"
+        try:
+            scoring._resolve_backend("cuda")
+            raise AssertionError("strict cuda must raise without the built kernel")
+        except RuntimeError:
+            pass
+    # torch reference path still agrees regardless of backend flag
+    torch.manual_seed(4)
+    model = DummyLM().eval()
+    adapter = GPTLabAdapter(model)
+    r = scoring.score_single_token_question(adapter, [1, 5, 6, 7, 8], [20, 21, 22, 23],
+                                             "cpu", 1, mode="fused_candidate_exact",
+                                             backend="auto")
+    assert r["backend_used"] == ("cuda" if scoring.cuda_output_kernel_available() else "torch")
+    assert len(r["mean_nll"]) == 4 and r["winner"] == int(torch.tensor(r["mean_nll"]).argmin())
+
+
+# -----------------------------------------------------------------------------
+# Item 3: prefix prefill + genuinely batched suffix scoring
+# -----------------------------------------------------------------------------
+
+def _tiny_hf_model():
+    import sys as _sys
+    _sys.modules.setdefault("kernels", None)
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from core_eval import HFAdapter
+    torch.manual_seed(0)
+    cfg = LlamaConfig(vocab_size=257, hidden_size=64, intermediate_size=128,
+                      num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=2,
+                      max_position_embeddings=512, tie_word_embeddings=False)
+    m = LlamaForCausalLM(cfg).eval()
+    return HFAdapter(m, max_seq_len=512)
+
+
+def test_prefix_prefill_batched_suffix_real():
+    import sys as _sys
+    _sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "benchmarks"))
+    from common import ByteTokenizer
+    from core_eval.hopper import prefix_prefill_score_hf, build_layout, score_packed_hf
+    from core_eval.strategies import score_question_reference, LayoutStats
+
+    adapter = _tiny_hf_model()
+    tok = ByteTokenizer()
+    pad = tok.get_bos_token_id()
+    # one MC question: shared prompt, 4 options, UNEQUAL tail lengths
+    prompt = [pad, 10, 11, 12, 13, 14]
+    rows = [prompt + [30], prompt + [31, 32], prompt + [33, 34, 35], prompt + [36]]
+    starts = [len(prompt)] * 4
+    ends = [len(r) for r in rows]
+    ex = PreparedExample("multiple_choice", rows, starts, ends, gold=1, idx=0)
+    with torch.inference_mode():
+        ref = score_question_reference(adapter, ex, pad, "cpu")
+        st = LayoutStats()
+        pf = prefix_prefill_score_hf(adapter, [ex], pad, "cpu", max_rows=2, stats=st)[0]
+        packed = score_packed_hf(adapter, [ex], build_layout([ex]), pad, "cpu")[0]
+    for cand in (pf, packed):
+        assert cand["winner"] == ref[2] and cand["correct"] == ref[0]
+        assert all(abs(a - b) < 1e-4 for a, b in zip(cand["mean_nll"], ref[1]))
+    # batched: 1 prefill + ceil(4/2)=2 suffix forwards = 3 forwards total
+    assert st.as_dict()["forwards"] == 3, st.as_dict()
+    assert st.as_dict()["rows"] == 1 + 2 + 2
+
+    # perturbation: change option 0's tail token -> only option 0's NLL changes
+    rows2 = [list(r) for r in rows]
+    rows2[0][-1] = (rows2[0][-1] + 7) % 250 + 2
+    ex2 = PreparedExample("multiple_choice", rows2, starts, ends, gold=1, idx=0)
+    with torch.inference_mode():
+        pf0 = prefix_prefill_score_hf(adapter, [ex], pad, "cpu")[0]
+        pf1 = prefix_prefill_score_hf(adapter, [ex2], pad, "cpu")[0]
+    changed = [i for i, (a, b) in enumerate(zip(pf0["mean_nll"], pf1["mean_nll"])) if a != b]
+    assert changed == [0], changed
+
+
+# -----------------------------------------------------------------------------
+# Item 4: strict dispatch + pinned kernel revision
+# -----------------------------------------------------------------------------
+
+def test_strict_dispatch_reaches_kernel_entry():
+    from core_eval import hopper
+    adapter = _tiny_hf_model()
+    from core_eval.data import PreparedExample as PE
+    prompt = [1, 5, 6, 7]
+    ex = PE("multiple_choice", [prompt + [20], prompt + [21]], [4, 4], [5, 5], 0, 0)
+    layout = hopper.build_layout([ex])
+    # strict: fa3_varlen kernel entry is reached and raises its own precondition
+    hopper.DISPATCH_LOG.clear()
+    try:
+        hopper.score_packed_hf(adapter, [ex], layout, 1, torch.device("cpu"),
+                               backend="fa3_varlen", strict=True)
+        raise AssertionError("strict fa3_varlen must raise off-Hopper")
+    except RuntimeError as e:
+        assert "fa3_varlen" in str(e)
+    assert any(e["backend"] == "fa3_varlen" and e["status"] == "entered"
+               for e in hopper.DISPATCH_LOG)
+    # non-strict torch runs end to end and logs entries
+    hopper.DISPATCH_LOG.clear()
+    res = hopper.score_packed_hf(adapter, [ex], layout, 1, torch.device("cpu"), backend="torch")
+    assert res[0]["winner"] in (0, 1)
+    assert any(e["backend"] == "torch" and e["status"] == "entered" for e in hopper.DISPATCH_LOG)
+    # resolve_backend strict raises on fallback
+    try:
+        hopper.resolve_backend("paged_fa3", torch.device("cpu"), strict=True)
+        raise AssertionError("must raise")
+    except RuntimeError:
+        pass
+
+
+def test_kernel_loader_pinned_revision():
+    import sys as _sys
+    import types
+    from core_eval import kernel_loader
+    calls = {}
+
+    class FakeKernel:
+        def forward(self, *a, **k):
+            return None
+
+    fake = types.ModuleType("kernels")
+
+    def get_kernel(repo, revision=None):
+        calls["repo"] = repo
+        calls["revision"] = revision
+        return FakeKernel()
+    fake.get_kernel = get_kernel
+    _sys.modules["kernels"] = fake
+    old_ready = kernel_loader.hopper_ready
+    old_verify = kernel_loader.verify_kernel_revision
+    kernel_loader.hopper_ready = lambda device=None: True
+    kernel_loader.verify_kernel_revision = lambda repo, revision=None: revision
+    try:
+        kernel_loader.KERNEL_ARTIFACT_REVISION = "abc123"
+        kernel_loader.load_fa3_varlen(torch.device("cpu"))
+        assert calls == {"repo": kernel_loader.FA3_KERNEL_REPO, "revision": "abc123"}, calls
+    finally:
+        kernel_loader.hopper_ready = old_ready
+        kernel_loader.verify_kernel_revision = old_verify
+        kernel_loader.KERNEL_ARTIFACT_REVISION = None
+        del _sys.modules["kernels"]
+    # verify_kernel_revision rejects a mismatched resolution
+    import core_eval.kernel_loader as kl
+    class FakeInfo:
+        sha = "different"
+    import huggingface_hub
+    orig = huggingface_hub.model_info
+    huggingface_hub.model_info = lambda repo, revision=None: FakeInfo()
+    try:
+        kl.verify_kernel_revision("some/repo", "abc123")
+        raise AssertionError("must raise on revision mismatch")
+    except RuntimeError:
+        pass
+    finally:
+        huggingface_hub.model_info = orig

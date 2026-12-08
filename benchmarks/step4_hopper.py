@@ -26,10 +26,10 @@ from common import (default_out, apply_max_seq_len, RESULTS_DIR, Timer, add_comm
 import torch
 
 from core_eval import data as bundle_mod
+from core_eval.data import PreparedExample, prepare_task
 from core_eval.hopper import (build_layout, hopper_capabilities, prefix_prefill_score_hf,
                               score_packed_hf, check_rope_scaling)
 from gptlab_packed import score_packed_gptlab
-from core_eval.data import prepare_task
 from core_eval.strategies import score_question_reference
 from step2_batching import compare_details
 
@@ -159,17 +159,42 @@ def main():
            "winner_equal": r_alone["winner"] == r_mixed["winner"]}
     out["sibling_isolation"] = iso
 
-    # prefix prefill comparator (HF only)
+    # prefix prefill + batched suffix comparator (HF only): one prefill + one
+    # batched suffix forward per max_rows chunk per question (no per-answer
+    # forwards, no cache deep copies, no persistent cache)
     if model_kind == "hf":
+        from core_eval.strategies import LayoutStats
+        pf_stats = LayoutStats()
         with Timer(device) as t:
             pf_details = []
             for label, prepared in ref_by_task.items():
-                results = prefix_prefill_score_hf(adapter, prepared, pad, device)
+                results = prefix_prefill_score_hf(adapter, prepared, pad, device,
+                                                   max_rows=args.max_rows, stats=pf_stats)
                 for ex, res in zip(prepared, results):
                     pf_details.append({"task": label, "idx": ex.idx, **res})
-        out["strategies"]["prefix_prefill"] = {
+        out["strategies"]["prefix_prefill_batched_suffix"] = {
             "warm_e2e_s": t.elapsed,
             "vs_reference": compare_details(ref_details, pf_details),
+            "executed_layout": pf_stats.as_dict(),
+            "note": "1 prefill + ceil(options/max_rows) batched suffix forwards per question; "
+                    "temporary batch-replicated prefix K/V, discarded after each question",
+        }
+        # perturbation: change one answer's tail token -> only that option's NLL moves
+        mc_label2 = next(l for l in ref_by_task if ref_by_task[l]
+                         and ref_by_task[l][0].task_type == "multiple_choice")
+        target = min(ref_by_task[mc_label2], key=lambda p: build_layout([p]).width)
+        perturbed = PreparedExample(
+            target.task_type, [r[:-1] + [r[-1] % 97 + 2] if i == 0 else r
+                               for i, r in enumerate(target.tokens)],
+            target.starts, target.ends, target.gold, target.idx)
+        with torch.inference_mode():
+            r0 = prefix_prefill_score_hf(adapter, [target], pad, device, max_rows=args.max_rows)[0]
+            r1 = prefix_prefill_score_hf(adapter, [perturbed], pad, device, max_rows=args.max_rows)[0]
+        changed = [i for i, (a, b) in enumerate(zip(r0["mean_nll"], r1["mean_nll"])) if a != b]
+        out["prefix_prefill_perturbation"] = {
+            "changed_options": changed,
+            "only_option0_changed": changed == [0],
+            "mean_nll_before": r0["mean_nll"], "mean_nll_after": r1["mean_nll"],
         }
 
     # Hopper-only strategies: probe and record pending status

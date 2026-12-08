@@ -186,3 +186,80 @@ commands are in the main README. Explicitly unrun cases:
   `hopper=false`).
 - cap-500 and full-CORE qualification of the winning candidates on a native GPT-Lab
   checkpoint and SmolLM2 at the real 2048 context (stock asserts, no clamping).
+
+## Post-review additions (local, M2/MPS + CPU; raw JSON in .tmp/codex/benchmarks/m2/)
+
+### Versioned HF dataset (`benchmarks/step1_dataset.py`, `core_eval.dataset`)
+
+Built into `.tmp/codex/data/core_eval_dataset` (out of Git) with configs cap16 /
+cap500 / full; manifest revision `aa1dfa30061e5887…` (sha256 over builder version +
+bundle zip sha256 + per-config content hash; rebuild reproduces it exactly).
+
+- **Stock rendering parity: exact string equality on all rows** — cap16 352/352,
+  cap500 9345/9345, full 91037/91037 (question IDs, demo IDs from the stock
+  1234+idx sampling, rendered options in stock order incl. whitespace/delimiters,
+  LM prompt-only + full text, golds, baselines).
+- `prepare_from_rows` (dataset → tokens/spans/crops) is **identical** to stock
+  `prepare_task` on the same slice; prepared-cache fingerprints pin
+  `dataset_revision` + config (verified: distinct revisions → distinct keys).
+- Warm row loads bypass JSONL parsing + rendering + tokenization: Rust CETX blob
+  ≈0.0002–0.0004 s/task vs stock JSONL+render ≈0.024–0.117 s/task; prepared
+  tokenized-cache hits (Rust CEPB) bypass tokenization too. Python baselines kept.
+- **Redistribution: staged, publication blocked** — the upstream bundle ships no
+  LICENSE file (only EVAL_GAUNTLET.md, which states no redistribution terms);
+  hub auth exists (`ai-testack`) but terms are not clearly permitted.
+
+### Overlap audit (`benchmarks/step2_dataloading_audit.py`) — corrects the earlier 1.54s→0.32s
+
+The earlier sync 1.54 s vs overlap 0.32 s was a **cold-vs-warm artifact**: with
+matched inputs/cache state and identical sync boundaries, the cold-first arm
+ratio is 2.30× (one-time MPS kernel compilation lands in whichever arm runs
+first), but interleaved warm medians are sync 0.302 s vs overlap 0.297 s
+(**1.015× — no real gain** on this slice): transfer is 0.008 s vs forward
+0.277 s, so there is almost nothing to hide; `overlap_no_transfer` ≈
+`forward_only` (1.002×) and `sync_e2e` ≈ forward + transfer (1.06×). Warm
+component medians (10 repeats): rust warm load 0.0015 s, python 0.0173 s,
+collation 0.0020 s, transfer+sync 0.0080 s, enqueue-only 0.0076 s,
+forward-only 0.277 s. Overlap is worth revisiting only where transfer is a
+large fraction of step time (large batches on GPU).
+
+### Batched suffix scoring (`core_eval.hopper.prefix_prefill_score_hf`)
+
+Per-answer forwards + per-branch `copy.deepcopy` of the prefix cache are gone:
+one prefill forward per question, then ONE batched forward of all branch tails
+(right-padded, logical position_ids continuing at the prefix length, attention
+mask for unequal tails) against a batch-replicated prefix K/V built with
+tensor `.repeat` into a fresh temporary DynamicCache (no deepcopy, no persistent
+generation cache; v5 mutates passed caches in place, so the pristine prefix
+cache is never touched). `max_rows` chunks the suffix forwards. Matches the
+reference and the packed torch oracle exactly on MPS (winners, decisions,
+NLLs < 1e-4); perturbation of one answer's tail changes only that option's NLL;
+forward count is 1 prefill + ceil(options/max_rows) per question (recorded via
+LayoutStats). Measured in `step4_hopper` (`prefix_prefill_batched_suffix`).
+
+### Strict dispatch (`benchmarks/step4_strict.py`)
+
+Every advertised backend is exercised through the PUBLIC evaluator
+(`CoreEvaluator(strategy="packed", backend=..., strict=True)`) with a
+`DISPATCH_LOG` entry recorded at each backend's own kernel entry: on MPS,
+`torch` runs end-to-end; `fa3_varlen` / `paged_fa3` / `fa4_masked` each reach
+their kernel entry and raise their own precondition (CUDA/Hopper required) —
+no silent fallback (`strict_dispatch_ok: true`). `resolve_backend(strict=True)`
+rejects fallbacks by raising. HF Kernels artifact loading is pinned to an
+immutable revision (`KERNEL_ARTIFACT_REVISION`, verified via Hub commit sha;
+unset until the artifact is published).
+
+### Forward-only CUDA output-scoring kernel — source ready, GPU build pending
+
+`src/core_eval/kernels/output_scoring.cu` implements forward-only
+`candidate_logits` / `streaming_lse` / `fused_candidate_nll` (float32 accum,
+bias + native softcap preserved, streamed full-vocab LSE never materializes
+(N,V), rank mode needs no normalizer). Bindings build via
+`python -m core_eval.kernels.build_output --install` (nvcc + CUDA torch).
+This machine has no CUDA toolchain (`torch.version.cuda is None`, no nvcc),
+so **compilation, execution and any performance claim remain pending on
+Hopper**; `core_eval.scoring` auto-falls back to the PyTorch reference and
+records `backend_used`, and `--backend cuda` is strict (raises until built).
+Local M2 arms (step3_scoring_kernel, `--backend auto`): 0 winner flips on all
+modes; fused_candidate_rank fastest single-token arm (0.102 s), fused_proj_loss
+fastest multi-token (1.08 s vs 2.28 s selected CE), 0 flips.

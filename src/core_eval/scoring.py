@@ -27,6 +27,34 @@ scores in one host transfer.
 import torch
 import torch.nn.functional as F
 
+# Optional forward-only CUDA output-scoring kernel (kernels/output_scoring.cu,
+# built via `python -m core_eval.kernels.build_output --install`). When absent
+# (CPU/MPS hosts, or not built yet) every mode below uses the PyTorch reference
+# composition and records backend_used="torch"; nothing here claims fused-kernel
+# performance until the kernel is compiled and benchmarked on GPU.
+try:
+    import _core_eval_output_scoring as _cuda_out
+except ImportError:
+    _cuda_out = None
+
+
+def cuda_output_kernel_available():
+    """True when the forward-only CUDA output kernel is built and importable."""
+    return _cuda_out is not None
+
+
+def _resolve_backend(backend):
+    """backend: 'auto' | 'torch' | 'cuda'. Returns 'cuda' or 'torch'; strict
+    'cuda' raises when the kernel is not available (no silent fallback)."""
+    if backend == "cuda" and _cuda_out is None:
+        raise RuntimeError(
+            "CUDA output-scoring kernel not built; run "
+            "`python -m core_eval.kernels.build_output --install` on a host with "
+            "nvcc + a CUDA torch build (GPU-side only)")
+    if backend == "torch":
+        return "torch"
+    return "cuda" if _cuda_out is not None else "torch"
+
 
 def _head_parts(adapter):
     lm_head = getattr(adapter.model, "lm_head", None)
@@ -110,6 +138,48 @@ def near_ties(mean_nlls, tol=1e-6):
     return [(i, float(v - best)) for i, v in enumerate(t) if float(v - best) <= tol]
 
 
+def _expand_hidden_for_targets(hidden, targets):
+    """One shared-prompt hidden row (1, d) with C targets -> (C, d) for the
+    (N, D) x (N,) CUDA kernels (the torch path broadcasts instead)."""
+    t = targets.numel()
+    if hidden.size(0) == 1 and t != 1:
+        return hidden.expand(t, -1).contiguous()
+    return hidden.contiguous()
+
+
+def fused_candidate_logits_cuda(adapter, hidden, targets, softcap=None):
+    """CUDA kernel: candidate logits only (projection onto candidate weight rows)."""
+    weight, bias = _head_parts(adapter)
+    sc = softcap if softcap is not None else getattr(adapter.model, "logits_softcap", None)
+    return _cuda_out.candidate_logits(
+        _expand_hidden_for_targets(hidden, targets), weight,
+        targets.to(torch.long).to(hidden.device),
+        bias if bias is not None else torch.empty(0, device=hidden.device),
+        float(sc or 0.0))
+
+
+def streaming_lse_cuda(adapter, hidden, softcap=None):
+    """CUDA kernel: full-vocab log-sum-exp streamed per row, never (N, V)."""
+    weight, bias = _head_parts(adapter)
+    sc = softcap if softcap is not None else getattr(adapter.model, "logits_softcap", None)
+    return _cuda_out.streaming_lse(
+        hidden.contiguous(), weight,
+        bias if bias is not None else torch.empty(0, device=hidden.device),
+        float(sc or 0.0))
+
+
+def fused_candidate_nll_cuda(adapter, hidden, targets, softcap=None, exact=True):
+    """CUDA kernel: fused candidate scorer; exact=True streams the full-vocab LSE
+    in the same kernel and returns lse - cand, exact=False returns -cand (rank)."""
+    weight, bias = _head_parts(adapter)
+    sc = softcap if softcap is not None else getattr(adapter.model, "logits_softcap", None)
+    return _cuda_out.fused_candidate_nll(
+        _expand_hidden_for_targets(hidden, targets), weight,
+        targets.to(torch.long).to(hidden.device),
+        bias if bias is not None else torch.empty(0, device=hidden.device),
+        float(sc or 0.0), bool(exact))
+
+
 def batched_readback(tensors):
     """One host transfer for a list of device tensors (vs per-item .item())."""
     return [t.item() for t in tensors] if False else torch.stack(
@@ -118,16 +188,20 @@ def batched_readback(tensors):
 
 
 def score_single_token_question(adapter, prompt_ids, targets, device, pad_token_id,
-                                padded_width=None, mode="selected_proj"):
+                                padded_width=None, mode="selected_proj", backend="auto"):
     """Forward one shared prompt once; score all single-token options.
 
     mode: full_proj_gather (one full-vocab projection of the row + gather),
           selected_proj (project only the last position's hidden row),
           fused_candidate_rank (candidate logits only — ranking),
           fused_candidate_exact (candidate logits + streamed full-vocab LSE).
+    backend: 'auto' uses the CUDA kernel for the fused modes when built, else
+          the PyTorch reference; 'torch' forces the reference; 'cuda' is strict
+          (raises when the kernel is not built — no silent fallback).
     Returns dict {mean_nll per option (exact NLL; rank mode uses logit margins),
-    winner, mode}.
+    winner, mode, backend_used}.
     """
+    be = _resolve_backend(backend)
     ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
     if padded_width is not None and padded_width > ids.size(1):
         ids = F.pad(ids, (0, padded_width - ids.size(1)), value=pad_token_id)
@@ -140,22 +214,32 @@ def score_single_token_question(adapter, prompt_ids, targets, device, pad_token_
         cand = row[tgts]
         lse = torch.logsumexp(row.float(), dim=-1)
         nll = (lse - cand.float())
+        be_used = "torch"
     elif mode == "selected_proj":
         logits = adapter.project_logits(ids, last)  # (1, V)
         row = logits[0]
         cand = row[tgts]
         lse = torch.logsumexp(row.float(), dim=-1)
         nll = lse - cand.float()
+        be_used = "torch"
     elif mode == "fused_candidate_rank":
         hidden = adapter.hidden_at(ids, last)       # (1, d)
-        cand = fused_candidate_logits(adapter, hidden, tgts)  # (C,)
+        if be == "cuda":
+            cand = fused_candidate_logits_cuda(adapter, hidden, tgts)  # (C,)
+        else:
+            cand = fused_candidate_logits(adapter, hidden, tgts)  # (C,)
         nll = -cand  # ranking proxy: shared normalizer -> argmin(-logit) == argmin(nll)
+        be_used = be
     elif mode == "fused_candidate_exact":
         hidden = adapter.hidden_at(ids, last)
-        cand = fused_candidate_logits(adapter, hidden, tgts)
-        lse = streaming_lse(adapter, hidden)
-        nll = exact_nll_from(cand, lse.expand_as(cand))
+        if be == "cuda":
+            nll = fused_candidate_nll_cuda(adapter, hidden, tgts, exact=True).reshape(-1)
+        else:
+            cand = fused_candidate_logits(adapter, hidden, tgts)
+            lse = streaming_lse(adapter, hidden)
+            nll = exact_nll_from(cand, lse.expand_as(cand))
+        be_used = be
     else:
         raise ValueError(mode)
     winner = int(torch.argmin(nll).item())
-    return {"mean_nll": nll.tolist(), "winner": winner, "mode": mode}
+    return {"mean_nll": nll.tolist(), "winner": winner, "mode": mode, "backend_used": be_used}

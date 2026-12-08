@@ -13,8 +13,10 @@ wheels/
 # Disposable checkouts, downloads, logs and caches
 .tmp/
 
-# Benchmark artifacts (large); small JSON summaries live in results/
-results/
+# Benchmark artifacts: raw local JSON/parts stay out of Git; only the results
+# README (verified Hopper summaries + unrun cases) is committed.
+results/*.json
+results/parts/
 
 # rust
 rust/*/target

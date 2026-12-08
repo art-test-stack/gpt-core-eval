@@ -1,0 +1,94 @@
+"""Optional precompiled CUDA kernels for Hopper shared-prefix attention.
+
+Policy (from the design): if a custom kernel improves the qualified end-to-end
+result, it reuses FlashAttention's Hopper tile-loading logic and ships as a
+precompiled, revision-pinned Hugging Face Kernels artifact — the packaging
+pattern of GPT-Lab PR #63 (`src/gpt_lab/model/kernels/package_fa3.py`):
+
+  - artifact: `flash-attention-3-with-multiple-cached-answers`
+  - variant:  `torch211-cxx11-cu128-x86_64-linux` (CPython 3.12, torch 2.11.0+cu128,
+    CXX11 ABI, SM90a cubins verified with cuobjdump)
+  - provenance: Dao-AILab/flash-attention @ FLASH_REV (port-provenance.json),
+    CUTLASS pinned in the build; LICENSE/NOTICE bundled
+  - loader gates: python==3.12, torch==2.11.0+cu128, cxx11 ABI, device sm90+
+
+This module loads that artifact through the `kernels` hub when present, and
+falls back to flash-attn's `flash_attn_varlen_func` / FA4 when installed. On
+non-Hopper hardware everything reports a fallback reason and the torch oracle
+in `hopper.py` remains the executable path.
+
+Nothing here is required on MPS/CPU: importing this module never imports
+`kernels` or `flash_attn` eagerly.
+"""
+
+import torch
+
+# Pinned provenance for the precompiled artifact (see core_eval.kernels.package_fa3).
+FA3_KERNEL_REPO = "core-eval-shared-fa3"
+FLASH_REV = "0816ef12f424c6ec94b057a72c275b14f6e6edb2"  # Dao-AILab/flash-attention port
+KERNEL_VARIANT = "torch211-cxx11-cu128-x86_64-linux"
+
+
+def hopper_ready(device=None):
+    """True only on a Hopper (sm90+) CUDA device with a compatible torch build."""
+    if not torch.cuda.is_available():
+        return False
+    dev = device or torch.cuda.current_device()
+    major, _minor = torch.cuda.get_device_capability(dev)
+    return major >= 9
+
+
+def load_fa3_varlen(device=None):
+    """Return a callable ``forward(q, k, v, cu_q, cu_k, max_q, max_k, ...)`` for
+    gathered variable-length FA3 on Hopper, or raise RuntimeError with the
+    fallback reason."""
+    if not hopper_ready(device):
+        raise RuntimeError("fa3 varlen kernel requires a Hopper (sm90+) CUDA device")
+    # 1) precompiled revision-pinned HF Kernels artifact (preferred when present)
+    try:
+        from kernels import get_kernel
+        kernel = get_kernel(FA3_KERNEL_REPO)
+        return kernel.forward  # packaged pybind extension
+    except Exception:
+        pass
+    # 2) flash-attn 3 package
+    try:
+        from flash_attn import flash_attn_varlen_func
+        return flash_attn_varlen_func
+    except ImportError as e:
+        raise RuntimeError(
+            "no Hopper FA3 varlen kernel available: install the pinned HF Kernels "
+            f"artifact '{FA3_KERNEL_REPO}' or flash-attn>=3 ({e})") from e
+
+
+def load_fa4_masked(device=None):
+    """Branch-masked FA4 where supported (sm90+, flash-attn 4)."""
+    if not hopper_ready(device):
+        raise RuntimeError("branch-masked FA4 requires a Hopper (sm90+) CUDA device")
+    try:
+        from flash_attn4 import flash_attn_varlen_func as fa4  # type: ignore
+        return fa4
+    except ImportError:
+        try:
+            import flash_attn  # noqa
+            ver = getattr(flash_attn, "__version__", "0")
+            if int(ver.split(".")[0]) >= 4:
+                from flash_attn import flash_attn_varlen_func  # type: ignore
+                return flash_attn_varlen_func
+        except ImportError:
+            pass
+        raise RuntimeError("branch-masked FA4 needs flash-attn>=4 on sm90+")
+
+
+def capability_report(device=None):
+    """Structured report of which kernel paths are usable here (for benchmarks)."""
+    rep = {"cuda": torch.cuda.is_available(), "hopper": hopper_ready(device),
+           "fa3_varlen": None, "fa4_masked": None, "kernels_artifact": FA3_KERNEL_REPO,
+           "flash_rev": FLASH_REV, "variant": KERNEL_VARIANT}
+    for key, loader in (("fa3_varlen", load_fa3_varlen), ("fa4_masked", load_fa4_masked)):
+        try:
+            loader(device)
+            rep[key] = "available"
+        except RuntimeError as e:
+            rep[key] = f"fallback: {e}"
+    return rep

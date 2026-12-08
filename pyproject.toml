@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "core-eval"
+version = "0.1.0"
+description = "Fast, numerically faithful CORE evaluation for in-memory LLMs (Apple MPS and Hopper GPUs)."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "torch>=2.6",
+    "jinja2>=3.1",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+# Benchmark-only extras. The package itself never imports transformers.
+bench = [
+    "transformers>=4.51",
+    "numpy>=1.26",
+]
+hopper = [
+    "flash-attn>=3.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+core_eval = ["py.typed", "kernels/*.cu", "kernels/*.cuh", "kernels/*.py"]

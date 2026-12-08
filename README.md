@@ -1,0 +1,161 @@
+# core-eval
+
+Fast, numerically faithful evaluation of the [CORE benchmark](https://arxiv.org/abs/2406.11794)
+for a model that is already in memory, during LLM pretraining. First consumer: GPT-Lab's
+trainer evaluation hook.
+
+The package is small and independently installable: it needs only `torch`, `jinja2` and
+`pyyaml` (verified on Python 3.12 / PyTorch 2.11 — GPT-Lab's environment — without GPT-Lab,
+Eval-Lab, or transformers installed). It evaluates a live model object through a thin
+adapter (`GPTLabAdapter` for GPT-Lab's `DenseTransformer`, `HFAdapter` for HuggingFace
+causal LMs such as SmolLM2), runs locally on Apple MPS, and has a guarded optimized
+inference path for Hopper GPUs (FA3 varlen / FA4 / paged FA3).
+
+## Compatibility target
+
+Pinned reference: GPT-Lab `src/gpt_lab/evaluate/core.py` at commit
+`3a2b132a442c0896edd6c2f976c3ca43e885bf5c` (itself adapted from nanochat's
+`core_eval.py`, MIT Andrej Karpathy), cross-checked against Eval-Lab
+`src/eval_lab/tasks/core.py` at `0bce1fd882ba0df121f6710d37dca93f51675471`,
+GPT-Lab PR #61 (`b4ec6bd6…`), PR #62 (`69f2d1d9…`), PR #63 (`9267733b…`), and TRL PR #7328.
+
+Recorded evaluation configuration:
+
+| Item | Value |
+|---|---|
+| Task bundle | `eval_bundle.zip` from `https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip`, sha256 `90a7c19e28ee7a52b4f6e1f87658deb9fde7f63deba2379045bdb1fe9ea5d200` (22 `icl_tasks` in `core.yaml`, random baselines in `eval_meta_data.csv`) |
+| Workload slice | `max_per_task=16` → the 352-question slice (16 × 22 tasks) used in PRs #61/#62; cap-500 and full CORE use the same code path |
+| Few-shot selection | `random.Random(1234 + idx).sample(all indices except idx, num_fewshot)`; task data shuffled with `random.Random(1337)` **before** the cap slice — the cap changes the few-shot pool, so a cap-500 run cannot be reproduced by slicing a fully prepared dataset |
+| Tokenizer | bundle tokenizer for GPT-Lab models; `HuggingFaceTB/SmolLM2-360M` @ `f8027fd0eaeea54caa13c31d31b9fdc459c38b49` with BOS prepended manually (`add_special_tokens=False`) for HF models |
+| Checkpoints | native GPT-Lab `DenseTransformer` checkpoint (benchmark: seeded `gptlab-tiny`, 6 layers, d_model 384, vocab 49152, BF16, max_context 2048, SDPA) and `SmolLM2-360M` @ `f8027fd0…` BF16, SDPA, `max_seq_len=2048` |
+| Context length / cropping | `model.max_seq_len` (2048); over-length rows keep the **last** `max_seq_len` tokens and spans shift down (stock order) |
+| Dtype | BF16 weights, float32 loss (stock upcasts logits before the loss) |
+
+Stock order of rendering (jinja2 templates, byte-identical), tokenization, and cropping is
+preserved in `core_eval/data.py`. All three scoring modes follow the reference:
+
+- **multiple choice**: lowest mean NLL over the option's scored continuation wins; exact
+  ties go to the **first** option (`mean_losses.index(min(mean_losses))` semantics).
+- **schema**: the common suffix is scored under each candidate context, same tie rule.
+- **language modeling**: every teacher-forced target token in the span must match its
+  argmax prediction.
+
+Per-task scores are aggregated exactly like stock: accuracy, centered result
+`(acc - 0.01*random)/(1 - 0.01*random)`, `core/accuracy`, `core/core`.
+
+## Install
+
+```bash
+pip install .            # or: uv pip install .
+```
+
+Python ≥ 3.12. No GPT-Lab / Eval-Lab / transformers dependency (transformers is only used
+by the benchmark runners and the optional `HFAdapter`).
+
+## Usage
+
+```python
+from core_eval import CoreEvaluator, HFAdapter, HFTokenizerAdapter
+
+adapter = HFAdapter(hf_model, max_seq_len=2048)          # or GPTLabAdapter(gpt_lab_model)
+tok = HFTokenizerAdapter(hf_tokenizer)
+
+ev = CoreEvaluator(data_dir="path/with/eval_bundle", strategy="single_token",
+                   cache_dir="path/to/prepared-cache")
+results = ev.evaluate(adapter, tok, device, max_per_task=16)   # stock-shaped dict
+# results["core/core"], results["core/accuracy"], results["all_core_results"], ...
+```
+
+`evaluate` runs under `torch.inference_mode()` with `eval()` semantics and restores the
+model's previous training state afterwards. Strategies (`core_eval/evaluator.py`):
+
+| strategy | what it does |
+|---|---|
+| `reference` | stock: one forward per question, options batched, full `(B,T,V)` projection |
+| `batched` | multiple questions per forward under a token budget (`max_questions` / `token_budget` / `padded_width`), question/choice identity preserved |
+| `selected` | `batched` + project only the predictor positions through the model's native `lm_head` (vocab trim, softcap, float32 loss and tie handling stay in the model's own code) |
+| `single_token` | PR #62's shortcut batched across questions: eligible questions (shared cropped prompt, one scored token per option) forward one prompt row; the last prompt state scores every option |
+
+Prepared token IDs, offsets, score spans and labels are cached per
+`(bundle, dataset, task meta, cap, tokenizer, max_seq_len, prepare-version)` fingerprint
+(`core_eval.data.PreparedCache`); cold preparation and warm loading are timed separately.
+
+## Layout
+
+```
+src/core_eval/
+├── __init__.py     # public API
+├── data.py         # bundle download/verify, stock-order render/tokenize/crop, fingerprinted cache
+├── model.py        # GPTLabAdapter / HFAdapter / HFTokenizerAdapter, inference-mode context
+├── strategies.py   # reference, multi-question batching, selected-position head, single-token
+├── evaluator.py    # CoreEvaluator entry point (stock-shaped results) + step-1 workload measure
+├── hopper.py       # step-4 shared-prefix layout + strategies (torch oracle, FA3 varlen, FA4, prefill)
+├── kernels.py      # guarded loader for the optional precompiled Hopper kernel
+└── kernels/        # CUDA sources + build/packaging for the shared-prefix FA3 kernel (SM90a)
+benchmarks/         # runnable benchmark entry points (see below)
+tests/              # dependency-free unit tests (python -m pytest tests/)
+results/            # measured JSON reports + README with the numbers
+```
+
+## Benchmarks
+
+Run from the repo root with a Python 3.12 + torch 2.11 environment. All commands take
+`--data-dir` (default `.tmp/codex/data`; the bundle is downloaded and sha256-verified
+automatically), `--device` (default: MPS if available), `--model`, `--cap`, and `--out`.
+
+Local smoke tests (this laptop, 16 GB RAM, MPS) use the default tiny model `hf-nano`
+(<1M params, 4 layers, built on the fly — no downloads) and short contexts. Each arm in
+its own process (the MPS driver OOMs on many distinct tensor shapes per process), with a
+fixed padded width to bound shapes:
+
+```bash
+PY=/path/to/python   # e.g. GPT-Lab's .venv/bin/python on the author's machine
+$PY benchmarks/step1_workload.py --model hf-nano --device mps --cap 16 --out results/step1_workload_hfnano_cap16.json
+$PY benchmarks/step2_batching.py --model hf-nano --device mps --cap 16 --max-seq-len 256 --clamp-crop --padded-width 256 --out results/step2_hfnano_cap16.json
+$PY benchmarks/step3_head.py     --model hf-nano --device mps --cap 16 --max-seq-len 256 --clamp-crop --padded-width 256 --out results/step3_hfnano_cap16.json
+$PY benchmarks/step4_hopper.py   --model hf-nano --device mps --cap 16 --max-seq-len 256 --clamp-crop --budget 512 --out results/step4_hopper_hfnano_cap16.json
+$PY benchmarks/step5_verify.py   --model hf-nano --device mps --cap 16 --max-seq-len 256 --clamp-crop --out results/step5_hfnano_cap16.json
+$PY benchmarks/parity_stock.py   --model hf-nano --device mps --cap 16 --max-seq-len 256 --clamp-crop --skip-full --out results/parity_stock_hfnano_cap16.json
+```
+
+`--max-seq-len 256 --clamp-crop` is a **local-test-only** deviation: stock asserts the
+score span survives cropping (true at the reference 2048 context); `clamp_crop` clamps
+span indices into the cropped row instead. GPU runs use the real 2048 context, where the
+stock asserts hold and no clamping happens. GPU benchmark machines additionally use
+`--model gptlab-tiny|gptlab-nano|smollm2` (native GPT-Lab checkpoints / SmolLM2-360M) at
+full context; `benchmarks/gptlab_packed.py` wires the packed layout into a native GPT-Lab
+model there.
+
+See `results/README.md` for the measured numbers on Apple M2 Pro (MPS) and the list of
+Hopper measurements still pending.
+
+## Package boundaries
+
+`src/core_eval/` never imports gpt_lab, eval-lab or transformers — it talks to models
+through adapters (`GPTLabAdapter` is duck-typed against GPT-Lab's call signature, so no
+import is needed). GPT-Lab is only referenced by the benchmark runners under
+`benchmarks/` (e.g. `parity_stock.py` replays the pinned evaluator, `gptlab_packed.py`
+wires the packed layout into a native GPT-Lab model) and those are meant for the GPU
+benchmark machines. Locally, benchmarks default to `hf-nano`: a tiny (<1M params, 4
+layers) HuggingFace Llama built and checkpointed on the fly — no downloads, no gpt-lab.
+
+## Step 4 (Hopper) notes
+
+`core_eval/hopper.py` builds a packed shared-prefix layout (unique prompt + branch tokens
+forwarded once; each segment gathers its root-to-branch K/V, TRL PR #7328 style) and can
+score it with a portable torch SDPA oracle (exact, runs on MPS/CPU — validated bitwise
+against stock on GPT-Lab models), with one `flash_attn_varlen_func` call on Hopper
+(bf16, head dims 64/128, MHA/GQA, variable lengths/batch sizes), branch-masked FA4 where
+supported, PR #63's paged FA3, or prefix-prefill + batched suffix scoring via a KV cache.
+Branch-local positions keep RoPE identical to the stock per-option rows; prompt attention
+stays causal, siblings and unrelated questions stay isolated, and sliding windows follow
+branch-local positions. RoPE scaling is checked before sharing states across differently
+sized forwards. On non-Hopper hardware every kernel path reports a fallback reason and the
+MPS path stays usable. The custom Hopper kernel source lives **in this package** at `src/core_eval/kernels/`
+(`shared_fa3.cu` reuses FlashAttention's Hopper tile-loading logic via the pinned FA3
+port + CUTLASS, with the shared-K/V page tile-table dispatch adapted from GPT-Lab PR
+#63; `build_fa3.py` compiles for SM90a; `package_fa3.py` stages the precompiled,
+revision-pinned Hugging Face Kernels artifact `core-eval-shared-fa3`, variant
+`torch211-cxx11-cu128-x86_64-linux`, with LICENSE/NOTICE/provenance bundled).
+`core_eval/kernels.py` loads it at runtime on Hopper only (guarded; MPS/CPU never
+import it) and falls back to flash-attn's FA3 varlen / FA4 or the torch oracle.

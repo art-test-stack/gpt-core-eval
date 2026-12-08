@@ -1,0 +1,283 @@
+"""Portable entry point (CoreEvaluator) + step-1 workload measurement.
+
+Usage:
+    from core_eval import CoreEvaluator, HFAdapter, HFTokenizerAdapter
+    ev = CoreEvaluator(data_dir="...", strategy="selected")
+    results = ev.evaluate(adapter, tokenizer, device, max_per_task=16)
+
+`evaluate` runs under torch.inference_mode() with eval() semantics and restores
+the model's previous training state. Results mirror the stock log_dict:
+core/accuracy, core/core, core/step_time_ms, all_core_results (per-task
+accuracy, num_examples, random_baseline, centered_result, elapsed_time), plus
+a "core/strategy" tag and preparation timing.
+"""
+
+import os
+import statistics
+import time
+
+import torch
+
+from .data import (PreparedCache, bundle_sha256, ensure_bundle, fingerprint,
+                   load_random_baselines, load_task_data, load_tasks, prepare_task,
+                   shared_prompt_single_token, task_meta_of)
+from .model import inference_eval_mode
+from .strategies import (TaskTimer, aggregate, centered_result, evaluate_task_batched,
+                         evaluate_task_reference, score_batch_selected,
+                         score_batch_single_token)
+
+STRATEGIES = ("reference", "batched", "selected", "single_token")
+
+
+class CoreEvaluator:
+    def __init__(self, data_dir, cache_dir=None, strategy="reference",
+                 max_questions=None, token_budget=None, padded_width=None,
+                 max_example_len=None, clamp_crop=False,
+                 bundle_url=None):
+        self.data_dir = os.fspath(data_dir)
+        self.bundle_dir = ensure_bundle(self.data_dir,
+                                        url=bundle_url or "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip")
+        self.cache = PreparedCache(cache_dir) if cache_dir else None
+        if strategy not in STRATEGIES:
+            raise ValueError(f"strategy must be one of {STRATEGIES}")
+        self.strategy = strategy
+        self.max_questions = max_questions
+        self.token_budget = token_budget
+        self.padded_width = padded_width
+        self.max_example_len = max_example_len
+        self.clamp_crop = clamp_crop
+
+    def evaluate(self, adapter, tokenizer, device, max_per_task=-1, tokenizer_fp="unknown",
+                 rank=0, world_size=1):
+        """Run CORE. Returns the stock-shaped results dict plus diagnostics."""
+        model = adapter.model
+        pad_token_id = tokenizer.get_bos_token_id()
+        max_seq_len = getattr(adapter, "max_seq_len", None)
+
+        tasks = load_tasks(self.bundle_dir)
+        baselines = load_random_baselines(self.bundle_dir)
+
+        prep_cold_s = 0.0
+        prep_warm_s = 0.0
+        task_results = {}
+
+        with inference_eval_mode(model):
+            for task in tasks:
+                timer = TaskTimer()
+                meta = task_meta_of(task)
+                label = meta["label"]
+                data, full_len = load_task_data(self.bundle_dir, meta, max_per_task)
+
+                fp = None
+                prepared = None
+                if self.cache is not None:
+                    fp = fingerprint(self.bundle_dir, meta, max_per_task,
+                                     tokenizer_fp, max_seq_len, self.clamp_crop)
+                    t0 = time.perf_counter()
+                    prepared = self.cache.load(fp)
+                    prep_warm_s += time.perf_counter() - t0
+                if prepared is None:
+                    t0 = time.perf_counter()
+                    prepared = prepare_task(tokenizer, data, meta, max_seq_len,
+                                            clamp_crop=self.clamp_crop)
+                    prep_cold_s += time.perf_counter() - t0
+                    if self.cache is not None:
+                        self.cache.save(fp, meta["task_type"], prepared)
+                if self.max_example_len is not None:
+                    kept = [p for p in prepared if max(p.row_lengths()) <= self.max_example_len]
+                    skipped = len(prepared) - len(kept)
+                    prepared = kept
+                else:
+                    skipped = 0
+
+                if self.strategy == "reference":
+                    accuracy, details = evaluate_task_reference(
+                        adapter, prepared, pad_token_id, device, rank, world_size,
+                        padded_width=self.padded_width)
+                elif self.strategy == "batched":
+                    accuracy, details = evaluate_task_batched(
+                        adapter, prepared, pad_token_id, device,
+                        max_questions=self.max_questions, token_budget=self.token_budget,
+                        padded_width=self.padded_width, rank=rank, world_size=world_size)
+                elif self.strategy == "selected":
+                    accuracy, details = self._evaluate_selected(
+                        adapter, prepared, pad_token_id, device, single_token=False,
+                        rank=rank, world_size=world_size)
+                else:
+                    accuracy, details = self._evaluate_selected(
+                        adapter, prepared, pad_token_id, device, single_token=True,
+                        rank=rank, world_size=world_size)
+
+                rb = baselines[label]
+                task_results[label] = {
+                    "accuracy": accuracy,
+                    "num_examples": len(prepared),
+                    "num_examples_total": len(data),
+                    "examples_skipped_long": skipped,
+                    "random_baseline": rb,
+                    "centered_result": centered_result(accuracy, rb),
+                    "elapsed_time": timer.elapsed(),
+                }
+                if rank == 0:
+                    for d in details:
+                        d["task"] = label
+                    task_results[label]["details"] = details
+
+        results = aggregate(task_results)
+        results["core/max_per_task"] = max_per_task
+        results["core/strategy"] = self.strategy
+        results["core/prep_cold_s"] = prep_cold_s
+        results["core/prep_warm_s"] = prep_warm_s
+        return results
+
+    def _evaluate_selected(self, adapter, prepared_list, pad_token_id, device,
+                           single_token, rank, world_size):
+        from .strategies import plan_batches_for
+        local = prepared_list[rank::world_size]
+        batches = plan_batches_for(local, max_questions=self.max_questions,
+                                   token_budget=self.token_budget,
+                                   padded_width=self.padded_width)
+        correct = torch.zeros(len(prepared_list), dtype=torch.float32)
+        details = []
+        scorer = score_batch_single_token if single_token else score_batch_selected
+        for batch_indices in batches:
+            batch = [local[i] for i in batch_indices]
+            results = scorer(adapter, batch, pad_token_id, device,
+                             padded_width=self.padded_width)
+            for qi, res in zip(batch_indices, results):
+                pos = rank + qi * world_size
+                correct[pos] = float(res["correct"])
+                details.append({"idx": local[qi].idx, **res})
+        accuracy = correct.mean().item() if len(correct) else 0.0
+        return accuracy, details
+
+
+def evaluate_core(adapter, tokenizer, device, data_dir, max_per_task=-1, **kwargs):
+    """Convenience wrapper mirroring gpt_lab.evaluate.core.evaluate_core's role."""
+    ev = CoreEvaluator(data_dir, **kwargs)
+    return ev.evaluate(adapter, tokenizer, device, max_per_task=max_per_task)
+
+
+# -----------------------------------------------------------------------------
+# Step-1 workload measurement
+# -----------------------------------------------------------------------------
+
+def _dist(values):
+    if not values:
+        return {}
+    vs = sorted(values)
+    n = len(vs)
+    return {
+        "count": n, "min": vs[0],
+        "p05": vs[max(0, int(0.05 * n) - 1)], "p25": vs[max(0, int(0.25 * n) - 1)],
+        "median": vs[n // 2], "p75": vs[min(n - 1, int(0.75 * n))],
+        "p95": vs[min(n - 1, int(0.95 * n) - 1)], "max": vs[-1],
+        "mean": statistics.fmean(values), "total": sum(values),
+    }
+
+
+def measure_slice(tokenizer, data_dir, cap=16, max_seq_len=None, tokenizer_fp=None,
+                  cache=None, verbose=False, clamp_crop=False):
+    """Workload distributions over a capped CORE slice (default cap=16 -> the
+    352-question slice): prompt/answer lengths, choices, stock padding,
+    single-token choices, shareable prefix tokens, eligible-question and
+    shareable-token fractions."""
+    bundle_dir = ensure_bundle(data_dir)
+    tasks = load_tasks(bundle_dir)
+
+    report = {"cap": cap, "max_seq_len": max_seq_len, "tokenizer_fp": tokenizer_fp,
+              "tasks": {}, "aggregate": {}}
+    agg = {"questions": 0, "rows": 0, "prompt_len": [], "answer_len": [], "row_len": [],
+           "choices": [], "padding_stock": [], "single_token_options": 0, "total_options": 0,
+           "eligible_questions": 0, "mc_questions": 0, "mc_rows": 0, "mc_tokens_stock": 0,
+           "mc_tokens_shared": 0}
+
+    for task in tasks:
+        meta = task_meta_of(task)
+        label = meta["label"]
+        data, full_len = load_task_data(bundle_dir, meta, cap)
+        if cache is not None:
+            fp = fingerprint(bundle_dir, meta, cap, tokenizer_fp, max_seq_len, clamp_crop)
+            prepared = cache.load(fp)
+            if prepared is None:
+                prepared = prepare_task(tokenizer, data, meta, max_seq_len, clamp_crop=clamp_crop)
+                cache.save(fp, meta["task_type"], prepared)
+        else:
+            prepared = prepare_task(tokenizer, data, meta, max_seq_len, clamp_crop=clamp_crop)
+
+        t = {"task_type": meta["task_type"], "num_examples": len(data), "full_length": full_len,
+             "num_fewshot": meta["num_fewshot"], "prompt_len": [], "answer_len": [],
+             "row_len": [], "choices": [], "padding_stock": [], "single_token_options": 0,
+             "total_options": 0, "eligible_single_token": 0, "shared_prefix_tokens": [],
+             "cropped_rows": 0, "mc_tokens_stock": 0, "mc_tokens_shared": 0}
+        for p in prepared:
+            from .data import common_prefix_length
+            width = max(p.row_lengths())
+            eligible = shared_prompt_single_token(p) is not None
+            prefix = common_prefix_length(p)
+            for oi in range(p.num_options):
+                alen = p.ends[oi] - p.starts[oi]
+                rlen = len(p.tokens[oi])
+                t["answer_len"].append(alen)
+                t["row_len"].append(rlen)
+                t["padding_stock"].append(width - rlen)
+                t["prompt_len"].append(p.starts[oi])
+                t["total_options"] += 1
+                if alen == 1:
+                    t["single_token_options"] += 1
+                if max_seq_len is not None and rlen == max_seq_len:
+                    t["cropped_rows"] += 1
+            t["choices"].append(p.num_options)
+            t["shared_prefix_tokens"].append(prefix)
+            if eligible:
+                t["eligible_single_token"] += 1
+            if p.task_type == "multiple_choice":
+                t["mc_tokens_stock"] += sum(p.row_lengths())
+                t["mc_tokens_shared"] += prefix + sum(p.ends[oi] - p.starts[oi]
+                                                      for oi in range(p.num_options))
+            agg["questions"] += 1
+            agg["rows"] += p.num_options
+            agg["prompt_len"] += [p.starts[oi] for oi in range(p.num_options)]
+            agg["answer_len"] += [p.ends[oi] - p.starts[oi] for oi in range(p.num_options)]
+            agg["row_len"] += p.row_lengths()
+            agg["choices"].append(p.num_options)
+            agg["padding_stock"] += [width - len(r) for r in p.tokens]
+            agg["single_token_options"] += sum(1 for oi in range(p.num_options)
+                                               if p.ends[oi] - p.starts[oi] == 1)
+            agg["total_options"] += p.num_options
+            if eligible:
+                agg["eligible_questions"] += 1
+            if p.task_type == "multiple_choice":
+                agg["mc_questions"] += 1
+                agg["mc_rows"] += p.num_options
+                agg["mc_tokens_stock"] += sum(p.row_lengths())
+                agg["mc_tokens_shared"] += prefix + sum(
+                    p.ends[oi] - p.starts[oi] for oi in range(p.num_options))
+
+        t_out = {k: v for k, v in t.items() if k not in (
+            "prompt_len", "answer_len", "row_len", "choices", "padding_stock",
+            "shared_prefix_tokens")}
+        for key in ("prompt_len", "answer_len", "row_len", "choices", "padding_stock",
+                    "shared_prefix_tokens"):
+            t_out[key] = _dist(t[key])
+        report["tasks"][label] = t_out
+        if verbose:
+            print(f"{label}: {t_out['num_examples']} examples, type={meta['task_type']}")
+
+    report["aggregate"] = {
+        "questions": agg["questions"], "rows": agg["rows"],
+        "choices_per_question": _dist(agg["choices"]),
+        "prompt_len": _dist(agg["prompt_len"]), "answer_len": _dist(agg["answer_len"]),
+        "row_len": _dist(agg["row_len"]), "padding_stock": _dist(agg["padding_stock"]),
+        "single_token_option_fraction": agg["single_token_options"] / max(1, agg["total_options"]),
+        "eligible_single_token_question_fraction": agg["eligible_questions"] / max(1, agg["questions"]),
+        "eligible_single_token_questions": agg["eligible_questions"],
+        "mc_questions": agg["mc_questions"], "mc_rows": agg["mc_rows"],
+        "mc_token_sharing_saved_fraction": (
+            (agg["mc_tokens_stock"] - agg["mc_tokens_shared"]) / agg["mc_tokens_stock"]
+            if agg["mc_tokens_stock"] else 0.0),
+        "mc_tokens_stock": agg["mc_tokens_stock"], "mc_tokens_shared": agg["mc_tokens_shared"],
+        "mc_tokens_saved": agg["mc_tokens_stock"] - agg["mc_tokens_shared"],
+        "all_tokens_stock": sum(agg["row_len"]),
+    }
+    return report

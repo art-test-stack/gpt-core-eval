@@ -15,3 +15,9 @@ wheels/
 
 # Benchmark artifacts (large); small JSON summaries live in results/
 results/
+
+# rust
+rust/*/target
+
+# Rust build artifacts
+rust/*/target/

@@ -1,0 +1,16 @@
+[package]
+name = "core_eval_dataloader"
+version = "0.1.0"
+edition = "2021"
+description = "Rust data-loading path for core-eval prepared caches (reads the .corebin sidecar directly, no torch/pickle on the read path)"
+license = "MIT"
+
+[lib]
+name = "_core_eval_dataloader"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["extension-module"] }
+
+[profile.release]
+opt-level = 3

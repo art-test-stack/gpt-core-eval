@@ -10,14 +10,15 @@ from dataclasses import dataclass
 EVAL_BUNDLE_URL = "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip"
 EVAL_BUNDLE_SHA256 = "90a7c19e28ee7a52b4f6e1f87658deb9fde7f63deba2379045bdb1fe9ea5d200"
 
-# Stock seeds (GPT-Lab evaluate_core @ 3a2b132a...): shuffle with 1337, then cap;
-# few-shot pool with 1234 + example index, excluding the example itself.
+# Pinned stock scorer seeds (revision pins are recorded under benchmarks/):
+# shuffle with 1337, then cap; few-shot pool with 1234 + example index,
+# excluding the example itself.
 SHUFFLE_SEED = 1337
 FEWSHOT_SEED_OFFSET = 1234
 
 # Bump when the prepared-record layout or rendering/cropping logic changes, so
 # stale fingerprinted caches are never silently reused.
-PREPARE_VERSION = "1"
+PREPARE_VERSION = "2"
 
 import torch
 import yaml
@@ -209,6 +210,7 @@ class PreparedExample:
     ends: list                # scored span end per row (exclusive)
     gold: int
     idx: int = -1             # index within the (capped, shuffled) task data
+    info: dict = None         # optional per-example records (cropping etc.)
 
     @property
     def num_options(self):
@@ -233,8 +235,8 @@ def stack_sequences(tokens, pad_token_id):
 def _tokenize(tokenizer, prompts, bos_id):
     """Normalize tokenizer call conventions.
 
-    GPT-Lab's tokenizer: tokenizer(prompts, prepend=bos_id) -> list[list[int]].
-    Eval-Lab/HF convention: tokenizer(prompts, prepend=bos_id)["input_ids"].
+    Pinned convention: tokenizer(prompts, prepend=bos_id) -> list[list[int]].
+    Dict-style tokenizers: tokenizer(prompts, prepend=bos_id)["input_ids"].
     HFTokenizerAdapter already prepends BOS itself and returns list[list[int]].
     """
     out = tokenizer(prompts, prepend=bos_id)
@@ -311,8 +313,32 @@ def sample_fewshot(idx, data, num_fewshot):
     return [data[i] for i in fewshot_indices]
 
 
-def prepare_example(idx, tokenizer, data, task_meta, max_seq_len=None, clamp_crop=False):
-    """Render, tokenize and crop one example; returns a PreparedExample."""
+def crop_info_for(tokens, starts, ends, max_seq_len, clamp):
+    """Per-example cropping record: rows cropped, spans shifted by cropping, and
+    spans additionally clamped (only possible with clamp=True)."""
+    info = {"rows_cropped": 0, "spans_shifted": 0, "spans_clamped": 0}
+    if max_seq_len is None:
+        return info
+    for t, s, e in zip(tokens, starts, ends):
+        if len(t) > max_seq_len:
+            info["rows_cropped"] += 1
+            info["spans_shifted"] += 1
+            crop = len(t) - max_seq_len
+            if clamp:
+                s2 = max(1, s - crop)
+                e2 = min(len(t) - crop, max(e - crop, s2 + 1))
+                if s2 != s - crop or e2 != e - crop:
+                    info["spans_clamped"] += 1
+    return info
+
+
+def prepare_example(idx, tokenizer, data, task_meta, max_seq_len=None, clamp_crop=False,
+                    track_crop=False):
+    """Render, tokenize and crop one example; returns a PreparedExample.
+
+    With track_crop=True the example's `info` field records cropping and
+    changed score spans (rows cropped, spans shifted, spans clamped).
+    """
     item = data[idx]
     task_type = task_meta["task_type"]
     num_fewshot = task_meta["num_fewshot"]
@@ -332,6 +358,7 @@ def prepare_example(idx, tokenizer, data, task_meta, max_seq_len=None, clamp_cro
     else:
         raise ValueError(f"Unsupported task type: {task_type}")
 
+    info = crop_info_for(tokens, start_idxs, end_idxs, max_seq_len, clamp_crop) if track_crop else None
     tokens, start_idxs, end_idxs = crop_to_max_seq_len(tokens, start_idxs, end_idxs, max_seq_len,
                                                        clamp=clamp_crop)
 
@@ -342,21 +369,29 @@ def prepare_example(idx, tokenizer, data, task_meta, max_seq_len=None, clamp_cro
         ends=end_idxs,
         gold=int(item["gold"]) if "gold" in item else -1,  # LM items have no gold
         idx=idx,
+        info=info,
     )
 
 
-def prepare_task(tokenizer, data, task_meta, max_seq_len=None, indices=None, clamp_crop=False):
-    """Prepare many examples of one task. indices defaults to range(len(data))."""
+def prepare_task(tokenizer, data, task_meta, max_seq_len=None, indices=None, clamp_crop=False,
+                 track_crop=False):
+    """Prepare many examples of one task. indices defaults to range(len(data)).
+
+    With track_crop=True each PreparedExample carries an `info` dict recording
+    cropping and changed score spans.
+    """
     if indices is None:
         indices = range(len(data))
     return [
-        prepare_example(i, tokenizer, data, task_meta, max_seq_len, clamp_crop=clamp_crop)
+        prepare_example(i, tokenizer, data, task_meta, max_seq_len, clamp_crop=clamp_crop,
+                        track_crop=track_crop)
         for i in indices
     ]
 
 
 def shared_prompt_single_token(prepared):
-    """PR #62's single-token shortcut eligibility check.
+    """Single-token shortcut eligibility check (shared cropped prompt, exactly
+    one scored token per option).
 
     Returns (prompt_tokens, [target_id per option]) if every option row shares
     the identical prompt prefix and each scored span is exactly one token;
@@ -399,10 +434,94 @@ def fingerprint(bundle_dir, task_meta, cap, tokenizer_fp, max_seq_len, clamp_cro
         "tokenizer": tokenizer_fp,
         "max_seq_len": max_seq_len,
         "clamp_crop": bool(clamp_crop),
+        "shuffle_seed": SHUFFLE_SEED,
+        "fewshot_seed_offset": FEWSHOT_SEED_OFFSET,
         "prepare_version": PREPARE_VERSION,
     }
     blob = json.dumps(parts, sort_keys=True, default=str).encode()
     return hashlib.sha256(blob).hexdigest()
+
+
+def sidecar_path_for(pt_path):
+    return pt_path[: -len(".pt")] + ".corebin" if pt_path.endswith(".pt") else pt_path + ".corebin"
+
+
+def write_sidecar(pt_path, task_type, prepared_list):
+    """Write the .corebin sidecar (flat little-endian arrays) next to the .pt
+    cache; the Rust loader (rust_loader.load_blob) reads it directly on cache
+    hits, without zip/pickle/torch.load.
+
+    Layout per record: i64 idx, i64 gold, u32 n_rows, u32 info[3],
+    u64 row_lens[n_rows], i64 tokens[sum(row_lens)], i64 starts[n_rows],
+    i64 ends[n_rows].
+    """
+    import struct
+    parts = [b"CEPB", struct.pack("<I", 2)]
+    tt = task_type.encode()
+    parts.append(struct.pack("<I", len(tt)) + tt)
+    parts.append(struct.pack("<Q", len(prepared_list)))
+    for p in prepared_list:
+        info = p.info or {}
+        parts.append(struct.pack("<qqI", p.idx, p.gold, len(p.tokens)))
+        parts.append(struct.pack("<III", info.get("rows_cropped", 0),
+                                 info.get("spans_shifted", 0), info.get("spans_clamped", 0)))
+        parts.append(struct.pack(f"<{len(p.tokens)}Q", *(len(r) for r in p.tokens)))
+        flat = [t for row in p.tokens for t in row]
+        if flat:
+            parts.append(struct.pack(f"<{len(flat)}q", *flat))
+        parts.append(struct.pack(f"<{len(p.starts)}q", *p.starts))
+        parts.append(struct.pack(f"<{len(p.ends)}q", *p.ends))
+    tmp = pt_path + ".corebin.tmp"
+    with open(tmp, "wb") as f:
+        f.write(b"".join(parts))
+    os.replace(tmp, sidecar_path_for(pt_path))
+
+
+def load_sidecar_arrays(pt_path):
+    """Load the .corebin sidecar via the Rust extension into torch tensors.
+    Returns (task_type, arrays_dict) or None if unavailable."""
+    from . import rust_loader
+    if not rust_loader.available():
+        return None
+    sc = sidecar_path_for(pt_path)
+    if not os.path.exists(sc):
+        return None
+    blob = rust_loader.load_blob(sc)
+    arrays = {}
+    for name, entry in blob["arrays"].items():
+        t = torch.frombuffer(bytearray(entry["bytes"]), dtype=torch.int64)
+        arrays[name] = t.reshape(entry["shape"]) if entry["shape"] else t
+    return blob["meta"]["task_type"], arrays
+
+
+def prepared_from_arrays(task_type, arrays):
+    """Rebuild list[PreparedExample] from flat sidecar arrays (Rust-loaded)."""
+    tok = arrays["tokens"].tolist()
+    row_lens, roff = arrays["row_lens"].tolist(), arrays["row_offsets"].tolist()
+    starts, ends = arrays["starts"].tolist(), arrays["ends"].tolist()
+    gold, idx, info = arrays["gold"].tolist(), arrays["idx"].tolist(), arrays["info"].tolist()
+    toff = arrays["token_offsets"].tolist()
+    out = []
+    for r in range(len(idx)):
+        ra, rb = roff[r], roff[r + 1]
+        ta, tb = toff[r], toff[r + 1]
+        rows, pos = [], ta
+        for oi in range(ra, rb):
+            ln = row_lens[oi]
+            rows.append(tok[pos:pos + ln])
+            pos += ln
+        assert pos == tb
+        out.append(PreparedExample(
+            task_type=task_type,
+            tokens=rows,
+            starts=starts[ra:rb],
+            ends=ends[ra:rb],
+            gold=gold[r],
+            idx=idx[r],
+            info={"rows_cropped": info[r][0], "spans_shifted": info[r][1],
+                  "spans_clamped": info[r][2]},
+        ))
+    return out
 
 
 class PreparedCache:
@@ -413,10 +532,15 @@ class PreparedCache:
     def path_for(self, fp):
         return os.path.join(self.root, f"prepared-{fp}.pt")
 
-    def load(self, fp):
+    def load(self, fp, prefer_rust=True):
         path = self.path_for(fp)
         if not os.path.exists(path):
             return None
+        if prefer_rust:
+            got = load_sidecar_arrays(path)
+            if got is not None:
+                task_type, arrays = got
+                return prepared_from_arrays(task_type, arrays)
         blob = torch.load(path, map_location="cpu", weights_only=True)
         prepared = []
         for rec in blob["records"]:
@@ -427,6 +551,7 @@ class PreparedCache:
                 ends=rec["ends"].tolist(),
                 gold=int(rec["gold"]),
                 idx=int(rec["idx"]),
+                info=rec.get("info"),
             ))
         return prepared
 
@@ -439,5 +564,8 @@ class PreparedCache:
                 "ends": torch.tensor(p.ends, dtype=torch.int64),
                 "gold": torch.tensor(p.gold, dtype=torch.int64),
                 "idx": torch.tensor(p.idx, dtype=torch.int64),
+                "info": p.info,
             })
-        torch.save({"task_type": task_type, "records": records}, self.path_for(fp))
+        path = self.path_for(fp)
+        torch.save({"task_type": task_type, "records": records}, path)
+        write_sidecar(path, task_type, prepared_list)

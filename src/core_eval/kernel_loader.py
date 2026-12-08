@@ -1,11 +1,15 @@
 """Optional precompiled CUDA kernels for Hopper shared-prefix attention.
 
-Policy (from the design): if a custom kernel improves the qualified end-to-end
-result, it reuses FlashAttention's Hopper tile-loading logic and ships as a
-precompiled, revision-pinned Hugging Face Kernels artifact — the packaging
-pattern of GPT-Lab PR #63 (`src/gpt_lab/model/kernels/package_fa3.py`):
+(Named kernel_loader to avoid a collision with the kernels/ source package:
+a module and a package of the same name cannot coexist — the package shadows
+the module.)
 
-  - artifact: `flash-attention-3-with-multiple-cached-answers`
+Policy: if a custom kernel improves the qualified end-to-end result, it
+reuses FlashAttention's Hopper tile-loading logic and ships as a precompiled,
+revision-pinned Hugging Face Kernels artifact (the packaging pattern pinned
+under benchmarks/):
+
+  - artifact: `core-eval-shared-fa3`
   - variant:  `torch211-cxx11-cu128-x86_64-linux` (CPython 3.12, torch 2.11.0+cu128,
     CXX11 ABI, SM90a cubins verified with cuobjdump)
   - provenance: Dao-AILab/flash-attention @ FLASH_REV (port-provenance.json),

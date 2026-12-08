@@ -1,0 +1,12 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "core-eval-dataloader"
+version = "0.1.0"
+description = "Rust prepared-cache loader for core-eval (optional accelerator; Python baseline stays in core_eval.data)"
+requires-python = ">=3.12"
+
+[tool.maturin]
+module-name = "_core_eval_dataloader"

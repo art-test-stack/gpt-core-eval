@@ -18,46 +18,16 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import (apply_max_seq_len, DEFAULT_DATA_DIR, RESULTS_DIR, Timer, add_common_args,
+from compare import compare_details, token_savings
+from common import (default_out, apply_max_seq_len, DEFAULT_DATA_DIR, RESULTS_DIR, Timer, add_common_args,
                     env_report, load_model, model_kwargs_from_args, peak_memory,
                     resolve_device, save_result, tokenizer_fp)
 
 
-def compare_details(ref_details, cand_details):
-    by_idx_ref = {(d.get("task"), d["idx"]): d for d in ref_details}
-    nll_abs_max = 0.0
-    bitwise_equal = 0
-    total_options = 0
-    winner_flips = 0
-    lm_changes = 0
-    import struct
-    missing = 0
-    for d in cand_details:
-        r = by_idx_ref.get((d.get("task"), d["idx"]))
-        if r is None:
-            missing += 1
-            continue
-        total_options += len(d["mean_nll"])
-        for a, b in zip(r["mean_nll"], d["mean_nll"]):
-            if struct.pack("!d", a) == struct.pack("!d", b):
-                bitwise_equal += 1
-            nll_abs_max = max(nll_abs_max, abs(a - b))
-        if d["winner"] != r["winner"]:
-            winner_flips += 1
-        if bool(d["correct"]) != bool(r["correct"]):
-            lm_changes += 1  # decision changes (LM exact-match or MC/schema winner)
-    return {
-        "options_compared": total_options,
-        "bitwise_equal_options": bitwise_equal,
-        "max_abs_mean_nll_drift": nll_abs_max,
-        "winner_flips": winner_flips,
-        "decision_changes": lm_changes,
-        "missing_ref": missing,
-    }
-
-
 def run_strategy(ev_kwargs, adapter, tok, device, cap, fp, tasks_limit=None):
     from core_eval import CoreEvaluator
+    ev_kwargs = dict(ev_kwargs)
+    ev_kwargs.setdefault("max_rows", getattr(args, "max_rows", None))
     ev = CoreEvaluator(args_data_dir, cache_dir=os.path.join(args_data_dir, "prepared-cache"),
                        max_example_len=getattr(args, "max_example_len", None), clamp_crop=getattr(args, "clamp_crop", False), **ev_kwargs)
     if tasks_limit:
@@ -91,7 +61,7 @@ if __name__ == "__main__":
     adapter, tok, model_info = load_model(args.model, device, seed=args.seed,
                                           ckpt_dir=os.path.join(args_data_dir, "ckpt"),
                                           **model_kwargs_from_args(args))
-    apply_max_seq_len(adapter, args)
+    adapter, laptop_limits = apply_max_seq_len(adapter, args, device, model_info)
     fp = tokenizer_fp(args.model)
     cap = args.cap
 
@@ -115,7 +85,7 @@ if __name__ == "__main__":
     if args.only:
         keep = set(args.only.split(","))
         arms = {k: v for k, v in arms.items() if k in keep or k == "reference"}
-    out = {"env": env_report(device), "model": model_info, "cap": cap, "arms": {}}
+    out = {"env": env_report(device), "model": model_info, "laptop_limits": laptop_limits, "cap": cap, "arms": {}}
     ref = None
     for name, kw in arms.items():
         results, elapsed = run_strategy(kw, adapter, tok, device, cap, fp, tasks_limit=args.tasks)
@@ -143,5 +113,5 @@ if __name__ == "__main__":
         from common import reset_memory
         reset_memory(device)
 
-    out_path = args.out or os.path.join(RESULTS_DIR, f"{args.name}_{args.model}_cap{cap}.json")
+    out_path = args.out or default_out(args, device, f"{args.name}_{args.model}_cap{cap}.json")
     save_result(out_path, out)

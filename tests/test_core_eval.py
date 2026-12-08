@@ -14,8 +14,9 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "benchmarks"))
 
-from core_eval.model import GPTLabAdapter
+from gptlab_glue import GPTLabAdapter  # repo-specific glue lives under benchmarks/
 from core_eval.strategies import plan_batches_for, score_batch_batched
 from core_eval.data import PreparedCache, fingerprint
 from core_eval.strategies import score_batch_selected, score_batch_single_token
@@ -28,10 +29,10 @@ from core_eval.strategies import first_argmin
 
 
 class DummyLM(torch.nn.Module):
-    """Minimal model with GPT-Lab's call signature for testing.
+    """Minimal model with the pinned reference call signature for testing.
 
     Causal by construction (position i only sees tokens <= i via a cumulative
-    mixing), with an lm_head, loss_fn and max_seq_len like DenseTransformer.
+    mixing), with an lm_head, loss_fn and max_seq_len like the reference model.
     """
 
     def __init__(self, vocab=128, d=32, max_seq_len=64):
@@ -215,6 +216,172 @@ def test_selected_head_matches_full_forward():
         assert torch.allclose(sel_l, full_l.view(-1)[flat], atol=1e-6, rtol=1e-6)
 
 
+def test_single_token_mixed_batch_preserves_prompt_indices_and_option_order():
+    """Regression: a mixed eligible/ineligible MC batch must score the eligible
+    question against ITS OWN prompt row (eligible-list position), in option
+    order. Previously base_flat[qi] used the batch question index -> IndexError
+    or a wrong prompt row."""
+    torch.manual_seed(0)
+    model = DummyLM().eval()
+    adapter = GPTLabAdapter(model)
+    prompt = [1, 5, 6, 7, 8]
+    q_inelig = PreparedExample("multiple_choice", [prompt + [10, 11], prompt + [12]],
+                               [5, 5], [7, 6], gold=0, idx=0)  # 2-token option -> ineligible
+    q_elig = PreparedExample("multiple_choice",
+                             [prompt + [20], prompt + [21], prompt + [22], prompt + [23]],
+                             [5, 5, 5, 5], [6, 6, 6, 6], gold=1, idx=1)
+    batch = [q_inelig, q_elig]
+    res = score_batch_single_token(adapter, batch, 1, "cpu")
+    ref = [score_question_reference(adapter, ex, 1, "cpu") for ex in batch]
+    for r, rf in zip(res, ref):
+        assert r["winner"] == rf[2] and r["correct"] == rf[0]
+        assert len(r["mean_nll"]) == len(rf[1])
+        for a, b in zip(r["mean_nll"], rf[1]):
+            assert abs(a - b) < 1e-6, (r["mean_nll"], rf[1])
+    # option order preserved: per-option NLLs match the reference row order
+    assert [round(x, 6) for x in res[1]["mean_nll"]] == [round(x, 6) for x in ref[1][1]] or \
+        all(abs(a - b) < 1e-6 for a, b in zip(res[1]["mean_nll"], ref[1][1]))
+
+
+def test_distributed_helpers_single_process():
+    from core_eval.strategies import discover_rank_world, shard_indices, reduce_correct_total
+    assert discover_rank_world(0, 1) == (0, 1)  # no dist initialized here
+    assert shard_indices(10, 0, 1) == list(range(10))
+    assert shard_indices(10, 1, 3) == [1, 4, 7]
+    correct = torch.tensor([1.0, 0.0, 1.0])
+    c, total = reduce_correct_total(correct, torch.device("cpu"))
+    assert torch.equal(c, correct) and total == 3.0  # no-op without dist
+
+
+def test_plan_batches_max_rows():
+    prepared = [
+        PreparedExample("multiple_choice", [[1] * 10, [1] * 12], [1, 1], [2, 2], 0, i)
+        for i in range(6)
+    ]
+    batches = plan_batches_for(prepared, max_rows=4)
+    for b in batches:
+        rows = sum(prepared[q].num_options for q in b)
+        assert rows <= 4, (b, rows)
+    assert sum(len(b) for b in batches) == 6
+
+
+def test_crop_info_tracked_and_cached():
+    from core_eval.data import crop_info_for, prepare_task, PreparedCache
+    # clamp changes spans when the stock shift would go below 1
+    info = crop_info_for([[1, 2, 3, 4, 5, 6]], [1], [6], 4, clamp=True)
+    assert info == {"rows_cropped": 1, "spans_shifted": 1, "spans_clamped": 1}
+    info2 = crop_info_for([[1, 2, 3, 4, 5, 6]], [3], [6], 4, clamp=False)
+    assert info2 == {"rows_cropped": 1, "spans_shifted": 1, "spans_clamped": 0}
+    tok = ToyTokenizer()
+    data = [make_item_mc() for _ in range(3)]
+    prepared = prepare_task(tok, data, META_MC, max_seq_len=8, clamp_crop=True, track_crop=True)
+    assert all(p.info is not None for p in prepared)
+    with tempfile.TemporaryDirectory() as d:
+        cache = PreparedCache(d)
+        cache.save("cafe", "multiple_choice", prepared)
+        loaded = cache.load("cafe")
+        assert loaded[0].info == prepared[0].info
+
+
+def test_layout_stats_accounting():
+    from core_eval.strategies import LayoutStats
+    st = LayoutStats()
+    st.add(2, 10, 18)
+    st.add(4, 12, 40)
+    d = st.as_dict()
+    assert d == {"forwards": 2, "rows": 6, "tokens_padded": 68, "tokens_real": 58}
+
+
+def test_kernel_loader_and_backend_dispatch_records():
+    import core_eval
+    from core_eval import kernel_capability_report, hopper
+    rep = kernel_capability_report(torch.device("cpu"))
+    assert rep["cuda"] is False and rep["hopper"] is False
+    assert "fallback" in str(rep["fa3_varlen"])
+    caps = hopper.hopper_capabilities(torch.device("cpu"))
+    assert set(caps["backend_dispatch"]) == set(hopper.BACKENDS) == \
+        {"torch", "fa3_varlen", "paged_fa3", "fa4_masked"}
+    assert caps["backend_dispatch"]["torch"]["status"] == "dispatched"
+    for name in ("fa3_varlen", "paged_fa3", "fa4_masked"):
+        assert caps["backend_dispatch"][name]["status"] == "fallback"
+        assert caps["backend_dispatch"][name]["reason"]
+    fn, rec = hopper.resolve_backend("fa3_varlen", torch.device("cpu"))
+    assert rec["status"] == "fallback" and ("sm90" in rec["reason"] or "CUDA" in rec["reason"])
+
+
+def test_hopper_sibling_perturbation_isolated():
+    """Change one answer (branch token); siblings' attention outputs must not change."""
+    from core_eval.hopper import build_layout, varlen_attention_torch
+    prompt = [1, 5, 6, 7, 8]
+    q = PreparedExample("multiple_choice",
+                        [prompt + [20], prompt + [21], prompt + [22], prompt + [23]],
+                        [5, 5, 5, 5], [6, 6, 6, 6], gold=1, idx=0)
+    layout = build_layout([q])
+    torch.manual_seed(0)
+    T, H, D = layout.width, 2, 8
+    qq = torch.randn(1, T, H, D)
+    kk = torch.randn(1, T, H, D)
+    vv = torch.randn(1, T, H, D)
+    out = varlen_attention_torch(qq, kk, vv, layout)
+    # perturb branch of option 2 only (last packed tokens)
+    seg2 = [s for s in layout.segments if s.kind == "branch" and s.option == 2][0]
+    qq2 = qq.clone(); kk2 = kk.clone(); vv2 = vv.clone()
+    qq2[0, seg2.start] += 10.0
+    kk2[0, seg2.start] += 10.0
+    vv2[0, seg2.start] += 10.0
+    out2 = varlen_attention_torch(qq2, kk2, vv2, layout)
+    for seg in layout.segments:
+        if seg.kind == "branch" and seg.option != 2 or seg.kind == "prompt":
+            a = out[0, seg.start:seg.start + seg.length]
+            b = out2[0, seg.start:seg.start + seg.length]
+            assert torch.equal(a, b), f"segment {seg.seg_id} changed though not perturbed"
+
+
+def test_fused_candidate_logits_matches_native_projection():
+    from core_eval import scoring
+    torch.manual_seed(2)
+    model = DummyLM().eval()
+    adapter = GPTLabAdapter(model)
+    ids = torch.randint(2, 100, (2, 12))
+    flat = torch.tensor([3, 11, 12 + 5])
+    with torch.inference_mode():
+        hidden = adapter.hidden_at(ids, flat)
+        full = adapter.project_logits(ids, flat)          # (N, V) native projection
+        targets = torch.tensor([7, 9, 11])
+        cand = scoring.fused_candidate_logits(adapter, hidden, targets)
+        assert torch.allclose(cand, full[torch.arange(3), targets], atol=1e-5, rtol=1e-5)
+        # streaming LSE matches full-vocab logsumexp
+        lse_stream = scoring.streaming_lse(adapter, hidden, chunk=16)
+        lse_full = torch.logsumexp(full.float(), dim=-1)
+        assert torch.allclose(lse_stream, lse_full, atol=1e-4, rtol=1e-5)
+        nll = scoring.exact_nll_from(cand, lse_stream)
+        nll_full = adapter.loss_from_logits(full, targets.view(1, -1))
+        assert torch.allclose(nll, nll_full, atol=1e-4, rtol=1e-5)
+
+
+def test_single_token_modes_agree_and_rank_matches_exact():
+    from core_eval import scoring
+    torch.manual_seed(3)
+    model = DummyLM().eval()
+    adapter = GPTLabAdapter(model)
+    prompt = [1, 5, 6, 7, 8, 9]
+    targets = [20, 21, 22, 23]  # four single-token answers sharing the prompt
+    res = {}
+    for mode in ("full_proj_gather", "selected_proj", "fused_candidate_rank",
+                 "fused_candidate_exact"):
+        res[mode] = scoring.score_single_token_question(adapter, prompt, targets, "cpu", 1,
+                                                         mode=mode)
+    winners = {m: r["winner"] for m, r in res.items()}
+    assert len(set(winners.values())) == 1, winners  # rank mode == exact mode winner
+    exact = res["fused_candidate_exact"]["mean_nll"]
+    full = res["full_proj_gather"]["mean_nll"]
+    for a, b in zip(exact, full):
+        assert abs(a - b) < 1e-4, (exact, full)
+    # near-tie detection
+    nt = scoring.near_ties([1.0, 1.0 + 1e-9, 2.0])
+    assert {i for i, _ in nt} == {0, 1}
+
+
 if __name__ == "__main__":
     test_common_length_and_spans()
     test_prepare_mc_schema_lm_stock_order()
@@ -226,4 +393,13 @@ if __name__ == "__main__":
     test_first_argmin_tie()
     test_cache_roundtrip()
     test_selected_head_matches_full_forward()
+    test_single_token_mixed_batch_preserves_prompt_indices_and_option_order()
+    test_distributed_helpers_single_process()
+    test_plan_batches_max_rows()
+    test_crop_info_tracked_and_cached()
+    test_layout_stats_accounting()
+    test_kernel_loader_and_backend_dispatch_records()
+    test_hopper_sibling_perturbation_isolated()
+    test_fused_candidate_logits_matches_native_projection()
+    test_single_token_modes_agree_and_rank_matches_exact()
     print("all tests passed")

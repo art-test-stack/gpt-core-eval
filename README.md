@@ -57,8 +57,8 @@ by the benchmark runners and the optional `HFAdapter`).
 ```python
 from core_eval import CoreEvaluator, HFAdapter, HFTokenizerAdapter
 
-adapter = HFAdapter(hf_model, max_seq_len=2048)          # or GPTLabAdapter(gpt_lab_model)
-tok = HFTokenizerAdapter(hf_tokenizer)
+adapter = HFAdapter(hf_model, max_seq_len=2048)   # adapters for other model
+tok = HFTokenizerAdapter(hf_tokenizer)            # families live in benchmarks/ (e.g. gptlab_glue.GPTLabAdapter)
 
 ev = CoreEvaluator(data_dir="path/with/eval_bundle", strategy="single_token",
                    cache_dir="path/to/prepared-cache")
@@ -89,8 +89,10 @@ src/core_eval/
 ├── model.py        # GPTLabAdapter / HFAdapter / HFTokenizerAdapter, inference-mode context
 ├── strategies.py   # reference, multi-question batching, selected-position head, single-token
 ├── evaluator.py    # CoreEvaluator entry point (stock-shaped results) + step-1 workload measure
-├── hopper.py       # step-4 shared-prefix layout + strategies (torch oracle, FA3 varlen, FA4, prefill)
-├── kernels.py      # guarded loader for the optional precompiled Hopper kernel
+├── hopper.py       # shared-prefix layout + attention backends (torch oracle, fa3_varlen, paged_fa3, fa4_masked, prefill)
+├── scoring.py      # dedicated output-scoring kernels (fused candidate scorer, streaming LSE)
+├── rust_loader.py  # guarded loader for the optional Rust prepared-cache loader
+├── kernel_loader.py # guarded loader for the optional precompiled Hopper kernel
 └── kernels/        # CUDA sources + build/packaging for the shared-prefix FA3 kernel (SM90a)
 benchmarks/         # runnable benchmark entry points (see below)
 tests/              # dependency-free unit tests (python -m pytest tests/)
@@ -110,34 +112,63 @@ fixed padded width to bound shapes:
 
 ```bash
 PY=/path/to/python   # e.g. GPT-Lab's .venv/bin/python on the author's machine
-$PY benchmarks/step1_workload.py --model hf-nano --device mps --cap 16 --out results/step1_workload_hfnano_cap16.json
-$PY benchmarks/step2_batching.py --model hf-nano --device mps --cap 16 --max-seq-len 256 --clamp-crop --padded-width 256 --out results/step2_hfnano_cap16.json
-$PY benchmarks/step3_head.py     --model hf-nano --device mps --cap 16 --max-seq-len 256 --clamp-crop --padded-width 256 --out results/step3_hfnano_cap16.json
-$PY benchmarks/step4_hopper.py   --model hf-nano --device mps --cap 16 --max-seq-len 256 --clamp-crop --budget 512 --out results/step4_hopper_hfnano_cap16.json
-$PY benchmarks/step5_verify.py   --model hf-nano --device mps --cap 16 --max-seq-len 256 --clamp-crop --out results/step5_hfnano_cap16.json
-$PY benchmarks/parity_stock.py   --model hf-nano --device mps --cap 16 --max-seq-len 256 --clamp-crop --skip-full --out results/parity_stock_hfnano_cap16.json
+bash benchmarks/build_dataloader.sh $PY          # optional Rust prepared-cache loader
+$PY benchmarks/step1_workload.py --model hf-nano --device mps --cap 16            # -> .tmp/codex/benchmarks/m2/
+$PY benchmarks/step2_dataloading.py --model hf-nano --device mps --cap 16 --clamp-crop   # Rust vs Python, sync vs overlap
+$PY benchmarks/step2_batching.py --model hf-nano --device mps --cap 16 --clamp-crop --padded-width 258
+$PY benchmarks/step3_head.py     --model hf-nano --device mps --cap 16 --clamp-crop --padded-width 258
+$PY benchmarks/step3_scoring_kernel.py --model hf-nano --device mps --cap 16 --clamp-crop  # output-scoring kernel arms
+$PY benchmarks/step4_hopper.py   --model hf-nano --device mps --cap 16 --clamp-crop --budget 1032
+$PY benchmarks/step5_verify.py   --model hf-nano --device mps --cap 16 --clamp-crop
+$PY benchmarks/parity_stock.py   --model hf-nano --device mps --cap 16 --clamp-crop --skip-full
+# no --out: local runs write to .tmp/codex/benchmarks/m2/ (never committed); on Hopper
+# (CUDA device) the default is results/ for committed verified summaries
 ```
 
-`--max-seq-len 256 --clamp-crop` is a **local-test-only** deviation: stock asserts the
-score span survives cropping (true at the reference 2048 context); `clamp_crop` clamps
-span indices into the cropped row instead. GPU runs use the real 2048 context, where the
-stock asserts hold and no clamping happens. GPU benchmark machines additionally use
-`--model gptlab-tiny|gptlab-nano|smollm2` (native GPT-Lab checkpoints / SmolLM2-360M) at
-full context; `benchmarks/gptlab_packed.py` wires the packed layout into a native GPT-Lab
-model there.
+`--clamp-crop` is a **local-test-only** deviation: stock asserts the score span survives
+cropping (true at the reference 2048 context); `clamp_crop` clamps span indices into the
+cropped row instead, and the changed spans are recorded. GPU runs use the real 2048
+context, where the stock asserts hold and no clamping happens. GPU benchmark machines
+additionally use `--model gptlab-tiny|gptlab-nano|smollm2` (native GPT-Lab checkpoints /
+SmolLM2-360M) at full context; `benchmarks/gptlab_packed.py` wires the packed layout into
+a native GPT-Lab model there.
 
 See `results/README.md` for the measured numbers on Apple M2 Pro (MPS) and the list of
 Hopper measurements still pending.
 
 ## Package boundaries
 
-`src/core_eval/` never imports gpt_lab, eval-lab or transformers — it talks to models
-through adapters (`GPTLabAdapter` is duck-typed against GPT-Lab's call signature, so no
-import is needed). GPT-Lab is only referenced by the benchmark runners under
+`src/core_eval/` is model-agnostic: no references to, imports of, identifiers for, or
+adapters for any specific training repo (no gpt-lab/eval-lab names anywhere in `src/`),
+and no transformers import. It talks to models through generic adapters
+(`HFAdapter` / `HFTokenizerAdapter` for HuggingFace causal LMs). All repo-specific glue
+— the duck-typed adapter for GPT-Lab's `DenseTransformer` call signature
+(`benchmarks/gptlab_glue.py`), the revision pins, and every comparison against GPT-Lab
+PRs #61/#62/#63, the pinned stock scorer, Eval-Lab and TRL #7328 — lives under
 `benchmarks/` (e.g. `parity_stock.py` replays the pinned evaluator, `gptlab_packed.py`
-wires the packed layout into a native GPT-Lab model) and those are meant for the GPU
-benchmark machines. Locally, benchmarks default to `hf-nano`: a tiny (<1M params, 4
-layers) HuggingFace Llama built and checkpointed on the fly — no downloads, no gpt-lab.
+wires the packed layout into a native GPT-Lab model) and is meant for the GPU benchmark
+machines. Locally, benchmarks default to `hf-nano`: a tiny (<1M params) HuggingFace
+Llama built and checkpointed on the fly — no downloads, no gpt-lab.
+
+## Laptop-run limits (M2/MPS or CPU)
+
+Every local run is enforced (asserted and recorded in each result JSON under
+`laptop_limits`) to: at most **2 layers**, aspect ratio `d_model/n_layers == 32`, at
+most **2 attention heads**, `max_seq_len <= 258` (defaulted to 258), and at most **4
+input rows per forward** including expanded choices (`--max-rows`, enforced by the
+batch planner + option microbatching). Padded and packed input sizes are bounded too
+(`--padded-width`, packed `--budget` clamped to 258*4 on laptop). Questions and inputs
+are sliced, options are microbatched, and scores are reassembled by question; cropping,
+skipped examples and changed score spans are recorded per task (`cropping`,
+`examples_skipped_long`) and token savings are derived from the executed layout
+(`core/executed_layout`), after cropping. Local comparisons always use identical slices
+(same cap/tokenizer/max_seq_len; `benchmarks/compare.py` requires identical question
+IDs, options, targets and spans before comparing outputs). Larger models, contexts and
+batches are reserved for Hopper.
+
+All M2/CPU outputs default to `.tmp/codex/benchmarks/m2/` and stay out of Git
+(`results/` is gitignored too and reserved for committed, verified Hopper summaries).
+Reproduction commands are below and in `benchmarks/`.
 
 ## Step 4 (Hopper) notes
 
@@ -157,5 +188,11 @@ port + CUTLASS, with the shared-K/V page tile-table dispatch adapted from GPT-La
 #63; `build_fa3.py` compiles for SM90a; `package_fa3.py` stages the precompiled,
 revision-pinned Hugging Face Kernels artifact `core-eval-shared-fa3`, variant
 `torch211-cxx11-cu128-x86_64-linux`, with LICENSE/NOTICE/provenance bundled).
-`core_eval/kernels.py` loads it at runtime on Hopper only (guarded; MPS/CPU never
-import it) and falls back to flash-attn's FA3 varlen / FA4 or the torch oracle.
+`core_eval/kernel_loader.py` loads it at runtime on Hopper only (guarded; MPS/CPU never
+import it) and falls back to flash-attn's FA3 varlen / FA4 or the torch oracle. (The
+loader module is named `kernel_loader` because a `kernels.py` module would collide with
+the `kernels/` source package — the package shadows the module.) The Rust data-loading
+path lives in `rust/core_eval_dataloader/` (build: `benchmarks/build_dataloader.sh`);
+`core_eval/rust_loader.py` loads it when built and `core_eval.data.PreparedCache`
+falls back to the Python `torch.load` baseline otherwise — both are benchmarked in
+`benchmarks/step2_dataloading.py`.

@@ -16,7 +16,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import (apply_max_seq_len, add_common_args, env_report, load_model, model_kwargs_from_args,
+from common import (default_out, apply_max_seq_len, add_common_args, env_report, load_model, model_kwargs_from_args,
                     resolve_device, save_result, tokenizer_fp, DEFAULT_DATA_DIR, RESULTS_DIR)
 
 
@@ -31,7 +31,7 @@ def main():
 
     device = resolve_device(args.device)
     adapter, tok, model_info = load_model(args.model, device, seed=args.seed, **model_kwargs_from_args(args))
-    apply_max_seq_len(adapter, args)
+    adapter, laptop_limits = apply_max_seq_len(adapter, args, device, model_info)
     max_seq_len = adapter.max_seq_len
 
     cache_dir = os.path.join(args.data_dir, "prepared-cache")
@@ -47,7 +47,7 @@ def main():
     report["env"] = env_report(device)
     report["model"] = model_info
 
-    out = args.out or os.path.join(RESULTS_DIR, f"{args.name}_cap{args.cap}.json")
+    out = args.out or default_out(args, device, f"{args.name}_cap{args.cap}.json")
     save_result(out, report)
 
     agg = report["aggregate"]

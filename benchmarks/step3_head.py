@@ -22,13 +22,15 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import (apply_max_seq_len, RESULTS_DIR, Timer, add_common_args, env_report, load_model,
+from common import (default_out, apply_max_seq_len, RESULTS_DIR, Timer, add_common_args, env_report, load_model,
                     model_kwargs_from_args, peak_memory, resolve_device, save_result, tokenizer_fp)
 from step2_batching import compare_details
 
 
 def run_strategy(ev_kwargs, adapter, tok, device, cap, fp, tasks_limit=None, data_dir=None):
     from core_eval import CoreEvaluator
+    ev_kwargs = dict(ev_kwargs)
+    ev_kwargs.setdefault("max_rows", getattr(args, "max_rows", None))
     ev = CoreEvaluator(data_dir, cache_dir=os.path.join(data_dir, "prepared-cache"),
                        max_example_len=getattr(args, "max_example_len", None), clamp_crop=getattr(args, "clamp_crop", False), **ev_kwargs)
     if tasks_limit:
@@ -58,7 +60,7 @@ if __name__ == "__main__":
     adapter, tok, model_info = load_model(args.model, device, seed=args.seed,
                                           ckpt_dir=os.path.join(args.data_dir, "ckpt"),
                                           **model_kwargs_from_args(args))
-    apply_max_seq_len(adapter, args)
+    adapter, laptop_limits = apply_max_seq_len(adapter, args, device, model_info)
     fp = tokenizer_fp(args.model)
     cap = args.cap
 
@@ -77,7 +79,7 @@ if __name__ == "__main__":
     if args.only:
         keep = set(args.only.split(","))
         arms = {k: v for k, v in arms.items() if k in keep or k == "reference"}
-    out = {"env": env_report(device), "model": model_info, "cap": cap, "arms": {}}
+    out = {"env": env_report(device), "model": model_info, "laptop_limits": laptop_limits, "cap": cap, "arms": {}}
     ref = None
     for name, kw in arms.items():
         results, elapsed = run_strategy(kw, adapter, tok, device, cap, fp,
@@ -103,5 +105,5 @@ if __name__ == "__main__":
         from common import reset_memory
         reset_memory(device)
 
-    out_path = args.out or os.path.join(RESULTS_DIR, f"{args.name}_{args.model}_cap{cap}.json")
+    out_path = args.out or default_out(args, device, f"{args.name}_{args.model}_cap{cap}.json")
     save_result(out_path, out)

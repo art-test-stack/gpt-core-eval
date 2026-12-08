@@ -22,9 +22,10 @@ from .data import (PreparedCache, bundle_sha256, ensure_bundle, fingerprint,
                    load_random_baselines, load_task_data, load_tasks, prepare_task,
                    shared_prompt_single_token, task_meta_of)
 from .model import inference_eval_mode
-from .strategies import (TaskTimer, aggregate, centered_result, evaluate_task_batched,
-                         evaluate_task_reference, score_batch_selected,
-                         score_batch_single_token)
+from .strategies import (LayoutStats, TaskTimer, aggregate, centered_result,
+                         discover_rank_world, evaluate_task_batched,
+                         evaluate_task_reference, plan_batches_for, reduce_correct_total,
+                         score_batch_selected, score_batch_single_token, shard_indices)
 
 STRATEGIES = ("reference", "batched", "selected", "single_token")
 
@@ -32,7 +33,7 @@ STRATEGIES = ("reference", "batched", "selected", "single_token")
 class CoreEvaluator:
     def __init__(self, data_dir, cache_dir=None, strategy="reference",
                  max_questions=None, token_budget=None, padded_width=None,
-                 max_example_len=None, clamp_crop=False,
+                 max_example_len=None, clamp_crop=False, max_rows=None,
                  bundle_url=None):
         self.data_dir = os.fspath(data_dir)
         self.bundle_dir = ensure_bundle(self.data_dir,
@@ -46,10 +47,17 @@ class CoreEvaluator:
         self.padded_width = padded_width
         self.max_example_len = max_example_len
         self.clamp_crop = clamp_crop
+        self.max_rows = max_rows  # hard cap on input rows per forward (incl. expanded choices)
 
     def evaluate(self, adapter, tokenizer, device, max_per_task=-1, tokenizer_fp="unknown",
                  rank=0, world_size=1):
-        """Run CORE. Returns the stock-shaped results dict plus diagnostics."""
+        """Run CORE. Returns the stock-shaped results dict plus diagnostics.
+
+        Distributed ranks are discovered from torch.distributed when
+        initialized; each task's examples are sharded once (stock stride) and
+        correct/total counts are reduced globally before aggregation.
+        """
+        rank, world_size = discover_rank_world(rank, world_size)
         model = adapter.model
         pad_token_id = tokenizer.get_bos_token_id()
         max_seq_len = getattr(adapter, "max_seq_len", None)
@@ -60,6 +68,7 @@ class CoreEvaluator:
         prep_cold_s = 0.0
         prep_warm_s = 0.0
         task_results = {}
+        layout_stats = LayoutStats()
 
         with inference_eval_mode(model):
             for task in tasks:
@@ -79,10 +88,15 @@ class CoreEvaluator:
                 if prepared is None:
                     t0 = time.perf_counter()
                     prepared = prepare_task(tokenizer, data, meta, max_seq_len,
-                                            clamp_crop=self.clamp_crop)
+                                            clamp_crop=self.clamp_crop, track_crop=True)
                     prep_cold_s += time.perf_counter() - t0
                     if self.cache is not None:
                         self.cache.save(fp, meta["task_type"], prepared)
+                crop_rec = {"rows_cropped": 0, "spans_shifted": 0, "spans_clamped": 0}
+                for p in prepared:
+                    if p.info:
+                        for k in crop_rec:
+                            crop_rec[k] += p.info.get(k, 0)
                 if self.max_example_len is not None:
                     kept = [p for p in prepared if max(p.row_lengths()) <= self.max_example_len]
                     skipped = len(prepared) - len(kept)
@@ -90,23 +104,34 @@ class CoreEvaluator:
                 else:
                     skipped = 0
 
+                # shard once per task (stock stride), then reduce globally
+                shard_pos = shard_indices(len(prepared), rank, world_size)
+                shard = [prepared[i] for i in shard_pos]
+
                 if self.strategy == "reference":
-                    accuracy, details = evaluate_task_reference(
-                        adapter, prepared, pad_token_id, device, rank, world_size,
-                        padded_width=self.padded_width)
+                    _, details = evaluate_task_reference(
+                        adapter, shard, pad_token_id, device, 0, 1,
+                        padded_width=self.padded_width, stats=layout_stats)
                 elif self.strategy == "batched":
-                    accuracy, details = evaluate_task_batched(
-                        adapter, prepared, pad_token_id, device,
+                    _, details = evaluate_task_batched(
+                        adapter, shard, pad_token_id, device,
                         max_questions=self.max_questions, token_budget=self.token_budget,
-                        padded_width=self.padded_width, rank=rank, world_size=world_size)
+                        padded_width=self.padded_width, rank=0, world_size=1,
+                        stats=layout_stats, max_rows=self.max_rows)
                 elif self.strategy == "selected":
-                    accuracy, details = self._evaluate_selected(
-                        adapter, prepared, pad_token_id, device, single_token=False,
-                        rank=rank, world_size=world_size)
+                    _, details = self._evaluate_selected(
+                        adapter, shard, pad_token_id, device, single_token=False,
+                        stats=layout_stats)
                 else:
-                    accuracy, details = self._evaluate_selected(
-                        adapter, prepared, pad_token_id, device, single_token=True,
-                        rank=rank, world_size=world_size)
+                    _, details = self._evaluate_selected(
+                        adapter, shard, pad_token_id, device, single_token=True,
+                        stats=layout_stats)
+
+                correct = torch.zeros(len(prepared), dtype=torch.float32)
+                for pos, d in zip(shard_pos, details):
+                    correct[pos] = float(d["correct"])
+                correct, total = reduce_correct_total(correct, device)
+                accuracy = (correct.sum() / total).item() if total else 0.0
 
                 rb = baselines[label]
                 task_results[label] = {
@@ -114,6 +139,7 @@ class CoreEvaluator:
                     "num_examples": len(prepared),
                     "num_examples_total": len(data),
                     "examples_skipped_long": skipped,
+                    "cropping": crop_rec,
                     "random_baseline": rb,
                     "centered_result": centered_result(accuracy, rb),
                     "elapsed_time": timer.elapsed(),
@@ -128,32 +154,33 @@ class CoreEvaluator:
         results["core/strategy"] = self.strategy
         results["core/prep_cold_s"] = prep_cold_s
         results["core/prep_warm_s"] = prep_warm_s
+        results["core/rank"] = rank
+        results["core/world_size"] = world_size
+        results["core/executed_layout"] = layout_stats.as_dict()
         return results
 
-    def _evaluate_selected(self, adapter, prepared_list, pad_token_id, device,
-                           single_token, rank, world_size):
-        from .strategies import plan_batches_for
-        local = prepared_list[rank::world_size]
+    def _evaluate_selected(self, adapter, prepared_list, pad_token_id, device, single_token,
+                           stats=None):
+        local = prepared_list
         batches = plan_batches_for(local, max_questions=self.max_questions,
                                    token_budget=self.token_budget,
-                                   padded_width=self.padded_width)
+                                   padded_width=self.padded_width, max_rows=self.max_rows)
         correct = torch.zeros(len(prepared_list), dtype=torch.float32)
         details = []
         scorer = score_batch_single_token if single_token else score_batch_selected
         for batch_indices in batches:
             batch = [local[i] for i in batch_indices]
             results = scorer(adapter, batch, pad_token_id, device,
-                             padded_width=self.padded_width)
+                             padded_width=self.padded_width, stats=stats, max_rows=self.max_rows)
             for qi, res in zip(batch_indices, results):
-                pos = rank + qi * world_size
-                correct[pos] = float(res["correct"])
+                correct[qi] = float(res["correct"])
                 details.append({"idx": local[qi].idx, **res})
         accuracy = correct.mean().item() if len(correct) else 0.0
         return accuracy, details
 
 
 def evaluate_core(adapter, tokenizer, device, data_dir, max_per_task=-1, **kwargs):
-    """Convenience wrapper mirroring gpt_lab.evaluate.core.evaluate_core's role."""
+    """Convenience wrapper mirroring the stock evaluate_core entry point's role."""
     ev = CoreEvaluator(data_dir, **kwargs)
     return ev.evaluate(adapter, tokenizer, device, max_per_task=max_per_task)
 

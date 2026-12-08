@@ -24,7 +24,7 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import (apply_max_seq_len, DEFAULT_DATA_DIR, GPTLAB_REPO, RESULTS_DIR, Timer, add_common_args,
+from common import (default_out, apply_max_seq_len, DEFAULT_DATA_DIR, GPTLAB_REPO, RESULTS_DIR, Timer, add_common_args,
                     env_report, load_model, model_kwargs_from_args, resolve_device, save_result,
                     tokenizer_fp)
 
@@ -84,7 +84,7 @@ def main():
     adapter, tok, model_info = load_model(args.model, device, seed=args.seed,
                                           ckpt_dir=os.path.join(args.data_dir, "ckpt"),
                                           **model_kwargs_from_args(args))
-    apply_max_seq_len(adapter, args)
+    adapter, laptop_limits = apply_max_seq_len(adapter, args, device, model_info)
     if args.model in ("smollm2", "hf-nano"):
         # stock core.py calls model(input_ids, target_ids, reduction='none');
         # wrap the HF model with PR #62's scorer signature
@@ -114,7 +114,7 @@ def main():
     if args.tasks:
         tasks = tasks[: args.tasks]
 
-    report = {"env": env_report(device), "model": model_info, "cap": cap,
+    report = {"env": env_report(device), "model": model_info, "laptop_limits": laptop_limits, "cap": cap,
               "stock_commit": STOCK_COMMIT, "tasks": {}}
 
     # ---- per-question NLL parity: stock forward on our prepared records ----
@@ -168,6 +168,7 @@ def main():
     if not args.skip_full:
         ev = CoreEvaluator(args.data_dir, cache_dir=os.path.join(args.data_dir, "prepared-cache"),
                            strategy="reference", padded_width=args.padded_width,
+                           max_rows=getattr(args, "max_rows", None),
                            max_example_len=getattr(args, "max_example_len", None), clamp_crop=getattr(args, "clamp_crop", False))
         if args.tasks:
             orig = bundle_mod.load_tasks
@@ -195,7 +196,7 @@ def main():
         print("full replay: ours core=", ours["core/core"], " stock core=", stock_results["core/core"],
               flush=True)
 
-    out_path = args.out or os.path.join(RESULTS_DIR, f"{args.name}_{args.model}_cap{cap}.json")
+    out_path = args.out or default_out(args, device, f"{args.name}_{args.model}_cap{cap}.json")
     save_result(out_path, report)
 
 

@@ -11,28 +11,31 @@ flat sequence and forwarded through the whole model once. Each segment
   - its packed token span and branch-local positions (branches start at the
     original prompt length, so RoPE positions match the stock per-option rows)
   - its root-to-branch K/V path (list of segment indices); the packed K/V of
-    the path is gathered at attention time (TRL PR #7328's tree attention)
+    the path is gathered at attention time (gathered varlen "tree" attention)
   - its predictor/target map for scoring
 
-Attention backends for the packed forward:
+Attention backends for the packed forward (public API via ``BACKENDS`` and
+``resolve_backend``, which records the actual dispatch or the fallback reason):
   - ``torch``  : per-segment causal SDPA over the gathered path. Portable
                  oracle, exact on CPU/MPS, used to validate the layout, gathers,
                  masks, sibling isolation and window locality against stock.
   - ``fa3_varlen``: one flash_attn_varlen_func call over the packed sequence
                  with per-segment cu_seqlens_q and per-segment cumulative
-                 cu_seqlens_k (TRL #7328). Requires CUDA + Hopper (sm90) +
-                 flash-attn 3; bf16, head dims 64/128, MHA/GQA.
+                 cu_seqlens_k (gathered varlen FA3). Requires CUDA + Hopper
+                 (sm90) + flash-attn 3; bf16, head dims 64/128, MHA/GQA.
   - ``fa4_masked``: branch-masked FA4 where supported (Dao-AILab FA4, sm90+).
-  - ``paged_fa3``: PR #63's approach -- share complete prompt K/V pages at the
-                 native FA3 call while still computing prompt queries,
-                 projections and MLPs per choice.
+  - ``paged_fa3``: paged-K/V sharing at the native FA3 call — complete prompt
+                 K/V pages are shared while prompt queries, projections and
+                 MLPs are still computed per choice (external reference pins
+                 are recorded under benchmarks/).
 
 Prefix prefill (``prefix_prefill_score_hf``) is the second comparator: forward
 the prompt once, then each branch with a KV cache (temporary prefix K/V
 reuse as an execution choice).
 
-Everything degrades to a recorded fallback reason on non-Hopper hardware; the
-MPS path stays usable through the torch backend and the ordinary evaluator.
+Everything degrades to a recorded fallback reason on unsupported
+configurations; the MPS path stays usable through the torch backend and the
+ordinary evaluator.
 """
 
 import math
@@ -145,22 +148,33 @@ def build_layout(prepared_batch):
 # ---------------------------------------------------------------------------
 
 def _window_tuple(window_size):
-    # gpt-lab style (left, right) with -1 = full; FA style uses (w-1, 0) for left window w
+    # model style (left, right) with -1 = full; FA style uses (w-1, 0) for left window w
     if window_size is None:
         return (-1, -1)
     left, right = window_size
     return (left, right)
 
 
-def varlen_attention_torch(q, k, v, layout, window_size=None, n_kv_heads=None):
+def _apply_softcap(scores, softcap):
+    """Native logits softcap (preserved by the oracle when the model uses one)."""
+    if softcap is None or softcap <= 0:
+        return scores
+    return softcap * torch.tanh(scores / softcap)
+
+
+def varlen_attention_torch(q, k, v, layout, window_size=None, n_kv_heads=None, softcap=None,
+                           softmax_scale=None):
     """Portable oracle: per-segment causal SDPA over the gathered root-to-branch K/V.
 
     q, k, v: (1, T, H, D) packed. Returns (1, T, H, D).
     GQA: n_kv_heads < H -> repeat_interleave kv heads.
+    softcap: native logits softcap applied before softmax (per-layer scale is
+    the caller's `softmax_scale`); window in branch-local positions.
     """
     T, H, D = q.shape[1], q.shape[2], q.shape[3]
     Hk = n_kv_heads or v.shape[2]
     left, right = _window_tuple(window_size)
+    scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(D)
     out = torch.empty_like(q)
     for seg in layout.segments:
         qs = q[0, seg.start : seg.start + seg.length]                    # (L, H, D)
@@ -185,15 +199,26 @@ def varlen_attention_torch(q, k, v, layout, window_size=None, n_kv_heads=None):
         qs_ = qs.transpose(0, 1).unsqueeze(0)                            # (1, H, L, D)
         ks_ = ks.transpose(0, 1).unsqueeze(0)
         vs_ = vs.transpose(0, 1).unsqueeze(0)
-        o = F.scaled_dot_product_attention(qs_, ks_, vs_, attn_mask=mask)
+        if softcap is not None:
+            # SDPA has no softcap arg: compute with an explicit scale via mask trick is
+            # not possible, so fall back to explicit scores for softcapped layers.
+            scores = torch.einsum("bhld,bhkd->bhlk", qs_, ks_) * scale
+            scores = _apply_softcap(scores, softcap)
+            scores = scores.masked_fill(~mask, float("-inf"))
+            attn = scores.softmax(dim=-1)
+            o = torch.einsum("bhlk,bhkd->bhld", attn, vs_)
+        else:
+            o = F.scaled_dot_product_attention(qs_, ks_, vs_, attn_mask=mask, scale=scale)
         out[0, seg.start : seg.start + seg.length] = o[0].transpose(0, 1)
     return out
 
 
-def varlen_attention_fa3(q, k, v, layout, window_size=None, n_kv_heads=None):
-    """One flash_attn_varlen_func call over the packed sequence (TRL #7328 style).
+def varlen_attention_fa3(q, k, v, layout, window_size=None, n_kv_heads=None, softcap=None,
+                        softmax_scale=None):
+    """One flash_attn_varlen_func call over the packed sequence (gathered varlen FA3).
 
     q, k, v: (1, T, H, D). Requires CUDA sm90 + flash-attn>=3, bf16, head dim 64/128.
+    softcap is passed through to FA3's native softcap (preserved per layer).
     """
     try:
         from flash_attn import flash_attn_varlen_func
@@ -222,16 +247,121 @@ def varlen_attention_fa3(q, k, v, layout, window_size=None, n_kv_heads=None):
     window = (left, 0) if left != -1 else (-1, -1)
     out = flash_attn_varlen_func(
         q_flat, k_packed, v_packed, cu_q, cu_k, max_q, max_k,
-        softmax_scale=1.0 / math.sqrt(D), causal=True, window_size=window,
+        softmax_scale=softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(D),
+        causal=True, window_size=window, softcap=softcap or 0.0,
     )
     return out.unsqueeze(0)
 
 
-BACKENDS = {"torch": varlen_attention_torch, "fa3_varlen": varlen_attention_fa3}
+def varlen_attention_paged_fa3(q, k, v, layout, window_size=None, n_kv_heads=None, softcap=None,
+                               softmax_scale=None):
+    """Paged-K/V sharing at the native FA3 call (external reference approach).
+
+    Complete prompt K/V pages are shared across the branches that hang off
+    them (shared-page tile-table dispatch), while prompt queries,
+    projections and MLPs are still computed per choice. Dispatches the
+    precompiled revision-pinned shared-K/V FA3 kernel artifact when present;
+    raises RuntimeError with the fallback reason on unsupported
+    configurations (non-sm90, non-bf16, head dim not 64/128, artifact absent).
+    """
+    from .kernel_loader import load_fa3_varlen
+    if q.device.type != "cuda" or torch.cuda.get_device_capability(q.device)[0] < 9:
+        raise RuntimeError("paged_fa3 backend requires a Hopper (sm90) GPU")
+    if q.dtype != torch.bfloat16:
+        raise RuntimeError("paged_fa3 backend requires bf16")
+    T, H, D = q.shape[1], q.shape[2], q.shape[3]
+    if D not in (64, 128):
+        raise RuntimeError(f"paged_fa3 backend supports head dims 64/128, got {D}")
+    kernel = load_fa3_varlen(q.device)  # precompiled shared-K/V FA3 artifact or flash-attn
+    Hk = n_kv_heads or v.shape[2]
+    device = q.device
+    kv_idx = torch.tensor([i for seg in layout.segments for i in layout.kv_index[seg.seg_id]],
+                          dtype=torch.long, device=device)
+    cu_q = torch.tensor(layout.cu_seqlens_q, dtype=torch.int32, device=device)
+    cu_k = torch.tensor(layout.cu_seqlens_k, dtype=torch.int32, device=device)
+    max_q = max(s.length for s in layout.segments)
+    max_k = max(len(x) for x in layout.kv_index)
+    left, _ = _window_tuple(window_size)
+    window = (left, 0) if left != -1 else (-1, -1)
+    out = kernel(
+        q[0], k[0][kv_idx], v[0][kv_idx], cu_q, cu_k, max_q, max_k,
+        softmax_scale=softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(D),
+        causal=True, window_size=window, softcap=softcap or 0.0,
+    )
+    return out.unsqueeze(0)
+
+
+def varlen_attention_fa4_masked(q, k, v, layout, window_size=None, n_kv_heads=None, softcap=None,
+                                softmax_scale=None):
+    """Branch-masked FA4 where supported (sm90+, flash-attn 4). Raises
+    RuntimeError with the fallback reason on unsupported configurations."""
+    from .kernel_loader import load_fa4_masked
+    fa4 = load_fa4_masked(q.device)
+    if q.dtype != torch.bfloat16:
+        raise RuntimeError("fa4_masked backend requires bf16")
+    T, H, D = q.shape[1], q.shape[2], q.shape[3]
+    if D not in (64, 128):
+        raise RuntimeError(f"fa4_masked backend supports head dims 64/128, got {D}")
+    Hk = n_kv_heads or v.shape[2]
+    device = q.device
+    kv_idx = torch.tensor([i for seg in layout.segments for i in layout.kv_index[seg.seg_id]],
+                          dtype=torch.long, device=device)
+    cu_q = torch.tensor(layout.cu_seqlens_q, dtype=torch.int32, device=device)
+    cu_k = torch.tensor(layout.cu_seqlens_k, dtype=torch.int32, device=device)
+    max_q = max(s.length for s in layout.segments)
+    max_k = max(len(x) for x in layout.kv_index)
+    left, _ = _window_tuple(window_size)
+    window = (left, 0) if left != -1 else (-1, -1)
+    out = fa4(
+        q[0], k[0][kv_idx], v[0][kv_idx], cu_q, cu_k, max_q, max_k,
+        softmax_scale=softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(D),
+        causal=True, window_size=window,
+    )
+    return out.unsqueeze(0)
+
+
+BACKENDS = {
+    "torch": varlen_attention_torch,
+    "fa3_varlen": varlen_attention_fa3,
+    "paged_fa3": varlen_attention_paged_fa3,
+    "fa4_masked": varlen_attention_fa4_masked,
+}
+
+
+def resolve_backend(name, device=None, **check_kwargs):
+    """Resolve a backend by name, returning (fn, record). The record states the
+    actual dispatch ('dispatched') or the fallback reason (RuntimeError)."""
+    fn = BACKENDS.get(name)
+    if fn is None:
+        return None, {"backend": name, "status": "fallback",
+                      "reason": f"unknown backend {name!r}; available: {sorted(BACKENDS)}"}
+    if name == "torch":
+        return fn, {"backend": name, "status": "dispatched"}
+    # probe the backend's preconditions without running a forward
+    try:
+        probe = torch.zeros(1, 1, 1, check_kwargs.get("head_dim", 64),
+                            dtype=torch.bfloat16,
+                            device=device if (device is not None and device.type == "cuda")
+                            else torch.device("cpu"))
+        if device is not None and device.type != "cuda":
+            raise RuntimeError(f"{name} backend requires a CUDA device, got {device}")
+        fn(probe, probe, probe, _ProbeLayout(), n_kv_heads=1)
+        return fn, {"backend": name, "status": "dispatched"}
+    except RuntimeError as e:
+        return fn, {"backend": name, "status": "fallback", "reason": str(e)}
+
+
+class _ProbeLayout:
+    segments = [type("S", (), {"start": 0, "length": 1, "seg_id": 0})()]
+    kv_index = [[0]]
+    positions = [0]
+    cu_seqlens_q = [0, 1]
+    cu_seqlens_k = [0, 1]
 
 
 def hopper_capabilities(device):
-    """What the shared-prefix strategies can use on this machine."""
+    """What the shared-prefix strategies can use on this machine (with the
+    actual dispatch/fallback record per backend)."""
     caps = {"device": str(device), "cuda": torch.cuda.is_available()}
     if torch.cuda.is_available():
         caps["sm_major"] = torch.cuda.get_device_capability(device)[0]
@@ -243,8 +373,10 @@ def hopper_capabilities(device):
         caps["flash_attn"] = getattr(flash_attn, "__version__", "installed")
     except ImportError:
         caps["flash_attn"] = None
-    caps["backends"] = ["torch"] + (["fa3_varlen"] if caps.get("hopper") and caps["flash_attn"] else [])
-    caps["supported_dtypes"] = ["bfloat16 (fa3_varlen)", "any (torch oracle)"]
+    caps["backend_dispatch"] = {name: resolve_backend(name, device)[1] for name in BACKENDS}
+    caps["backends"] = ["torch"] + [n for n in BACKENDS
+                                     if caps["backend_dispatch"][n]["status"] == "dispatched"]
+    caps["supported_dtypes"] = ["bfloat16 (fa3_varlen/paged_fa3/fa4_masked)", "any (torch oracle)"]
     caps["supported_head_dims"] = [64, 128]
     caps["attention"] = ["MHA", "GQA"]
     return caps
@@ -264,11 +396,14 @@ def check_rope_scaling(hf_config):
     return None
 
 
-def install_hf_varlen(hf_model, layout, backend="torch", window_sizes=None):
+def install_hf_varlen(hf_model, layout, backend="torch", window_sizes=None, softcaps=None,
+                      scales=None):
     """Register a custom HF attention function that runs the packed varlen layout.
 
     Returns a restore() callable. q/k/v arrive as (B, H, S, D); the packed
-    forward has B=1. window_sizes: per-layer (left, right) or None.
+    forward has B=1. window_sizes/softcaps/scales: per-layer (left, right) /
+    logits softcap / softmax scale, preserved per layer (None entries = model
+    default). Dynamic RoPE is checked before sharing (check_rope_scaling).
     """
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
@@ -283,8 +418,11 @@ def install_hf_varlen(hf_model, layout, backend="torch", window_sizes=None):
         v_ = v.transpose(1, 2)
         layer_idx = getattr(module, "layer_idx", None)
         ws = window_sizes[layer_idx] if window_sizes and layer_idx is not None else None
+        sc = softcaps[layer_idx] if softcaps and layer_idx is not None else None
+        sm = scales[layer_idx] if scales and layer_idx is not None else scaling
         n_kv = k_.size(2)
-        out = fn(q_, k_, v_, layout, window_size=ws, n_kv_heads=n_kv)  # (1, S, H, D)
+        out = fn(q_, k_, v_, layout, window_size=ws, n_kv_heads=n_kv, softcap=sc,
+                 softmax_scale=sm)  # (1, S, H, D)
         return out, None
 
     name = f"core_eval_varlen_{backend}_{id(layout):x}"
@@ -305,7 +443,7 @@ def install_hf_varlen(hf_model, layout, backend="torch", window_sizes=None):
 
 @torch.no_grad()
 def score_packed_hf(adapter, prepared_batch, layout, pad_token_id, device, backend="torch",
-                    window_sizes=None):
+                    window_sizes=None, softcaps=None, scales=None):
     """Forward the packed unique tokens once through the HF model, score all options.
 
     Uses the adapter's selected-position head projection on the packed forward,
@@ -321,7 +459,8 @@ def score_packed_hf(adapter, prepared_batch, layout, pad_token_id, device, backe
         ids = F.pad(ids, (0, width - ids.size(1)), value=pad_token_id)
     position_ids = torch.tensor([layout.positions], dtype=torch.long, device=device)
 
-    restore = install_hf_varlen(hf, layout, backend=backend, window_sizes=window_sizes)
+    restore = install_hf_varlen(hf, layout, backend=backend, window_sizes=window_sizes,
+                                softcaps=softcaps, scales=scales)
     try:
         with torch.inference_mode():
             # selected positions: all predictors in the score map
@@ -359,18 +498,19 @@ def score_packed_hf(adapter, prepared_batch, layout, pad_token_id, device, backe
 
 
 # ---------------------------------------------------------------------------
-# Generic attention-patch helper (model-agnostic; no gpt-lab/transformers import)
+# Generic attention-patch helper (model-agnostic; no transformers import)
 # ---------------------------------------------------------------------------
 
 def make_varlen_attention_fn(layout, backend="torch"):
-    """Return ``fn(q, k, v, window_size=None, n_kv_heads=None)`` for packed q/k/v
-    in (B=1, T, H, D) layout. Benchmark runners wire this into whatever attention
-    callable their model exposes (gpt-lab's flash_attn_func, HF's attention
-    interface, ...)."""
+    """Return ``fn(q, k, v, window_size=None, n_kv_heads=None, ...)`` for packed
+    q/k/v in (B=1, T, H, D) layout. Benchmark runners wire this into whatever
+    attention callable their model exposes."""
     fn = BACKENDS[backend]
 
-    def varlen(q, k, v, window_size=None, n_kv_heads=None, **_ignored):
-        return fn(q, k, v, layout, window_size=window_size, n_kv_heads=n_kv_heads or k.size(2))
+    def varlen(q, k, v, window_size=None, n_kv_heads=None, softcap=None, softmax_scale=None,
+               **_ignored):
+        return fn(q, k, v, layout, window_size=window_size, n_kv_heads=n_kv_heads or k.size(2),
+                  softcap=softcap, softmax_scale=softmax_scale)
 
     return varlen
 

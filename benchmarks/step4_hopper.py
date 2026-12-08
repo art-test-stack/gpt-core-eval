@@ -19,7 +19,8 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import (apply_max_seq_len, RESULTS_DIR, Timer, add_common_args, env_report, load_model,
+from compare import compare_details as _compare_details_guard, token_savings
+from common import (default_out, apply_max_seq_len, RESULTS_DIR, Timer, add_common_args, env_report, load_model,
                     model_kwargs_from_args, peak_memory, resolve_device, save_result, tokenizer_fp)
 
 import torch
@@ -81,7 +82,13 @@ def main():
     adapter, tok, model_info = load_model(args.model, device, seed=args.seed,
                                           ckpt_dir=os.path.join(args.data_dir, "ckpt"),
                                           **model_kwargs_from_args(args))
-    apply_max_seq_len(adapter, args)
+    adapter, laptop_limits = apply_max_seq_len(adapter, args, device, model_info)
+    if laptop_limits.get("enforced"):
+        from common import LAPTOP_MAX_SEQ_LEN, LAPTOP_MAX_ROWS
+        max_packed = LAPTOP_MAX_SEQ_LEN * LAPTOP_MAX_ROWS  # bound packed input size on laptop
+        if args.budget > max_packed:
+            args.budget = max_packed
+        laptop_limits["max_packed_tokens"] = max_packed
     model_kind = "hf" if args.model in ("smollm2", "hf-nano") else "gptlab"
     fp = tokenizer_fp(args.model)
     pad = tok.get_bos_token_id()
@@ -90,7 +97,7 @@ def main():
     bundle_dir = bundle_mod.ensure_bundle(args.data_dir)
     tasks = bundle_mod.load_tasks(bundle_dir)[: args.tasks]
 
-    out = {"env": env_report(device), "model": model_info, "cap": cap,
+    out = {"env": env_report(device), "model": model_info, "laptop_limits": laptop_limits, "cap": cap,
            "hopper_capabilities": hopper_capabilities(device), "strategies": {}}
     if model_kind == "hf":
         out["rope_scaling_warning"] = check_rope_scaling(adapter.model.config)
@@ -172,7 +179,7 @@ def main():
         "branch_masked_fa4": "pending Hopper; FA4 branch-masked where supported",
     }
 
-    out_path = args.out or os.path.join(RESULTS_DIR, f"{args.name}_{args.model}_cap{cap}.json")
+    out_path = args.out or default_out(args, device, f"{args.name}_{args.model}_cap{cap}.json")
     save_result(out_path, out)
     print(json.dumps(out["strategies"], indent=2, default=str)[:2000])
     print("sibling isolation:", iso)

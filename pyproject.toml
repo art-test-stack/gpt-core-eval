@@ -30,4 +30,4 @@ hopper = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-core_eval = ["py.typed", "kernels/*.cu", "kernels/*.cuh", "kernels/*.py"]
+core_eval = ["kernels/*.cu", "kernels/*.cuh", "kernels/*.py"]

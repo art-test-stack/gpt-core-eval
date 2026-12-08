@@ -36,7 +36,23 @@ os.environ.setdefault("USE_HUB_KERNELS", "false")
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_DATA_DIR = os.path.join(REPO_ROOT, ".tmp", "codex", "data")
-RESULTS_DIR = os.path.join(REPO_ROOT, "results")
+RESULTS_DIR = os.path.join(REPO_ROOT, "results")          # committed Hopper summaries
+M2_RESULTS_DIR = os.path.join(REPO_ROOT, ".tmp", "codex", "benchmarks", "m2")  # local M2/CPU outputs (never committed)
+
+# Laptop-run limits (M2/MPS or CPU). Larger models, contexts and batches are
+# reserved for Hopper.
+LAPTOP_MAX_LAYERS = 2
+LAPTOP_ASPECT_RATIO = 32      # d_model / n_layers
+LAPTOP_MAX_HEADS = 2
+LAPTOP_MAX_SEQ_LEN = 258
+LAPTOP_MAX_ROWS = 4           # input rows per forward, including expanded choices
+
+
+def default_out(args, device, filename):
+    """Local (M2/CPU) outputs go to .tmp/codex/benchmarks/m2/ and stay out of
+    Git; Hopper outputs go to results/ and are committed as verified summaries."""
+    base = RESULTS_DIR if getattr(device, "type", "") == "cuda" else M2_RESULTS_DIR
+    return args.out or os.path.join(base, filename)
 
 # Read-only reference checkout of GPT-Lab (used by parity_stock.py to replay
 # the pinned evaluator). Override with GPTLAB_REPO.
@@ -84,6 +100,9 @@ def add_common_args(p):
                    help="keep only prepared examples with all rows <= N tokens (local 256-token tests)")
     p.add_argument("--clamp-crop", action="store_true",
                    help="clamp score spans when cropping rows to --max-seq-len (local short-context tests)")
+    p.add_argument("--max-rows", type=int, default=None,
+                   help="hard cap on input rows per forward incl. expanded choices "
+                        "(laptop runs enforce <= 4)")
     return p
 
 
@@ -138,7 +157,8 @@ def load_gptlab_tiny(device, dtype=torch.bfloat16, ckpt_dir=None, seed=0,
     from gpt_lab.model.gpt import DenseTransformer
     from gpt_lab.utils.schemas import TransformerConfig
     from transformers import AutoTokenizer
-    from core_eval import GPTLabAdapter, HFTokenizerAdapter
+    from core_eval import HFTokenizerAdapter
+    from gptlab_glue import GPTLabAdapter
 
     tok = AutoTokenizer.from_pretrained(SMOLLM2, revision=SMOLLM2_REVISION)
     vocab = len(tok)
@@ -190,20 +210,21 @@ class ByteTokenizer:
 
 
 def load_gptlab_nano(device, dtype=torch.bfloat16, ckpt_dir=None, seed=0,
-                     n_kv_heads=4, window_pattern="L", window_size=None, n_layers=4):
-    """Tiny native GPT-Lab checkpoint for local testing: n_layers<=4, <1M params."""
+                     n_kv_heads=2, window_pattern="L", window_size=None, n_layers=2):
+    """Tiny native GPT-Lab checkpoint for local testing: laptop-sized
+    (<=2 layers, aspect ratio 32, <=2 heads), <1M params."""
     from gpt_lab.model.gpt import DenseTransformer
     from gpt_lab.utils.schemas import TransformerConfig
-    from core_eval import GPTLabAdapter
+    from gptlab_glue import GPTLabAdapter
 
     torch.manual_seed(seed)
     config = TransformerConfig(
         vocab_size=ByteTokenizer.vocab_size,
         max_context=2048,
         positional_encoding="rope",
-        d_model=128,
+        d_model=64,
         d_ffn=256,
-        n_heads=4,
+        n_heads=2,
         n_kv_heads=n_kv_heads,
         n_layers=n_layers,
         d_head=32,
@@ -227,14 +248,16 @@ def load_gptlab_nano(device, dtype=torch.bfloat16, ckpt_dir=None, seed=0,
         model.load_state_dict(torch.load(path, map_location="cpu"))
     model = model.to(device).to(dtype)
     model.eval()
-    return GPTLabAdapter(model), ByteTokenizer(), {"name": "gptlab-nano", "n_params": n_params,
-                                                   "config": str(config), "seed": seed}
+    return GPTLabAdapter(model), ByteTokenizer(), {
+        "name": "gptlab-nano", "n_params": n_params, "config": str(config), "seed": seed,
+        "arch": {"n_layers": n_layers, "d_model": 64, "n_heads": 2, "n_kv_heads": n_kv_heads}}
 
 
 def load_hf_nano(device, dtype=torch.bfloat16, ckpt_dir=None, seed=0,
-                 n_kv_heads=4, window_pattern=None, window_size=None, n_layers=4):
+                 n_kv_heads=2, window_pattern=None, window_size=None, n_layers=2):
     """Tiny local HuggingFace Llama (random init, saved/reloaded checkpoint), <1M params.
 
+    Laptop-sized: <=2 layers, d_model 64 (aspect ratio 32), <=2 heads.
     Uses the ByteTokenizer (vocab 257). No downloads, no gpt-lab. For local
     MPS/CPU verification only.
     """
@@ -244,10 +267,10 @@ def load_hf_nano(device, dtype=torch.bfloat16, ckpt_dir=None, seed=0,
     torch.manual_seed(seed)
     cfg = LlamaConfig(
         vocab_size=ByteTokenizer.vocab_size,
-        hidden_size=128,
+        hidden_size=64,
         intermediate_size=256,
         num_hidden_layers=n_layers,
-        num_attention_heads=4,
+        num_attention_heads=2,
         num_key_value_heads=n_kv_heads,
         max_position_embeddings=2048,
         tie_word_embeddings=False,
@@ -267,7 +290,8 @@ def load_hf_nano(device, dtype=torch.bfloat16, ckpt_dir=None, seed=0,
     model = model.to(device).to(dtype)
     model.eval()
     return HFAdapter(model, max_seq_len=2048), ByteTokenizer(), {
-        "name": "hf-nano", "n_params": n_params, "config": str(cfg), "seed": seed}
+        "name": "hf-nano", "n_params": n_params, "config": str(cfg), "seed": seed,
+        "arch": {"n_layers": n_layers, "d_model": 64, "n_heads": 2, "n_kv_heads": n_kv_heads}}
 
 
 def load_model(name, device, seed=0, ckpt_dir=None, **model_kwargs):
@@ -336,7 +360,43 @@ def model_kwargs_from_args(args):
     return {}
 
 
-def apply_max_seq_len(adapter, args):
+def apply_max_seq_len(adapter, args, device=None, model_info=None):
+    """Apply --max-seq-len and enforce the laptop limits on M2/MPS/CPU runs.
+
+    Returns a limits record dict. On laptop devices: at most 2 layers, aspect
+    ratio d_model/n_layers == 32, at most 2 attention heads, max_seq_len <=
+    258 (defaulted to 258), and max_rows <= 4 rows per forward.
+    """
+    rec = {"device": str(device), "enforced": False,
+           "limits": {"max_layers": LAPTOP_MAX_LAYERS, "aspect_ratio": LAPTOP_ASPECT_RATIO,
+                      "max_heads": LAPTOP_MAX_HEADS, "max_seq_len": LAPTOP_MAX_SEQ_LEN,
+                      "max_rows": LAPTOP_MAX_ROWS}}
     if getattr(args, "max_seq_len", None):
         adapter.max_seq_len = args.max_seq_len
-    return adapter
+    if device is not None and device.type in ("mps", "cpu"):
+        arch = (model_info or {}).get("arch", {})
+        n_layers = arch.get("n_layers")
+        d_model = arch.get("d_model")
+        n_heads = arch.get("n_heads")
+        if n_layers is not None:
+            assert n_layers <= LAPTOP_MAX_LAYERS, \
+                f"laptop runs allow at most {LAPTOP_MAX_LAYERS} layers, got {n_layers} (use Hopper)"
+        if n_layers and d_model is not None:
+            assert d_model // n_layers == LAPTOP_ASPECT_RATIO, \
+                f"laptop runs require aspect ratio d_model/n_layers == {LAPTOP_ASPECT_RATIO}, " \
+                f"got {d_model}/{n_layers}"
+        if n_heads is not None:
+            assert n_heads <= LAPTOP_MAX_HEADS, \
+                f"laptop runs allow at most {LAPTOP_MAX_HEADS} attention heads, got {n_heads}"
+        if adapter.max_seq_len is None or adapter.max_seq_len > LAPTOP_MAX_SEQ_LEN:
+            adapter.max_seq_len = LAPTOP_MAX_SEQ_LEN
+        assert adapter.max_seq_len <= LAPTOP_MAX_SEQ_LEN
+        if getattr(args, "max_rows", None) is None:
+            args.max_rows = LAPTOP_MAX_ROWS
+        assert args.max_rows <= LAPTOP_MAX_ROWS, \
+            f"laptop runs allow at most {LAPTOP_MAX_ROWS} input rows per forward, got {args.max_rows}"
+        rec["enforced"] = True
+        rec["max_seq_len"] = adapter.max_seq_len
+        rec["max_rows"] = args.max_rows
+        rec["arch"] = arch
+    return adapter, rec

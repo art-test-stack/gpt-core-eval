@@ -24,7 +24,8 @@ import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import (apply_max_seq_len, RESULTS_DIR, Timer, add_common_args, env_report, load_model,
+from compare import compare_details as _compare_details_guard, token_savings
+from common import (default_out, apply_max_seq_len, RESULTS_DIR, Timer, add_common_args, env_report, load_model,
                     model_kwargs_from_args, peak_memory, reset_memory, resolve_device,
                     save_result, tokenizer_fp)
 
@@ -102,8 +103,11 @@ def summarize(name, results, elapsed, ref, prev, flops_per_token, tokens_fwd):
     return entry
 
 
-def run(ev_kwargs, adapter, tok, device, cap, fp, data_dir, tasks_limit=None, ev_extra=None):
+def run(ev_kwargs, adapter, tok, device, cap, fp, data_dir, tasks_limit=None, ev_extra=None,
+        max_rows=None):
     from core_eval import CoreEvaluator
+    ev_kwargs = dict(ev_kwargs)
+    ev_kwargs.setdefault("max_rows", max_rows)
     ev = CoreEvaluator(data_dir, cache_dir=os.path.join(data_dir, "prepared-cache"),
                        **(ev_extra or {}), **ev_kwargs)
     if tasks_limit:
@@ -133,12 +137,12 @@ def main():
     adapter, tok, model_info = load_model(args.model, device, seed=args.seed,
                                           ckpt_dir=os.path.join(args.data_dir, "ckpt"),
                                           **model_kwargs_from_args(args))
-    apply_max_seq_len(adapter, args)
+    adapter, laptop_limits = apply_max_seq_len(adapter, args, device, model_info)
     fp = tokenizer_fp(args.model)
     cap = args.cap
     flops = forward_flops_per_token(model_info, adapter)
 
-    out = {"env": env_report(device), "model": model_info, "cap": cap,
+    out = {"env": env_report(device), "model": model_info, "laptop_limits": laptop_limits, "cap": cap,
            "forward_flops_per_token_convention": "2*proj_params + 4*H*D*min(window,max_context) per layer (forward-only, no causal discount)",
            "forward_flops_per_token": flops, "strategies": {}}
 
@@ -152,10 +156,18 @@ def main():
     single_token_forwarded = 0
     eligible_questions = 0
     from core_eval.data import shared_prompt_single_token
+    from compare import require_identical_examples
+    _cache = bundle_mod.PreparedCache(os.path.join(args.data_dir, "prepared-cache"))
     for task in tasks:
         meta = bundle_mod.task_meta_of(task)
         data, _ = bundle_mod.load_task_data(bundle_dir, meta, cap)
         prepared = prepare_task(tok, data, meta, adapter.max_seq_len, clamp_crop=getattr(args, "clamp_crop", False))
+        # identical-slices guard: a cache hit must reproduce identical question
+        # IDs, options, targets and spans before any arm outputs are compared
+        _fp = bundle_mod.fingerprint(bundle_dir, meta, cap, fp, adapter.max_seq_len, getattr(args, "clamp_crop", False))
+        _cache.save(_fp, meta["task_type"], prepared)
+        _cached = _cache.load(_fp)
+        require_identical_examples(meta["label"], _cached, prepared)
         for ex in prepared:
             rows_tokens = sum(len(r) for r in ex.tokens)
             total_rows_tokens += rows_tokens
@@ -194,7 +206,8 @@ def main():
     for name, kw in arms:
         results, elapsed = run(kw, adapter, tok, device, cap, fp, args.data_dir, args.tasks,
                                ev_extra={"max_example_len": getattr(args, "max_example_len", None),
-                                         "clamp_crop": getattr(args, "clamp_crop", False)})
+                                         "clamp_crop": getattr(args, "clamp_crop", False)},
+                               max_rows=getattr(args, "max_rows", None))
         entry = summarize(name, results, elapsed, ref, prev, flops, total_rows_tokens)
         out["strategies"][name] = entry
         print(f"{name}: {elapsed:.2f}s core={results['core/core']:.6f} q/s={entry['questions_per_s']:.1f} "
@@ -204,7 +217,7 @@ def main():
         prev = results
         reset_memory(device)
 
-    out_path = args.out or os.path.join(RESULTS_DIR, f"{args.name}_{args.model}_cap{cap}.json")
+    out_path = args.out or default_out(args, device, f"{args.name}_{args.model}_cap{cap}.json")
     save_result(out_path, out)
 
 

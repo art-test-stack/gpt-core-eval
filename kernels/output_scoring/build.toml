@@ -1,25 +1,27 @@
-# HF Kernels / kernel-builder project for the forward-only output-scoring kernel.
-# This is an independent kernel project: it is compiled ONCE per supported target
-# on a GPU host with the CUDA toolchain, never during evaluation or package
-# installation of core_eval. Build/install (GPU host, nvcc + CUDA torch):
-#   python kernels/output_scoring/build.py --install
-# The built module `_core_eval_output_scoring` is then importable by name and
-# core_eval.scoring dispatches to it (see tests/test_scoring_gpu.py for the
-# prepared GPU checks).
+# kernel-builder project (build.toml edition 6) for the core-eval output-scoring
+# kernel. Built ONCE per supported target on a GPU host with the official
+# kernel-builder (`kernel-builder build`, see flake.nix) and published with
+# `kernel-builder upload`. Never compiled during evaluation or package install.
 
 [general]
-name = "core-eval-output-scoring"
-version = "0.1.0"
-description = "Forward-only output scoring (candidate logits, streamed LSE, fused candidate NLL) for CORE evaluation"
+name = "output_scoring"
+version = 1
+edition = 6
+license = "MIT"
+backends = ["cuda"]
 
-[build]
-python-depends = ["torch>=2.6"]
+[general.hub]
+repo-id = "core-eval/output-scoring"
 
 [torch]
-src = ["output_scoring.cu"]
-# public tensor-only interface exported by the extension
-functions = ["candidate_logits", "streaming_lse", "fused_candidate_nll"]
+src = [
+  "torch-ext/torch_binding.cpp",
+  "torch-ext/torch_binding.h",
+]
 
-[cuda]
-# Hopper target; arch flags also come from TORCH_CUDA_ARCH_LIST in build.py
-cuda-version = "12.8"
+[kernel.output_scoring]
+language = "cpp-cuda"
+depends = ["torch"]
+src = ["output_scoring_cuda/output_scoring.cu"]
+# Hopper (sm90) target for the packed-varlen/output-scoring use case
+cuda-capabilities = ["9.0"]

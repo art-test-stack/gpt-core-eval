@@ -245,7 +245,7 @@ def main():
                       "bf16, head dims 64/128, MHA/GQA, varlen batch sizes",
         "paged_fa3_pr63": "not a src/ backend: the pinned artifact's ABI is the 6-arg square "
                           "paged d=64 kernel, which does not fit the packed varlen layout; the "
-                          "true per-question paged wiring (PR #63) is benchmark-side, Hopper-only",
+                          "true per-question paged wiring (PR #63) is benchmark-side only: benchmarks/shared_fa3_prototype/, Hopper-only, unqualified",
         "fa4_varlen": "pending Hopper + flash-attn>=4; gathered-K/V varlen (FA4 varlen has no "
                       "branch-mask argument, so there is no branch-masked FA4 arm)",
     }

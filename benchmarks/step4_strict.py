@@ -32,11 +32,9 @@ from common import (add_common_args, apply_max_seq_len, default_out, env_report,
                     load_model, model_kwargs_from_args, resolve_device, save_result,
                     tokenizer_fp)
 
-import torch
-
 import core_eval.data as D
 from core_eval import CoreEvaluator, hopper
-from core_eval.kernel_loader import capability_report, KERNEL_ARTIFACT_REVISION
+from core_eval.kernel_loader import capability_report
 
 
 def main():
@@ -57,7 +55,7 @@ def main():
     report = {"env": env_report(device), "model": model_info, "laptop_limits": laptop_limits,
               "cap": args.cap, "task_labels": labels,
               "kernel_capability": capability_report(device),
-              "kernels_artifact_revision_pinned": KERNEL_ARTIFACT_REVISION,
+              "shared_fa3_prototype": "benchmarks/shared_fa3_prototype/ (unqualified reference, not a backend)",
               "backends": {}, "failures": [],
               "note": "a probe reaching the kernel entry is NOT a successful model dispatch; "
                       "'ran' requires the packed forward to complete with the requested backend "

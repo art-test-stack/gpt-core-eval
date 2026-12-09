@@ -98,12 +98,13 @@ class GPTLabAdapter:
 
     def head_metadata(self):
         """Explicit output-head metadata for core_eval.scoring, matching the
-        pinned GPT-Lab native forward (gpt_lab @ 3a2b132, model/dumas.py):
+        pinned GPT-Lab native forward (gpt_lab @ 3a2b132, model/gpt.py):
         logits = lm_head(x) in the head dtype -> trimmed to config.vocab_size
-        -> float() upcast -> softcap * tanh(logits / softcap) with
-        softcap = config.softcap (NOT logits_softcap) in fp32 -> loss_fn in
-        fp32. core_eval.scoring's contract (round to head dtype, then fp32
-        softcap + loss) reproduces exactly this."""
+        -> softcap * tanh(logits / softcap) with softcap = config.softcap (NOT
+        logits_softcap) applied IN the head dtype (before the conditional fp32
+        upcast) -> loss_fn(logits.float(), ...) in fp32. core_eval.scoring's
+        contract (round to head dtype, softcap per-op in head dtype, then fp32
+        loss) reproduces exactly this."""
         model = self.model
         lm_head = getattr(model, "lm_head", None)
         if lm_head is None:

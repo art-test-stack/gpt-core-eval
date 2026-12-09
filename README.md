@@ -116,8 +116,7 @@ Three independent workflows:
     └── kernel_loader.py # guarded loader for the optional precompiled Hopper kernel (pinned revision)
 - `kernels/`        — independent HF Kernels projects, built once per target on GPU hosts
                     (never during evaluation or package install):
-    ├── output_scoring/ # forward-only output-scoring kernel: output_scoring.cu + build.toml + build.py
-    └── shared_fa3/     # shared-K/V FA3 SM90a kernel: shared_fa3.cu + build.toml + build.py + package.py
+    └── output_scoring/ # HF Kernels project (kernel-builder): output_scoring_cuda/ + torch-ext/ + build.toml + flake.nix
 - `dataset/`        — standalone renderer for the tokenizer-independent CORE preprocessing
                       (cap16/cap500/full), run once per dataset revision; published to HF
                       Datasets only when redistribution rights are established.
@@ -153,7 +152,7 @@ $PY benchmarks/step4_strict.py   --model hf-nano --device mps --cap 16 --clamp-c
 $PY benchmarks/step5_verify.py   --model hf-nano --device mps --cap 16 --clamp-crop
 $PY benchmarks/parity_stock.py   --model hf-nano --device mps --cap 16 --clamp-crop --skip-full
 # Hopper only (needs nvcc + CUDA torch): build the forward-only output-scoring kernel
-$PY kernels/output_scoring/build.py --install    # then step3_scoring_kernel.py --backend cuda
+kernel-builder build && kernel-builder upload   # in kernels/output_scoring/ (GPU host, once per target); then step3 --backend cuda
 # no --out: local runs write to .tmp/codex/benchmarks/m2/ (never committed); on Hopper
 # (CUDA device) the default is results/ for committed verified summaries
 ```
@@ -189,7 +188,7 @@ $PY benchmarks/step2_dataloading_audit.py --model smollm2 --device cuda --cap 16
 $PY benchmarks/step2_batching.py --model gptlab-tiny --device cuda --cap 16
 $PY benchmarks/step2_batching.py --model smollm2 --device cuda --cap 16
 # 3) output scoring: build the forward-only CUDA kernel first, then all modes
-$PY kernels/output_scoring/build.py --install
+kernel-builder build+upload in kernels/output_scoring/ (one-time GPU-side)
 $PY benchmarks/step3_head.py --model gptlab-tiny --device cuda --cap 16
 $PY benchmarks/step3_head.py --model smollm2 --device cuda --cap 16
 $PY benchmarks/step3_scoring_kernel.py --model smollm2 --device cuda --cap 16 --backend cuda
@@ -286,15 +285,14 @@ Branch-local positions keep RoPE identical to the stock per-option rows; prompt 
 stays causal, siblings and unrelated questions stay isolated, and sliding windows follow
 branch-local positions. RoPE scaling is checked before sharing states across differently
 sized forwards. On non-Hopper hardware every kernel path reports a fallback reason and the
-MPS path stays usable. The custom Hopper kernel sources live outside the package at `kernels/` (independent HF Kernels projects: `kernels/output_scoring/`, `kernels/shared_fa3/`)
-(`kernels/shared_fa3/shared_fa3.cu` reuses FlashAttention's Hopper tile-loading logic via
-the pinned FA3 port + CUTLASS, with the shared-K/V page tile-table dispatch adapted from
-GPT-Lab PR #63; `kernels/shared_fa3/build.py` compiles for SM90a; `kernels/shared_fa3/package.py`
-stages the precompiled,
-revision-pinned Hugging Face Kernels artifact `core-eval-shared-fa3`, variant
-`torch211-cxx11-cu128-x86_64-linux`, with LICENSE/NOTICE/provenance bundled).
-`core_eval/kernel_loader.py` loads it at runtime on Hopper only (guarded; MPS/CPU never
-import it) and falls back to flash-attn's FA3 varlen / FA4 or the torch oracle. (The
+MPS path stays usable. The custom output-scoring kernel lives outside the package at
+`kernels/output_scoring/` (an official kernel-builder project, built once per target with
+`kernel-builder build` and published with `kernel-builder upload`; the evaluator loads it
+at a pinned revision via `kernels.get_kernel("core-eval/output-scoring", revision=...)`).
+The experimental shared-K/V FA3 prototype (GPT-Lab PR #63 port) is an UNQUALIFIED benchmark
+reference under `benchmarks/shared_fa3_prototype/` — not a supported packed-varlen backend.
+`core_eval/kernel_loader.py` loads the STOCK flash-attn FA3/FA4 varlen APIs at runtime on
+Hopper only (guarded; MPS/CPU never import them) and falls back to the torch oracle. (The
 loader module is named `kernel_loader` because the top-level `kernels/` directory would
 shadow the HF `kernels` library on sys.path.) The Rust data-loading
 path lives in `rust/core_eval_dataloader/` (build: `benchmarks/build_dataloader.sh`);

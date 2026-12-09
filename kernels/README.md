@@ -1,23 +1,32 @@
-# kernels/ — independent HF Kernels projects
+# kernels/ — Hugging Face Kernels projects (kernel-builder)
 
-These directories are **not** part of the `core_eval` package (which lives in
-`src/core_eval/` and installs via `pyproject.toml`). They are standalone
-kernel projects following the official kernel-builder conventions: each has its
-CUDA source(s), a `build.toml`, and reproducible build/publication scripts.
+This directory is **not** part of the `core_eval` package (`src/core_eval/`,
+installed via `pyproject.toml`). It contains kernel projects in the official
+[kernel-builder](https://huggingface.co/docs/kernels/builder/writing-kernels)
+layout (`build.toml` edition 6, `<name>_cuda/` sources, `torch-ext/` bindings +
+Python export, `CARD.md`, `flake.nix`), following the
+`kernels-community` examples (e.g. `flash-attn4`).
 
-Compilation happens **once per supported target configuration**, on a GPU host
-with the CUDA toolchain — never during evaluation, package installation, or on
-CPU/MPS hosts. The evaluation package only *loads* the built artifacts at
-runtime, guarded and at pinned immutable revisions (`core_eval/kernel_loader.py`).
+Compilation happens **once per supported target** on a GPU host with the
+official tooling — never during evaluation or package installation:
+
+    kernel-builder build        # in kernels/output_scoring/ (nix + nvcc + CUDA torch)
+    kernel-builder upload       # publishes to the [general.hub] repo-id
+
+The evaluation package loads the published kernel at a pinned immutable
+revision:
+
+    from kernels import get_kernel
+    kernel = get_kernel("core-eval/output-scoring", revision="<pinned sha>")
+
+## Projects
 
 - `output_scoring/` — forward-only output scoring (candidate logits, streamed
-  full-vocab LSE, fused candidate NLL). Build: `python kernels/output_scoring/build.py --install`
-  (installs `_core_eval_output_scoring`). GPU checks: `python -m pytest tests/test_scoring_gpu.py`.
-- `shared_fa3/` — shared-K/V FA3 varlen forward for packed suffix scoring
-  (SM90a, BF16, head dim 64/128). Build: `python kernels/shared_fa3/build.py`;
-  stage the HF Kernels artifact: `python kernels/shared_fa3/package.py --output <dir>`.
-  The artifact `core-eval-shared-fa3` is published to the Hub only at a pinned
-  commit (set `KERNEL_ARTIFACT_REVISION` in `core_eval/kernel_loader.py`); unpinned
-  artifact loads are rejected at runtime.
+  full-vocab LSE, fused candidate NLL; tensor-only interface). Hub repo-id
+  `core-eval/output-scoring`. The evaluator (`core_eval.scoring`) loads it via
+  `kernels.get_kernel(...)` at the pinned revision; before publication (or on
+  CPU/MPS hosts) it uses the PyTorch reference path and records that.
 
-No kernel is compiled, executed or published by the test suite on CPU/MPS hosts.
+The experimental shared-K/V FA3 prototype is NOT here: it is an unqualified
+benchmark reference under `benchmarks/shared_fa3_prototype/` (see its README).
+Stock FA3/FA4 varlen kernels are used directly for attention.

@@ -145,6 +145,142 @@ def test_bf16_projection_rounding_preserved():
     assert torch.allclose(nll.float(), ref_losses.float(), rtol=0.05, atol=0.05)
 
 
+def test_repeat_interleave_needs_tensor_counts():
+    """Regression: repeat_interleave(repeats=...) rejects a Python list; the
+    scoring helper must pass a tensor."""
+    hidden = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+    try:
+        hidden.repeat_interleave([2, 1, 2], dim=0)
+        raise AssertionError("list repeats must be rejected by torch")
+    except TypeError:
+        pass
+    out = scoring._expand_rows_per_choice(hidden, [2, 1, 2])
+    assert out.shape == (5, 2)
+    assert torch.equal(out, hidden.repeat_interleave(
+        torch.tensor([2, 1, 2], dtype=torch.long), dim=0))
+
+
+def test_cuda_branch_routes_lse_once_per_state():
+    """CPU-deterministic routing check for the CUDA branch (no GPU): inject a
+    recording fake for the kernel module and bypass only the device check, so
+    the real trim/validation and the real branch logic run. Exact mode must
+    compute ONE full-vocab LSE over the E unique prompt states (never per
+    choice); rank mode must not compute any LSE."""
+    torch.manual_seed(0)
+    adapter = _adapter(DummyLM().eval())
+    prompts = [[1, 5, 6, 7, 8], [1, 9, 10, 11], [1, 5, 6, 7, 12, 13, 14]]
+    targets_per_q = [[20, 21, 22, 23], [30, 31], [40, 41, 42]]
+
+    class FakeCudaOut:
+        def __init__(self):
+            self.calls = []
+
+        def _head(self, x, hidden_dtype, softcap):
+            x = scoring._round_head(x, hidden_dtype)
+            return scoring._apply_softcap_head(x, softcap, hidden_dtype)
+
+        def candidate_logits(self, hidden, weight, targets, bias, softcap):
+            self.calls.append(("candidate_logits", hidden.shape[0], targets.numel()))
+            acc = (hidden.float() * weight[targets].float()).sum(-1)
+            if bias.numel():
+                acc = acc + bias[targets].float()
+            return self._head(acc, hidden.dtype, softcap)
+
+        def streaming_lse(self, hidden, weight, bias, softcap):
+            self.calls.append(("streaming_lse", hidden.shape[0]))
+            x = hidden.float() @ weight.float().t()
+            if bias.numel():
+                x = x + bias.float()
+            x = self._head(x, hidden.dtype, softcap)
+            return torch.logsumexp(x, dim=-1)
+
+        def fused_candidate_nll(self, hidden, weight, targets, bias, softcap, exact):
+            self.calls.append(("fused_candidate_nll", hidden.shape[0], bool(exact)))
+            c = self.candidate_logits(hidden, weight, targets, bias, softcap)
+            if not exact:
+                return -c
+            return self.streaming_lse(hidden, weight, bias, softcap) - c
+
+    fake = FakeCudaOut()
+    real_out, real_args = scoring._cuda_out, scoring._cuda_head_args
+    scoring._cuda_out = fake
+    # bypass only the GPU device check; keep the real trim/validation logic
+    scoring._cuda_head_args = lambda a, h, s: scoring._head_args_trimmed(a, h, s)
+    try:
+        with torch.inference_mode():
+            r_exact = scoring.score_single_token_batch(
+                adapter, prompts, targets_per_q, 1, "cpu", mode="candidate_exact",
+                backend="cuda")
+            calls_exact = list(fake.calls)
+            fake.calls.clear()
+            r_rank = scoring.score_single_token_batch(
+                adapter, prompts, targets_per_q, 1, "cpu", mode="candidate_rank",
+                backend="cuda")
+            calls_rank = list(fake.calls)
+            # torch reference for value comparison
+            t_exact = scoring.score_single_token_batch(
+                adapter, prompts, targets_per_q, 1, "cpu", mode="candidate_exact",
+                backend="torch")
+            t_rank = scoring.score_single_token_batch(
+                adapter, prompts, targets_per_q, 1, "cpu", mode="candidate_rank",
+                backend="torch")
+    finally:
+        scoring._cuda_out, scoring._cuda_head_args = real_out, real_args
+
+    E, total_c = 3, sum(len(t) for t in targets_per_q)
+    assert ("candidate_logits", total_c, total_c) in calls_exact
+    assert ("streaming_lse", E) in calls_exact            # ONE LSE pass over the E states
+    assert sum(1 for c in calls_exact if c[0] == "streaming_lse") == 1
+    assert not any(c[0] == "fused_candidate_nll" for c in calls_exact)
+    assert all(r["backend_used"] == "cuda" and r["kind"] == "nll" for r in r_exact)
+    # rank mode: candidate logits only, NO full-vocab LSE at all
+    assert ("candidate_logits", total_c, total_c) in calls_rank
+    assert not any(c[0] in ("streaming_lse", "fused_candidate_nll") for c in calls_rank)
+    assert all(r["kind"] == "ranking_proxy" for r in r_rank)
+    # values agree with the torch reference path
+    for a, b in zip(r_exact, t_exact):
+        assert a["winner"] == b["winner"]
+        assert all(abs(x - y) < 1e-5 for x, y in zip(a["mean_nll"], b["mean_nll"]))
+    for a, b in zip(r_rank, t_rank):
+        assert a["winner"] == b["winner"]
+        assert all(abs(x - y) < 1e-5 for x, y in zip(a["mean_nll"], b["mean_nll"]))
+
+
+def test_bf16_softcap_applied_in_head_dtype():
+    """Regression for the precision contract: gpt-lab@3a2b132 model/gpt.py
+    applies softcap * tanh(logits / softcap) on the HEAD-DTYPE (bf16) logits
+    BEFORE logits.float(); the custom scorer must reproduce that, not an fp32
+    softcap."""
+    torch.manual_seed(0)
+    model = DummyLM(vocab=64, d=32).to(torch.bfloat16).eval()
+    model.softcap = 2.0  # small cap: mid-range tanh, bf16 rounding matters
+    adapter = _adapter(model)
+    ids = torch.randint(2, 60, (2, 8))
+    flat = torch.tensor([0, 9])
+    tg = ids.view(-1)[flat + 1]
+    with torch.inference_mode():
+        hidden = adapter.hidden_at(ids, flat)
+        assert hidden.dtype == torch.bfloat16
+        # native reference: lm_head (bf16) -> trim -> softcap in bf16 -> float -> CE
+        logits = model.lm_head(hidden)[:, : model.vocab_size]
+        sc = model.softcap
+        logits_native = (sc * torch.tanh(logits / sc)).float()  # bf16 ops, then upcast
+        ref = torch.nn.functional.cross_entropy(
+            logits_native.reshape(-1, logits_native.size(-1)), tg, reduction="none")
+        # the WRONG contract (fp32 softcap of the bf16 logits) must differ at
+        # the logit level — bf16 per-op rounding of the softcap is observable
+        logits_fp32sc = (sc * torch.tanh(logits.float() / sc))
+        assert (logits_native.float() - logits_fp32sc).abs().max() > 1e-3, \
+            "test must distinguish head-dtype vs fp32 softcap"
+        # our scorer follows the native contract
+        nll, kind, _ = scoring.score_positions(adapter, ids, flat, tg, backend="torch")
+        cand = scoring.fused_candidate_logits(adapter, hidden, tg)
+    assert kind == "nll"
+    assert torch.allclose(nll, ref, atol=1e-4), (nll, ref)
+    # candidate logits equal the native bf16 softcapped columns
+    assert torch.allclose(cand, logits_native[torch.arange(2), tg], atol=1e-4)
+
+
 def test_shared_lse_once_for_exact_and_never_for_rank():
     """Exact single-token scoring computes ONE streamed full-vocab LSE for the
     whole batch of question rows (each row's LSE shared across its options);

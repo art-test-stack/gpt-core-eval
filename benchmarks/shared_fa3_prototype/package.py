@@ -1,7 +1,7 @@
 """Stage a prebuilt Hopper kernel for the Hugging Face Kernel Hub.
 
 From a core-eval checkout, run:
-  python kernels/shared_fa3/package.py --output /tmp/fa3-hub
+  python benchmarks/shared_fa3_prototype/package.py --output /tmp/fa3-hub
   kernel-builder upload /tmp/fa3-hub --repo-id OWNER/core-eval-shared-fa3
 
 Use --binary with a shared library already built from these sources. Put the

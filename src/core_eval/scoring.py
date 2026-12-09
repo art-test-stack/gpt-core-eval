@@ -1,10 +1,11 @@
 """Output scoring — exactly two mathematical operations.
 
   1. Exact conditional NLL at a predictor position: lse(full trimmed vocab) -
-     candidate logit, all loss math in float32 over logits rounded to the head
-     dtype (native projection rounding). Used for multi-token/schema positions
-     (score_positions) and as the "candidate_exact"/"native" modes of
-     score_single_token_batch.
+     candidate logit. Precision contract (native, gpt-lab@3a2b132 model/gpt.py):
+     fp32 dot+bias ROUNDED to the head dtype (projection rounding), softcap
+     applied per-op IN the head dtype, then fp32 upcast for the LSE/NLL loss
+     math. Used for multi-token/schema positions (score_positions) and as the
+     "candidate_exact"/"native" modes of score_single_token_batch.
   2. Candidate-only ranking (-candidate logit) — ONLY for single-token options
      sharing one prompt state, where the full-vocab normalizer is identical
      across options, so argmin(-logit) == argmin(NLL). Never used across
@@ -13,41 +14,61 @@
 
 Head behavior (weight/bias, trimmed vocab size, softcap) comes exclusively
 from the adapter's explicit head_metadata(); nothing is guessed from
-attribute names. The optional CUDA extension (_core_eval_output_scoring)
-implements the same dtype contract (fp32 accumulation, round to the head
-dtype, softcap + loss in fp32) and is used only when built.
+attribute names. The published HF Kernels artifact (kernels/output_scoring/,
+loaded via kernels.get_kernel at a pinned revision) implements the same
+dtype contract (fp32 accumulation, round to the head dtype, head-dtype
+softcap, fp32 loss) and is used only when loadable.
 """
 
 import torch
 import torch.nn.functional as F
 
-# Optional forward-only CUDA output-scoring kernel (kernels/output_scoring.cu,
-# built via `python kernels/output_scoring/build.py --install`). When absent
-# (CPU/MPS hosts, or not built yet) every mode below uses the PyTorch reference
-# composition and records backend_used="torch"; nothing here claims fused-kernel
-# performance until the kernel is compiled and benchmarked on GPU.
-try:
-    import _core_eval_output_scoring as _cuda_out
-except ImportError:
-    _cuda_out = None
+# The forward-only CUDA output-scoring kernel is an HF Kernels project
+# (kernels/output_scoring/, repo-id below) built ONCE per target with the
+# official kernel-builder and published to the Hub; it is loaded at a PINNED
+# immutable revision via kernels.get_kernel — never compiled or manually
+# installed during evaluation or package installation. Until publication
+# (OUTPUT_KERNEL_REVISION = None) or on CPU/MPS hosts, every mode below uses
+# the PyTorch reference composition and records backend_used="torch".
+OUTPUT_KERNEL_REPO = "core-eval/output-scoring"  # [general.hub].repo-id in kernels/output_scoring/build.toml
+OUTPUT_KERNEL_REVISION = None  # set to the published commit sha at publish time
+
+_cuda_out = None
+
+
+def _load_cuda_out():
+    """Load the exported output-scoring kernel via kernels.get_kernel at the
+    pinned revision. Returns the kernel module, or None when it is not
+    published yet / the kernels library is missing / loading failed."""
+    global _cuda_out
+    if _cuda_out is not None or OUTPUT_KERNEL_REVISION is None:
+        return _cuda_out
+    try:
+        from kernels import get_kernel
+        _cuda_out = get_kernel(OUTPUT_KERNEL_REPO, revision=OUTPUT_KERNEL_REVISION)
+    except Exception:
+        _cuda_out = None
+    return _cuda_out
 
 
 def cuda_output_kernel_available():
-    """True when the forward-only CUDA output kernel is built and importable."""
-    return _cuda_out is not None
+    """True when the published output-scoring kernel loads at the pinned revision."""
+    return _load_cuda_out() is not None
 
 
 def _resolve_backend(backend):
     """backend: 'auto' | 'torch' | 'cuda'. Returns 'cuda' or 'torch'; strict
-    'cuda' raises when the kernel is not available (no silent fallback)."""
-    if backend == "cuda" and _cuda_out is None:
+    'cuda' raises when the kernel is not loadable (no silent fallback)."""
+    out = _load_cuda_out()
+    if backend == "cuda" and out is None:
         raise RuntimeError(
-            "CUDA output-scoring kernel not built; run "
-            "`python kernels/output_scoring/build.py --install` on a host with "
-            "nvcc + a CUDA torch build (GPU-side only)")
+            "CUDA output-scoring kernel not loadable: build and publish it once with "
+            "kernel-builder (kernels/output_scoring/) and load via "
+            f"kernels.get_kernel({OUTPUT_KERNEL_REPO!r}, revision=<pinned sha>) — set "
+            "scoring.OUTPUT_KERNEL_REVISION to the published commit sha")
     if backend == "torch":
         return "torch"
-    return "cuda" if _cuda_out is not None else "torch"
+    return "cuda" if out is not None else "torch"
 
 
 SUPPORTED_HEAD_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
@@ -94,6 +115,17 @@ def _round_head(x, dtype):
     return x.to(dtype).float()
 
 
+def _apply_softcap_head(x, softcap, dtype):
+    """Native logits softcap in the HEAD dtype: gpt-lab@3a2b132 (model/gpt.py)
+    computes `softcap * tanh(logits / softcap)` on the head-dtype logits
+    BEFORE the fp32 upcast, so every op rounds to the head dtype. `x` is the
+    fp32 upcast of the already-rounded logit (lossless). Returns fp32."""
+    if softcap is None or softcap <= 0:
+        return x
+    xh = x.to(dtype)
+    return (softcap * torch.tanh(xh / softcap)).float()
+
+
 def _apply_logits_extras(logits, adapter, softcap=None):
     """Preserve native trimming (logits[..., :vocab_size]) and logits softcap."""
     _, _, vocab, sc = _head_parts(adapter)
@@ -123,9 +155,7 @@ def fused_candidate_logits(adapter, hidden, targets, softcap=None):
         acc = acc + bias[targets].float()
     cand = _round_head(acc, weight.dtype)                # native projection rounding
     sc = softcap if softcap is not None else sc
-    if sc is not None and sc > 0:
-        cand = sc * torch.tanh(cand / sc)
-    return cand
+    return _apply_softcap_head(cand, sc, weight.dtype)   # softcap in the head dtype
 
 
 def streaming_lse(adapter, hidden, chunk=4096, softcap=None):
@@ -146,8 +176,7 @@ def streaming_lse(adapter, hidden, chunk=4096, softcap=None):
         if bias is not None:
             x = x + bias[v0:v1].float()
         x = _round_head(x, weight.dtype)                 # projection rounding
-        if sc is not None and sc > 0:
-            x = sc * torch.tanh(x / sc)
+        x = _apply_softcap_head(x, sc, weight.dtype)     # softcap in the head dtype
         m_chunk = x.max(dim=-1).values
         m_new = torch.maximum(m, m_chunk)
         l = l * torch.exp(m - m_new) + torch.exp(x - m_new.unsqueeze(-1)).sum(dim=-1)
@@ -177,15 +206,36 @@ def _expand_hidden_for_targets(hidden, targets):
     return hidden.contiguous()
 
 
+def _expand_rows_per_choice(hidden, counts):
+    """One row per (question, choice): repeat each unique predictor state by
+    its choice count. `repeats` must be a TENSOR — a Python list is not a
+    valid repeat_interleave argument."""
+    repeats = torch.as_tensor(counts, dtype=torch.long, device=hidden.device)
+    return hidden.repeat_interleave(repeats, dim=0).contiguous()
+
+
+def _head_args_trimmed(adapter, hidden, softcap):
+    """Device-agnostic head args: validate via head_metadata and TRIM the
+    weight/bias to the metadata vocab size (padded head rows never enter the
+    LSE). Returns (weight_trimmed, bias_f32_or_empty, softcap_float)."""
+    weight, bias, vocab, sc = _head_parts(adapter)
+    if vocab is not None:
+        weight = weight[:vocab]
+        if bias is not None:
+            bias = bias[:vocab]
+    b = bias.to(torch.float32).contiguous() if bias is not None else \
+        torch.empty(0, device=hidden.device, dtype=torch.float32)
+    sc = softcap if softcap is not None else sc
+    return weight.contiguous(), b, float(sc or 0.0)
+
+
 def _cuda_head_args(adapter, hidden, softcap):
     """Validate the head for the CUDA kernels and enforce the mixed-dtype
     contract: hidden and weight must be CUDA tensors on the same device with
     the SAME supported dtype; the kernels accumulate in fp32 and round the
     logit to that dtype (native projection rounding), exactly like the
-    PyTorch reference. The weight is TRIMMED to the metadata vocab size, so
-    padded head rows never enter the LSE. Returns (weight_trimmed, bias_f32,
-    softcap_float)."""
-    weight, bias, vocab, sc = _head_parts(adapter)
+    PyTorch reference. Returns the trimmed args from _head_args_trimmed."""
+    weight, _, _, _ = _head_parts(adapter)
     if not hidden.is_cuda:
         raise RuntimeError("CUDA scoring kernels require CUDA hidden states")
     if weight.device != hidden.device:
@@ -195,13 +245,7 @@ def _cuda_head_args(adapter, hidden, softcap):
             f"CUDA scoring contract requires hidden and lm_head weight in the same dtype, "
             f"got hidden={hidden.dtype} weight={weight.dtype} (fp32 accumulation + rounding "
             f"happen inside the kernel)")
-    if vocab is not None:
-        weight = weight[:vocab]
-    b = bias[:vocab].to(torch.float32).contiguous() if (bias is not None and vocab is not None) \
-        else (bias.to(torch.float32).contiguous() if bias is not None else
-              torch.empty(0, device=hidden.device, dtype=torch.float32))
-    sc = softcap if softcap is not None else sc
-    return weight.contiguous(), b, float(sc or 0.0)
+    return _head_args_trimmed(adapter, hidden, softcap)
 
 
 def fused_candidate_nll_cuda(adapter, hidden, targets, softcap=None, exact=True):
@@ -286,7 +330,7 @@ def score_single_token_batch(adapter, prompts, targets_per_q, pad_token_id, devi
             tg_all = torch.cat([torch.as_tensor(t, dtype=torch.long, device=device)
                                 for t in targets_per_q])
             # candidate logits need one row per (question, choice) ...
-            hidden_rep = hidden.repeat_interleave(counts, dim=0).contiguous()
+            hidden_rep = _expand_rows_per_choice(hidden, counts)
             cand_all = _cuda_out.candidate_logits(hidden_rep, weight, tg_all, bias, sc)
             # ... but the full-vocab LSE is computed ONCE per unique predictor
             # state (the E prompt rows) and reused across that question's

@@ -651,48 +651,57 @@ def test_strict_dispatch_reaches_kernel_entry():
         pass
 
 
-def test_kernel_loader_pinned_revision():
+def test_kernel_loader_stock_backends_and_pinned_get_kernel():
+    """kernel_loader exposes only the STOCK FA3/FA4 varlen APIs (no precompiled
+    artifact is loaded; the shared_fa3 prototype is a benchmark reference), and
+    the output-scoring kernel is loaded via kernels.get_kernel at the pinned
+    revision (OUTPUT_KERNEL_REVISION)."""
     import sys as _sys
     import types
-    from core_eval import kernel_loader
+    from core_eval import kernel_loader, scoring
+
+    # stock FA3 varlen: non-Hopper raises with the fallback reason, no Hub load
+    if not torch.cuda.is_available():
+        try:
+            kernel_loader.load_fa3_varlen(torch.device("cpu"))
+            raise AssertionError("must raise off-Hopper")
+        except RuntimeError as e:
+            assert "Hopper" in str(e)
+        assert not hasattr(kernel_loader, "KERNEL_ARTIFACT_REVISION")
+
+    # output-scoring kernel: get_kernel(repo, revision=pinned) when published
     calls = {}
 
     class FakeKernel:
-        def forward(self, *a, **k):
-            return None
+        def candidate_logits(self, *a, **k):
+            return torch.zeros(1)
 
     fake = types.ModuleType("kernels")
 
-    def get_kernel(repo, revision=None):
-        calls["repo"] = repo
+    def get_kernel(repo_id, *, revision=None, **k):
+        calls["repo_id"] = repo_id
         calls["revision"] = revision
         return FakeKernel()
     fake.get_kernel = get_kernel
     _sys.modules["kernels"] = fake
-    old_ready = kernel_loader.hopper_ready
-    old_verify = kernel_loader.verify_kernel_revision
-    kernel_loader.hopper_ready = lambda device=None: True
-    kernel_loader.verify_kernel_revision = lambda repo, revision=None: revision
+    old_rev, old_out = scoring.OUTPUT_KERNEL_REVISION, scoring._cuda_out
+    scoring.OUTPUT_KERNEL_REVISION = "abc123"
+    scoring._cuda_out = None
     try:
-        kernel_loader.KERNEL_ARTIFACT_REVISION = "abc123"
-        kernel_loader.load_fa3_varlen(torch.device("cpu"))
-        assert calls == {"repo": kernel_loader.FA3_KERNEL_REPO, "revision": "abc123"}, calls
+        assert scoring.cuda_output_kernel_available() is True
+        assert calls == {"repo_id": "core-eval/output-scoring", "revision": "abc123"}, calls
+        assert scoring._resolve_backend("cuda") == "cuda"
+        assert scoring._resolve_backend("auto") == "cuda"
     finally:
-        kernel_loader.hopper_ready = old_ready
-        kernel_loader.verify_kernel_revision = old_verify
-        kernel_loader.KERNEL_ARTIFACT_REVISION = None
+        scoring.OUTPUT_KERNEL_REVISION, scoring._cuda_out = old_rev, old_out
         del _sys.modules["kernels"]
-    # verify_kernel_revision rejects a mismatched resolution
-    import core_eval.kernel_loader as kl
-    class FakeInfo:
-        sha = "different"
-    import huggingface_hub
-    orig = huggingface_hub.model_info
-    huggingface_hub.model_info = lambda repo, revision=None: FakeInfo()
+    # unpinned (not yet published): unavailable, strict cuda raises, auto=torch
+    assert scoring.OUTPUT_KERNEL_REVISION is None
+    assert scoring.cuda_output_kernel_available() is False
+    assert scoring._resolve_backend("auto") == "torch"
     try:
-        kl.verify_kernel_revision("some/repo", "abc123")
-        raise AssertionError("must raise on revision mismatch")
-    except RuntimeError:
-        pass
-    finally:
-        huggingface_hub.model_info = orig
+        scoring._resolve_backend("cuda")
+        raise AssertionError("strict cuda must raise when unloadable")
+    except RuntimeError as e:
+        assert "get_kernel" in str(e)
+

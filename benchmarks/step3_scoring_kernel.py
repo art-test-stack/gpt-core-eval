@@ -42,7 +42,7 @@ def main():
     p.add_argument("--near-tie-tol", type=float, default=1e-6)
     p.add_argument("--backend", default="auto", choices=["auto", "torch", "cuda"],
                    help="cuda = strict forward-only CUDA output kernel (kernels/output_scoring.cu); "
-                        "requires python kernels/output_scoring/build.py --install on a GPU host")
+                        "requires the published kernel: kernels.get_kernel('core-eval/output-scoring', revision=<pinned>) after kernel-builder build+upload on a GPU host")
     args = p.parse_args()
 
     device = resolve_device(args.device)
@@ -65,7 +65,7 @@ def main():
     if args.backend == "cuda" and not scoring.cuda_output_kernel_available():
         report["pending"] = ("forward-only CUDA output kernel not built on this host "
                              "(needs nvcc + CUDA torch; run "
-                             "`python kernels/output_scoring/build.py --install` on Hopper)")
+                             "`kernel-builder build` in kernels/output_scoring/ + get_kernel at a pinned revision)")
 
     single_qs = []   # (label, prepared, prompt, targets)
     multi_qs = []    # (label, prepared)

@@ -23,12 +23,18 @@
 // Dtype contract (identical in the PyTorch reference, core_eval.scoring):
 // dot products accumulate in float32, the logit (dot + bias) is ROUNDED to
 // the operand dtype — the native projection rounding of the lm_head matmul —
-// then the softcap and the LSE/NLL loss math run in float32.
+// then the logits softcap is applied per-op IN the operand dtype (native
+// semantics, gpt-lab@3a2b132 model/gpt.py: softcap * tanh(logits / softcap)
+// on the head-dtype logits BEFORE the fp32 upcast), and the LSE/NLL loss math
+// runs in float32 over the upcast values.
 //
-// Build: python -m core_eval.kernels.build_output --install (needs nvcc and a
-// CUDA-enabled torch; arch flags from TORCH_CUDA_ARCH_LIST, sm_90a included).
-// Compilation/execution/qualification is GPU-side only; on CPU/MPS hosts the
-// PyTorch reference path in core_eval.scoring is used and recorded as such.
+// Built once per supported target with the official kernel-builder
+// (`kernel-builder build` in kernels/output_scoring/, needs nix + nvcc + a CUDA
+// torch on a GPU host; see build.toml/flake.nix) and published to the Hub
+// (`kernel-builder upload`). The evaluator loads it via
+// `kernels.get_kernel("core-eval/output-scoring", revision=<pinned sha>)`.
+// Compilation/execution never happens during evaluation or package install;
+// on CPU/MPS hosts the PyTorch reference path in core_eval.scoring is used.
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -39,8 +45,17 @@
 
 #define BLOCK 256
 
-__device__ __forceinline__ float apply_softcap(float x, float softcap) {
-    return (softcap > 0.f) ? softcap * tanhf(x / softcap) : x;
+// Native logits softcap in the operand (head) dtype: each op rounds to
+// scalar_t, matching `softcap * tanh(logits / softcap)` on head-dtype logits
+// before the fp32 upcast (gpt-lab@3a2b132 model/gpt.py).
+template <typename scalar_t>
+__device__ __forceinline__ float apply_softcap_head(float x, float softcap) {
+    if (softcap <= 0.f) return x;
+    const scalar_t sc = (scalar_t)softcap;
+    scalar_t r = (scalar_t)x / sc;
+    r = (scalar_t)tanhf((float)r);
+    r = r * sc;
+    return (float)r;
 }
 
 // Block-wide sum reduction; result valid in sdata[0] (all threads after sync).
@@ -109,7 +124,7 @@ __global__ void candidate_logits_kernel(
     if (threadIdx.x == 0) {
         if (bias != nullptr) total += bias[t];
         total = (float)(scalar_t)total;  // native projection rounding to the head dtype
-        out[n] = apply_softcap(total, softcap);
+        out[n] = apply_softcap_head<scalar_t>(total, softcap);
     }
 }
 
@@ -133,7 +148,7 @@ __global__ void streaming_lse_kernel(
         for (int i = 0; i < D; i++) x += (float)h[i] * (float)w[i];
         if (bias != nullptr) x += bias[v];
         x = (float)(scalar_t)x;  // native projection rounding to the head dtype
-        x = apply_softcap(x, softcap);
+        x = apply_softcap_head<scalar_t>(x, softcap);
         float m_new = fmaxf(m, x);
         l = l * lse_rescale(m, m_new) + (x == -INFINITY ? 0.0f : expf(x - m_new));
         m = m_new;
@@ -171,7 +186,7 @@ __global__ void fused_candidate_nll_kernel(
     if (threadIdx.x == 0) {
         if (bias != nullptr) cand += bias[t];
         cand = (float)(scalar_t)cand;  // native projection rounding to the head dtype
-        cand = apply_softcap(cand, softcap);
+        cand = apply_softcap_head<scalar_t>(cand, softcap);
         if (!exact) out[n] = -cand;
     }
     if (!exact) return;
@@ -183,7 +198,7 @@ __global__ void fused_candidate_nll_kernel(
         for (int i = 0; i < D; i++) x += (float)h[i] * (float)w[i];
         if (bias != nullptr) x += bias[v];
         x = (float)(scalar_t)x;  // native projection rounding to the head dtype
-        x = apply_softcap(x, softcap);
+        x = apply_softcap_head<scalar_t>(x, softcap);
         float m_new = fmaxf(m, x);
         l = l * lse_rescale(m, m_new) + (x == -INFINITY ? 0.0f : expf(x - m_new));
         m = m_new;
@@ -251,7 +266,7 @@ static ScoringArgs _validate(at::Tensor hidden, at::Tensor weight, at::Tensor ta
     return a;
 }
 
-static at::Tensor candidate_logits(at::Tensor hidden, at::Tensor weight, at::Tensor targets,
+at::Tensor candidate_logits(at::Tensor hidden, at::Tensor weight, at::Tensor targets,
                                    c10::optional<at::Tensor> bias, double softcap) {
     auto a = _validate(hidden, weight, targets, bias, softcap, /*need_targets=*/true);
     c10::cuda::CUDAGuard guard(a.hidden.device());
@@ -269,7 +284,7 @@ static at::Tensor candidate_logits(at::Tensor hidden, at::Tensor weight, at::Ten
     return a.out;
 }
 
-static at::Tensor streaming_lse(at::Tensor hidden, at::Tensor weight,
+at::Tensor streaming_lse(at::Tensor hidden, at::Tensor weight,
                                 c10::optional<at::Tensor> bias, double softcap) {
     auto a = _validate(hidden, weight, at::Tensor(), bias, softcap, /*need_targets=*/false);
     c10::cuda::CUDAGuard guard(a.hidden.device());
@@ -286,7 +301,7 @@ static at::Tensor streaming_lse(at::Tensor hidden, at::Tensor weight,
     return a.out;
 }
 
-static at::Tensor fused_candidate_nll(at::Tensor hidden, at::Tensor weight, at::Tensor targets,
+at::Tensor fused_candidate_nll(at::Tensor hidden, at::Tensor weight, at::Tensor targets,
                                       c10::optional<at::Tensor> bias, double softcap, bool exact) {
     auto a = _validate(hidden, weight, targets, bias, softcap, /*need_targets=*/true);
     c10::cuda::CUDAGuard guard(a.hidden.device());
@@ -304,9 +319,3 @@ static at::Tensor fused_candidate_nll(at::Tensor hidden, at::Tensor weight, at::
     return a.out;
 }
 
-PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("candidate_logits", &candidate_logits, "candidate logits (N,) [CUDA, forward-only]");
-    m.def("streaming_lse", &streaming_lse, "streamed full-vocab LSE (N,) [CUDA, forward-only]");
-    m.def("fused_candidate_nll", &fused_candidate_nll,
-          "fused candidate scorer: -cand (rank) or lse-cand (exact) [CUDA, forward-only]");
-}

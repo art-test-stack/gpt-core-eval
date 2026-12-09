@@ -1,8 +1,9 @@
 """PREPARED GPU checks for the fused CUDA output-scoring kernel.
 
 These are collected but SKIPPED unless a CUDA device is present AND the
-forward-only output kernel (_core_eval_output_scoring, built via
-`python kernels/output_scoring/build.py --install`) is importable. They are
+forward-only output kernel (HF Kernels project kernels/output_scoring/,
+loaded via `kernels.get_kernel("core-eval/output-scoring", revision=<pinned>)`)
+is loadable. They are
 NOT executed on CPU/MPS hosts — no GPU work happens here.
 
 What they check on a GPU host:
@@ -66,7 +67,7 @@ def test_cuda_candidate_logits_matches_torch():
         hidden = adapter.hidden_at(ids, flat)
         ref = scoring.fused_candidate_logits(adapter, hidden, tg)
         w, b, sc = scoring._cuda_head_args(adapter, hidden, None)
-        out = scoring._cuda_out.candidate_logits(hidden.contiguous(), w, tg, b, sc)
+        out = scoring._load_cuda_out().candidate_logits(hidden.contiguous(), w, tg, b, sc)
     assert torch.allclose(out.float(), ref.float(), rtol=0.05, atol=0.05)
 
 
@@ -82,9 +83,9 @@ def test_cuda_streaming_lse_and_fused_exact_match_torch():
         cand_ref = scoring.fused_candidate_logits(adapter, hidden, tg)
         nll_ref = scoring.exact_nll_from(cand_ref, lse_ref)
         w, b, sc = scoring._cuda_head_args(adapter, hidden, None)
-        lse = scoring._cuda_out.streaming_lse(hidden.contiguous(), w, b, sc)
-        nll = scoring._cuda_out.fused_candidate_nll(hidden.contiguous(), w, tg, b, sc, True)
-        rank = scoring._cuda_out.fused_candidate_nll(hidden.contiguous(), w, tg, b, sc, False)
+        lse = scoring._load_cuda_out().streaming_lse(hidden.contiguous(), w, b, sc)
+        nll = scoring._load_cuda_out().fused_candidate_nll(hidden.contiguous(), w, tg, b, sc, True)
+        rank = scoring._load_cuda_out().fused_candidate_nll(hidden.contiguous(), w, tg, b, sc, False)
     assert torch.allclose(lse.float(), lse_ref, rtol=0.05, atol=0.05)
     assert torch.allclose(nll.float(), nll_ref, rtol=0.05, atol=0.05)
     assert torch.allclose(rank.float(), (-cand_ref).float(), rtol=0.05, atol=0.05)
@@ -103,7 +104,7 @@ def test_cuda_padded_vocab_trimmed_before_launch():
         hidden = adapter.hidden_at(ids, flat)
         w, b, sc = scoring._cuda_head_args(adapter, hidden, None)
         assert w.size(0) == 48  # trimmed to metadata vocab, padded rows excluded
-        lse = scoring._cuda_out.streaming_lse(hidden.contiguous(), w, b, sc)
+        lse = scoring._load_cuda_out().streaming_lse(hidden.contiguous(), w, b, sc)
         lse_ref = scoring.streaming_lse(adapter, hidden)
     assert torch.allclose(lse.float(), lse_ref, rtol=0.05, atol=0.05)
 
@@ -112,7 +113,7 @@ def test_cuda_validation_empty_and_dtype_mismatch():
     adapter, _ = _adapter(dtype=torch.float32)
     dev = torch.device("cuda")
     w, b, sc = scoring._cuda_head_args(adapter, torch.zeros(0, 32, device=dev), None)
-    out = scoring._cuda_out.fused_candidate_nll(
+    out = scoring._load_cuda_out().fused_candidate_nll(
         torch.zeros(0, 32, device=dev), w, torch.zeros(0, dtype=torch.long, device=dev), b, sc, True)
     assert out.numel() == 0  # empty input: no launch, empty output
     # hidden/weight dtype mismatch is rejected host-side
@@ -127,7 +128,7 @@ def test_cuda_validation_empty_and_dtype_mismatch():
     with torch.inference_mode():
         hidden = adapter.hidden_at(ids, flat)
     try:
-        scoring._cuda_out.fused_candidate_nll(
+        scoring._load_cuda_out().fused_candidate_nll(
             hidden.contiguous(), w, torch.tensor([10 ** 6], device=dev), b, sc, True)
         raise AssertionError("OOB target must raise")
     except RuntimeError:

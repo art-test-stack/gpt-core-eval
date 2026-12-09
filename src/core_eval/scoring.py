@@ -1,27 +1,13 @@
-"""Dedicated output-scoring kernels (model-agnostic; core_eval.scoring).
+"""Output scoring at selected predictor positions.
 
-For questions whose options share a prompt, the prompt is forwarded once and
-only the scored predictor positions are projected. Three modes are compared
-(benchmarks/step3_scoring_kernel.py):
-
-  - ``full_proj_gather``  : one native full-vocab projection of the whole
-    forward, then gather the scored positions (the reference layout).
-  - ``selected_proj``     : gather the hidden states of just the predictor
-    positions and project only those rows through the native lm_head
-    (adapter.forward_selected / project_logits).
-  - ``fused_candidate``   : gather hidden states at predictor positions and
-    compute ONLY the candidate target columns: cand = sum(H * W[targets]) +
-    bias[targets] (+ native trimming/softcap on logits, float32). No (N, V)
-    tensor is materialized.
-
-Candidate logits suffice for RANKING when the full-vocab normalizer is shared
-across options (single-token options on a shared prompt: same hidden state,
-same logsumexp). Exact NLL needs the full-vocab log-sum-exp at the scored
-position; ``streaming_lse`` computes it in vocab chunks so only the scored
-predictor positions ever see the full vocab, never the whole batch's (B,T,V).
-
-Reductions stay on device; ``batched_readback`` collects all per-question
-scores in one host transfer.
+Single-token questions on a shared prompt: one prompt row + one head row per
+question (score_single_token_batch), modes native / candidate_exact /
+candidate_rank (rank is a proxy, not an NLL — one shared full-vocab LSE per
+question row makes exact NLL = lse - cand). Multi-token/schema positions:
+score_positions (torch: streamed-LSE reference; cuda: the actual fused NLL
+kernel in one launch). Trimmed vocab, bias, softcap and the float32 loss
+upcast are preserved; unsupported heads/dtypes are rejected. The optional CUDA
+extension (_core_eval_output_scoring) is used only when built.
 """
 
 import torch
@@ -201,12 +187,6 @@ def fused_candidate_logits_cuda(adapter, hidden, targets, softcap=None):
         targets.to(torch.long).to(hidden.device), bias, sc)
 
 
-def streaming_lse_cuda(adapter, hidden, softcap=None):
-    """CUDA kernel: full-vocab log-sum-exp streamed per row, never (N, V)."""
-    weight, bias, sc = _cuda_head_args(adapter, hidden, softcap)
-    return _cuda_out.streaming_lse(hidden.contiguous(), weight, bias, sc)
-
-
 def fused_candidate_nll_cuda(adapter, hidden, targets, softcap=None, exact=True):
     """CUDA kernel: the actual fused candidate scorer; exact=True streams the
     full-vocab LSE in the SAME kernel launch and returns lse - cand,
@@ -224,68 +204,6 @@ def batched_readback(tensors):
         return []
     flat = torch.cat([t.detach().reshape(-1).to(torch.float32) for t in tensors])
     return flat.cpu().tolist()
-
-
-def score_single_token_question(adapter, prompt_ids, targets, device, pad_token_id,
-                                padded_width=None, mode="selected_proj", backend="auto"):
-    """Forward one shared prompt once; score all single-token options.
-
-    mode: full_proj_gather (one full-vocab projection of the row + gather),
-          selected_proj (project only the last position's hidden row),
-          fused_candidate_rank (candidate logits only — ranking),
-          fused_candidate_exact (candidate logits + streamed full-vocab LSE).
-    backend: 'auto' uses the CUDA kernel for the fused modes when built, else
-          the PyTorch reference; 'torch' forces the reference; 'cuda' is strict
-          (raises when the kernel is not built — no silent fallback).
-    Returns dict {mean_nll per option (exact NLL; rank mode uses logit margins),
-    winner, mode, backend_used}.
-    """
-    be = _resolve_backend(backend)
-    ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
-    # last REAL prompt position — computed before any right-padding, so padding
-    # can never move the scored position to the padded width
-    last = torch.tensor([len(prompt_ids) - 1], dtype=torch.long, device=device)
-    if padded_width is not None and padded_width > ids.size(1):
-        ids = F.pad(ids, (0, padded_width - ids.size(1)), value=pad_token_id)
-    tgts = torch.tensor(targets, dtype=torch.long, device=device)
-    if mode == "full_proj_gather":
-        allpos = torch.arange(ids.size(1), device=device)
-        logits = adapter.project_logits(ids, allpos)  # (T, V): full-vocab projection
-        row = logits[int(last[0])]                    # (V,) gather the last REAL prompt position
-        cand = row[tgts]
-        lse = torch.logsumexp(row.float(), dim=-1)
-        nll = (lse - cand.float())
-        be_used = "torch"
-    elif mode == "selected_proj":
-        logits = adapter.project_logits(ids, last)  # (1, V)
-        row = logits[0]
-        cand = row[tgts]
-        lse = torch.logsumexp(row.float(), dim=-1)
-        nll = lse - cand.float()
-        be_used = "torch"
-    elif mode == "fused_candidate_rank":
-        hidden = adapter.hidden_at(ids, last)       # (1, d)
-        if be == "cuda":
-            cand = fused_candidate_logits_cuda(adapter, hidden, tgts)  # (C,)
-        else:
-            cand = fused_candidate_logits(adapter, hidden, tgts)  # (C,)
-        nll = -cand  # ranking proxy: shared normalizer -> argmin(-logit) == argmin(nll)
-        be_used = be
-    elif mode == "fused_candidate_exact":
-        hidden = adapter.hidden_at(ids, last)
-        if be == "cuda":
-            nll = fused_candidate_nll_cuda(adapter, hidden, tgts, exact=True).reshape(-1)
-        else:
-            cand = fused_candidate_logits(adapter, hidden, tgts)
-            lse = streaming_lse(adapter, hidden)
-            nll = exact_nll_from(cand, lse.expand_as(cand))
-        be_used = be
-    else:
-        raise ValueError(mode)
-    winner = int(torch.argmin(nll).item())
-    kind = "ranking_proxy" if mode == "fused_candidate_rank" else "nll"
-    return {"mean_nll": nll.tolist(), "winner": winner, "mode": mode,
-            "backend_used": be_used, "kind": kind}
 
 
 # -----------------------------------------------------------------------------

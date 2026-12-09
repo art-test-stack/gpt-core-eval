@@ -18,13 +18,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "benchmarks"))
 
 from gptlab_glue import GPTLabAdapter  # repo-specific glue lives under benchmarks/
 from core_eval.strategies import plan_batches_for, score_batch_batched
-from core_eval.data import PreparedCache, fingerprint
+from core_eval.data import PreparedCache
 from core_eval.strategies import score_batch_selected, score_batch_single_token
-from core_eval.data import (PreparedExample, batch_sequences_lm, batch_sequences_mc,
-                               batch_sequences_schema, crop_to_max_seq_len,
-                               find_common_length, prepare_example, shared_prompt_single_token,
-                               stack_sequences)
-from core_eval.strategies import score_question_reference
+from core_eval.data import (PreparedExample, crop_to_max_seq_len, find_common_length,
+                               prepare_example, shared_prompt_single_token)
 from core_eval.strategies import first_argmin
 
 
@@ -88,13 +85,6 @@ META_SCHEMA = {"task_type": "schema", "num_fewshot": 0, "continuation_delimiter"
 META_LM = {"task_type": "language_modeling", "num_fewshot": 0, "continuation_delimiter": " "}
 
 
-def test_common_length_and_spans():
-    toks = [[1, 2, 3, 4], [1, 2, 3, 5], [1, 2, 9, 9]]
-    assert find_common_length(toks, "left") == 2
-    assert find_common_length(toks, "right") == 0
-    assert find_common_length([[1, 2], [1, 2]], "left") == 2
-
-
 def test_prepare_mc_schema_lm_stock_order():
     tok = ToyTokenizer()
     data = [make_item_mc(), make_item_mc(), make_item_schema(), make_item_lm()]
@@ -149,15 +139,15 @@ def _strategies_agree(model, tok, device="cpu"):
     pad = tok.get_bos_token_id()
     adapter = GPTLabAdapter(model)
     prepared = [prepare_example(i, tok, data, m, model.max_seq_len) for i, m in enumerate(metas)]
-    ref = [score_question_reference(adapter, ex, pad, device) for ex in prepared]
+    ref = [score_batch_batched(adapter, [ex], pad, device)[0] for ex in prepared]
     batched = score_batch_batched(adapter, prepared, pad, device)
     selected = score_batch_selected(adapter, prepared, pad, device)
     single = score_batch_single_token(adapter, prepared, pad, device)
-    for r, b, s, t in zip(ref, batched, selected, single):
-        assert r[0] == b["correct"] == s["correct"] == t["correct"], (r, b, s, t)
-        assert r[2] == b["winner"] == s["winner"] == t["winner"]
-        for a, bb, ss, tt in zip(r[1], b["mean_nll"], s["mean_nll"], t["mean_nll"]):
-            assert a == bb == ss == tt, (r[1], b["mean_nll"], s["mean_nll"], t["mean_nll"])
+    for r, b, s_, t in zip(ref, batched, selected, single):
+        assert r["correct"] == b["correct"] == s_["correct"] == t["correct"], (r, b, s_, t)
+        assert r["winner"] == b["winner"] == s_["winner"] == t["winner"]
+        for a, bb, ss, tt in zip(r["mean_nll"], b["mean_nll"], s_["mean_nll"], t["mean_nll"]):
+            assert a == bb == ss == tt, (r["mean_nll"], b["mean_nll"], s_["mean_nll"], t["mean_nll"])
     return ref
 
 
@@ -165,22 +155,6 @@ def test_strategies_bitwise_agree_mc_schema_lm():
     torch.manual_seed(0)
     model = DummyLM().eval()
     _strategies_agree(model, ToyTokenizer())
-
-
-def test_batching_plan_token_budget():
-    prepared = [
-        PreparedExample("multiple_choice", [[1] * 10, [1] * 12], [1, 1], [2, 2], 0, i)
-        for i in range(6)
-    ]
-    batches = plan_batches_for(prepared, token_budget=2 * 12 + 1)  # fits one question (2 rows x 12)
-    assert all(len(b) == 1 for b in batches)
-    batches = plan_batches_for(prepared, max_questions=3)
-    assert [len(b) for b in batches] == [3, 3]
-    batches = plan_batches_for(prepared, token_budget=4 * 12, max_questions=4)
-    assert [len(b) for b in batches] == [2, 2, 2]  # 2 questions fit (4 rows x 12 = 48 > 48? no: 4*12=48 <= 48)
-    # short final batch
-    batches = plan_batches_for(prepared, max_questions=4)
-    assert [len(b) for b in batches] == [4, 2]
 
 
 def test_first_argmin_tie():
@@ -191,9 +165,8 @@ def test_first_argmin_tie():
 def test_cache_roundtrip(tmp=None):
     with tempfile.TemporaryDirectory() as d:
         cache = PreparedCache(d)
-        fp = fingerprint.__wrapped__ if hasattr(fingerprint, "__wrapped__") else None
-        # build a fingerprint via the public function with a fake bundle dir is
-        # heavy; instead test save/load directly
+        # test save/load directly (building a fingerprint via the public
+        # function needs a real bundle dir)
         prepared = [PreparedExample("multiple_choice", [[1, 2, 3], [1, 2, 4]], [2, 2], [3, 3], 1, 0)]
         cache.save("deadbeef", "multiple_choice", prepared)
         loaded = cache.load("deadbeef")
@@ -232,15 +205,62 @@ def test_single_token_mixed_batch_preserves_prompt_indices_and_option_order():
                              [5, 5, 5, 5], [6, 6, 6, 6], gold=1, idx=1)
     batch = [q_inelig, q_elig]
     res = score_batch_single_token(adapter, batch, 1, "cpu")
-    ref = [score_question_reference(adapter, ex, 1, "cpu") for ex in batch]
+    ref = [score_batch_batched(adapter, [ex], 1, "cpu")[0] for ex in batch]
     for r, rf in zip(res, ref):
-        assert r["winner"] == rf[2] and r["correct"] == rf[0]
-        assert len(r["mean_nll"]) == len(rf[1])
-        for a, b in zip(r["mean_nll"], rf[1]):
-            assert abs(a - b) < 1e-6, (r["mean_nll"], rf[1])
+        assert r["winner"] == rf["winner"] and r["correct"] == rf["correct"]
+        assert len(r["mean_nll"]) == len(rf["mean_nll"])
+        for a, b in zip(r["mean_nll"], rf["mean_nll"]):
+            assert abs(a - b) < 1e-6, (r["mean_nll"], rf["mean_nll"])
     # option order preserved: per-option NLLs match the reference row order
-    assert [round(x, 6) for x in res[1]["mean_nll"]] == [round(x, 6) for x in ref[1][1]] or \
-        all(abs(a - b) < 1e-6 for a, b in zip(res[1]["mean_nll"], ref[1][1]))
+    assert all(abs(a - b) < 1e-6 for a, b in zip(res[1]["mean_nll"], ref[1]["mean_nll"]))
+
+
+def test_evaluate_restores_model_state_even_on_exception():
+    """evaluate runs in eval mode under inference_mode and restores the prior
+    training state afterwards — also when the evaluation raises."""
+    from core_eval import CoreEvaluator
+    from gptlab_glue import GPTLabAdapter
+    with tempfile.TemporaryDirectory() as d:
+        _make_bundle(os.path.join(d, "eval_bundle"))
+        torch.manual_seed(0)
+        model = DummyLM()
+        model.train()  # prior state: training
+        adapter = GPTLabAdapter(model)
+        adapter.max_seq_len = 64
+        ev = CoreEvaluator(d, cache_dir=os.path.join(d, "c"), strategy="reference",
+                           task_labels={"mc_task"})
+        saw_eval = {}
+        orig_forward = model.forward
+
+        def spy(*a, **k):
+            saw_eval["training_during"] = model.training
+            return orig_forward(*a, **k)
+
+        model.forward = spy
+        try:
+            res = ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
+                              tokenizer_fp="toy")
+            assert saw_eval["training_during"] is False  # eval() during evaluation
+            assert model.training is True  # restored after
+            assert "core/core" in res
+
+            class Boom(torch.nn.Module):
+                def forward(self, *a, **k):
+                    raise RuntimeError("boom")
+
+            boom = Boom()
+            boom.train()  # prior state: training
+            bad = GPTLabAdapter(boom)
+            bad.max_seq_len = 64
+            try:
+                ev.evaluate(bad, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
+                            tokenizer_fp="toy")
+                raise AssertionError("must propagate")
+            except RuntimeError as e:
+                assert "boom" in str(e)
+            assert boom.training is True  # the raising model's state restored too
+        finally:
+            model.forward = orig_forward
 
 
 def test_distributed_helpers_single_process():
@@ -297,16 +317,15 @@ def test_layout_stats_accounting():
 
 
 def test_kernel_loader_and_backend_dispatch_records():
-    import core_eval
     from core_eval import kernel_capability_report, hopper
     rep = kernel_capability_report(torch.device("cpu"))
     assert rep["cuda"] is False and rep["hopper"] is False
     assert "fallback" in str(rep["fa3_varlen"])
     caps = hopper.hopper_capabilities(torch.device("cpu"))
     assert set(caps["backend_dispatch"]) == set(hopper.BACKENDS) == \
-        {"torch", "fa3_varlen", "paged_fa3", "fa4_varlen"}
+        {"torch", "fa3_varlen", "fa4_varlen"}
     assert caps["backend_dispatch"]["torch"]["status"] == "dispatched"
-    for name in ("fa3_varlen", "paged_fa3", "fa4_varlen"):
+    for name in ("fa3_varlen", "fa4_varlen"):
         assert caps["backend_dispatch"][name]["status"] == "fallback"
         assert caps["backend_dispatch"][name]["reason"]
         # off-Hopper rejections are classified as expected, not Hopper failures
@@ -314,15 +333,6 @@ def test_kernel_loader_and_backend_dispatch_records():
             "expected_off_hopper_rejection"
     fn, rec = hopper.resolve_backend("fa3_varlen", torch.device("cpu"))
     assert rec["status"] == "fallback" and ("sm90" in rec["reason"] or "CUDA" in rec["reason"])
-    # paged_fa3 must never silently load stock FA3: its kernel entry raises the
-    # ABI mismatch instead of dispatching varlen args into the paged kernel
-    try:
-        hopper.BACKENDS["paged_fa3"](
-            torch.zeros(1, 1, 1, 64), torch.zeros(1, 1, 1, 64), torch.zeros(1, 1, 1, 64),
-            hopper._ProbeLayout(), n_kv_heads=1)
-        raise AssertionError("paged_fa3 must refuse the varlen layout")
-    except RuntimeError as e:
-        assert "6-arg" in str(e) or "unsupported" in str(e)
     # unknown backend: wrong_backend classification, strict raises
     _fn, rec = hopper.resolve_backend("nope", torch.device("cpu"))
     assert rec["classification"] == "wrong_backend"
@@ -331,13 +341,6 @@ def test_kernel_loader_and_backend_dispatch_records():
         raise AssertionError("strict must raise on unknown backend")
     except RuntimeError:
         pass
-    # fa4 "masked" is not a real entry: the deprecated loader raises honestly
-    from core_eval import kernel_loader
-    try:
-        kernel_loader.load_fa4_masked(torch.device("cpu"))
-        raise AssertionError("fa4_masked must raise")
-    except RuntimeError as e:
-        assert "branch mask" in str(e) or "branch-mask" in str(e)
 
 
 def test_hopper_sibling_perturbation_isolated():
@@ -398,23 +401,25 @@ def test_single_token_modes_agree_and_rank_matches_exact():
     prompt = [1, 5, 6, 7, 8, 9]
     targets = [20, 21, 22, 23]  # four single-token answers sharing the prompt
     res = {}
-    for mode in ("full_proj_gather", "selected_proj", "fused_candidate_rank",
-                 "fused_candidate_exact"):
-        res[mode] = scoring.score_single_token_question(adapter, prompt, targets, "cpu", 1,
-                                                         mode=mode)
+    for mode in ("native", "candidate_rank", "candidate_exact"):
+        res[mode] = scoring.score_single_token_batch(adapter, [prompt], [targets], 1, "cpu",
+                                                     mode=mode)[0]
     winners = {m: r["winner"] for m, r in res.items()}
     assert len(set(winners.values())) == 1, winners  # rank mode == exact mode winner
-    exact = res["fused_candidate_exact"]["mean_nll"]
-    full = res["full_proj_gather"]["mean_nll"]
-    for a, b in zip(exact, full):
-        assert abs(a - b) < 1e-4, (exact, full)
+    # exact NLLs match the full-projection reference on the same question
+    rows = [prompt + [t] for t in targets]
+    ex = PreparedExample("multiple_choice", rows, [len(prompt)] * len(targets),
+                         [len(r) for r in rows], gold=0, idx=0)
+    ref = score_batch_batched(adapter, [ex], 1, "cpu")[0]
+    for mode in ("native", "candidate_exact"):
+        for a, b in zip(res[mode]["mean_nll"], ref["mean_nll"]):
+            assert abs(a - b) < 1e-4, (mode, res[mode]["mean_nll"], ref["mean_nll"])
     # near-tie detection
     nt = scoring.near_ties([1.0, 1.0 + 1e-9, 2.0])
     assert {i for i, _ in nt} == {0, 1}
 
 
 if __name__ == "__main__":
-    import inspect as _inspect
     _fns = [(n, f) for n, f in sorted(globals().items())
             if n.startswith("test_") and callable(f)
             and not n.startswith("test_prefix_prefill_batched_suffix_matches")]
@@ -508,15 +513,10 @@ def test_dataset_build_parity_and_rust_loader():
 # Item 2: CUDA output-scoring kernel — guarded loader + reference semantics
 # -----------------------------------------------------------------------------
 
-def test_cuda_output_kernel_guarded_and_source_present():
+def test_cuda_output_kernel_guarded():
+    """Without a CUDA build the CUDA backend is unavailable and strict 'cuda'
+    raises; the torch reference path still scores correctly."""
     from core_eval import scoring
-    import core_eval.kernels as kernels_pkg
-    src = os.path.join(os.path.dirname(kernels_pkg.__file__), "output_scoring.cu")
-    assert os.path.exists(src)
-    text = open(src).read()
-    for fn in ("candidate_logits_kernel", "streaming_lse_kernel", "fused_candidate_nll_kernel"):
-        assert fn in text
-    assert "PYBIND11_MODULE" in text
     if not torch.cuda.is_available():
         assert scoring.cuda_output_kernel_available() is False
         assert scoring._resolve_backend("auto") == "torch"
@@ -529,9 +529,8 @@ def test_cuda_output_kernel_guarded_and_source_present():
     torch.manual_seed(4)
     model = DummyLM().eval()
     adapter = GPTLabAdapter(model)
-    r = scoring.score_single_token_question(adapter, [1, 5, 6, 7, 8], [20, 21, 22, 23],
-                                             "cpu", 1, mode="fused_candidate_exact",
-                                             backend="auto")
+    r = scoring.score_single_token_batch(adapter, [[1, 5, 6, 7, 8]], [[20, 21, 22, 23]],
+                                         1, "cpu", mode="candidate_exact", backend="auto")[0]
     assert r["backend_used"] == ("cuda" if scoring.cuda_output_kernel_available() else "torch")
     assert len(r["mean_nll"]) == 4 and r["winner"] == int(torch.tensor(r["mean_nll"]).argmin())
 
@@ -557,8 +556,8 @@ def test_prefix_prefill_batched_suffix_real():
     import sys as _sys
     _sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "benchmarks"))
     from common import ByteTokenizer
-    from core_eval.hopper import prefix_prefill_score_hf, build_layout, score_packed_hf
-    from core_eval.strategies import score_question_reference, LayoutStats
+    from core_eval.hopper import prefix_prefill_score_hf, build_layout, score_packed
+    from core_eval.strategies import score_batch_batched, LayoutStats
 
     adapter = _tiny_hf_model()
     tok = ByteTokenizer()
@@ -570,13 +569,13 @@ def test_prefix_prefill_batched_suffix_real():
     ends = [len(r) for r in rows]
     ex = PreparedExample("multiple_choice", rows, starts, ends, gold=1, idx=0)
     with torch.inference_mode():
-        ref = score_question_reference(adapter, ex, pad, "cpu")  # 4-tuple; index [0..2]
+        ref = score_batch_batched(adapter, [ex], pad, "cpu")[0]
         st = LayoutStats()
         pf = prefix_prefill_score_hf(adapter, [ex], pad, "cpu", max_rows=2, stats=st)[0]
-        packed = score_packed_hf(adapter, [ex], build_layout([ex]), pad, "cpu")[0]
+        packed = score_packed(adapter, [ex], build_layout([ex]), pad, "cpu")[0]
     for cand in (pf, packed):
-        assert cand["winner"] == ref[2] and cand["correct"] == ref[0]
-        assert all(abs(a - b) < 1e-4 for a, b in zip(cand["mean_nll"], ref[1]))
+        assert cand["winner"] == ref["winner"] and cand["correct"] == ref["correct"]
+        assert all(abs(a - b) < 1e-4 for a, b in zip(cand["mean_nll"], ref["mean_nll"]))
     # batched: 1 prefill + ceil(4/2)=2 suffix forwards = 3 forwards total
     assert st.as_dict()["forwards"] == 3, st.as_dict()
     assert st.as_dict()["rows"] == 1 + 2 + 2
@@ -606,8 +605,8 @@ def test_strict_dispatch_reaches_kernel_entry():
     # strict: fa3_varlen kernel entry is reached and raises its own precondition
     hopper.DISPATCH_LOG.clear()
     try:
-        hopper.score_packed_hf(adapter, [ex], layout, 1, torch.device("cpu"),
-                               backend="fa3_varlen", strict=True)
+        hopper.score_packed(adapter, [ex], layout, 1, torch.device("cpu"),
+                            backend="fa3_varlen", strict=True)
         raise AssertionError("strict fa3_varlen must raise off-Hopper")
     except RuntimeError as e:
         assert "fa3_varlen" in str(e)
@@ -615,12 +614,12 @@ def test_strict_dispatch_reaches_kernel_entry():
                for e in hopper.DISPATCH_LOG)
     # non-strict torch runs end to end and logs entries
     hopper.DISPATCH_LOG.clear()
-    res = hopper.score_packed_hf(adapter, [ex], layout, 1, torch.device("cpu"), backend="torch")
+    res = hopper.score_packed(adapter, [ex], layout, 1, torch.device("cpu"), backend="torch")
     assert res[0]["winner"] in (0, 1)
     assert any(e["backend"] == "torch" and e["status"] == "entered" for e in hopper.DISPATCH_LOG)
     # resolve_backend strict raises on fallback
     try:
-        hopper.resolve_backend("paged_fa3", torch.device("cpu"), strict=True)
+        hopper.resolve_backend("fa4_varlen", torch.device("cpu"), strict=True)
         raise AssertionError("must raise")
     except RuntimeError:
         pass

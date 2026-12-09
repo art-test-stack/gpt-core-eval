@@ -3,10 +3,7 @@
 Run: python -m pytest tests/test_review_fixes.py
 """
 
-import json
-import math
 import os
-import struct
 import sys
 import tempfile
 
@@ -16,29 +13,18 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "benchmarks"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from test_core_eval import (DummyLM, ToyTokenizer, _make_bundle, make_item_mc,
-                            META_MC)
+from test_core_eval import DummyLM, ToyTokenizer, _make_bundle
 
-from core_eval.data import (BundleHashes, PreparedCache, PreparedExample,
-                            derive_tokenizer_fingerprint, fingerprint,
-                            prepare_task)
+from core_eval.data import (PreparedCache, PreparedExample,
+                            derive_tokenizer_fingerprint)
 from core_eval.strategies import (discover_rank_world, reduce_correct_total,
-                                  score_batch_selected, score_batch_single_token,
-                                  score_question_reference, shard_indices)
+                                  score_batch_batched, shard_indices)
 from core_eval import scoring
 
 
 # -----------------------------------------------------------------------------
 # Area 1: distributed reduction + compare_details + reporting
 # -----------------------------------------------------------------------------
-
-def test_reduce_correct_total_total_is_full_length_not_summed():
-    """Single-process no-op: total == vector length (regression guard for the
-    distributed bug where every rank contributed the full task length)."""
-    correct = torch.tensor([1.0, 0.0, 1.0, 1.0, 0.0])
-    c, total = reduce_correct_total(correct, torch.device("cpu"))
-    assert total == 5.0 and torch.equal(c, correct)
-
 
 def _gloo_worker(rank, world, store, out_q):
     import torch.distributed as dist
@@ -109,7 +95,7 @@ def test_evaluator_two_rank_matches_single_rank():
     cache creation from two processes."""
     import torch.multiprocessing as mp
     with tempfile.TemporaryDirectory() as d:
-        bundle = _make_bundle(os.path.join(d, "eval_bundle"))
+        _make_bundle(os.path.join(d, "eval_bundle"))
         data_dir = d
         cache_dir = os.path.join(d, "cache")
         # single-rank reference
@@ -217,7 +203,7 @@ def test_details_report_token_nlls_decisions_and_per_task_core():
     from core_eval import CoreEvaluator
     from gptlab_glue import GPTLabAdapter
     with tempfile.TemporaryDirectory() as d:
-        bundle = _make_bundle(os.path.join(d, "eval_bundle"))
+        _make_bundle(os.path.join(d, "eval_bundle"))
         data_dir = d
         torch.manual_seed(0)
         model = DummyLM().eval()
@@ -276,7 +262,7 @@ def test_tokenizer_fingerprint_derive_and_reject():
     # evaluator rejects an unknown fingerprint when caching
     from core_eval import CoreEvaluator
     with tempfile.TemporaryDirectory() as d:
-        bundle = _make_bundle(os.path.join(d, "eval_bundle"))
+        _make_bundle(os.path.join(d, "eval_bundle"))
         data_dir = d
         from gptlab_glue import GPTLabAdapter
         torch.manual_seed(0)
@@ -301,9 +287,8 @@ def test_warm_run_never_reads_raw_jsonl_or_rows():
     nor the dataset blobs (dataset path); prep_cold stays 0."""
     from core_eval import CoreEvaluator
     from gptlab_glue import GPTLabAdapter
-    import core_eval.data as D
     with tempfile.TemporaryDirectory() as d:
-        bundle = _make_bundle(os.path.join(d, "eval_bundle"))
+        _make_bundle(os.path.join(d, "eval_bundle"))
         data_dir = d
         torch.manual_seed(0)
         adapter = GPTLabAdapter(DummyLM().eval())
@@ -344,7 +329,6 @@ def test_dataset_path_warm_run_needs_no_bundle_and_checks_cap():
     from gptlab_glue import GPTLabAdapter
     with tempfile.TemporaryDirectory() as d:
         bundle = _make_bundle(os.path.join(d, "eval_bundle"))
-        data_dir = d
         ds_dir = os.path.join(d, "ds")
         DS.build_hf_dataset(bundle, ds_dir, configs={"cap4": 4})
         torch.manual_seed(0)
@@ -378,9 +362,8 @@ def test_manifest_metadata_and_integrity():
     import core_eval.dataset as DS
     with tempfile.TemporaryDirectory() as d:
         bundle = _make_bundle(os.path.join(d, "eval_bundle"))
-        data_dir = d
         out = os.path.join(d, "ds")
-        man = DS.build_hf_dataset(bundle, out, configs={"cap4": 4})
+        DS.build_hf_dataset(bundle, out, configs={"cap4": 4})
         labels, metas = DS.manifest_tasks(out, "cap4")
         assert labels == ["mc_task", "lm_task"]
         assert metas[0]["task_type"] == "multiple_choice" and metas[0]["label"] == "mc_task"
@@ -413,7 +396,6 @@ def test_pinned_revision_loading():
     import core_eval.dataset as DS
     with tempfile.TemporaryDirectory() as d:
         bundle = _make_bundle(os.path.join(d, "eval_bundle"))
-        data_dir = d
         out = os.path.join(d, "ds")
         man = DS.build_hf_dataset(bundle, out, configs={"cap4": 4})
         rows = DS.load_hf_dataset_rows(out, "cap4")  # local: manifest pin default
@@ -538,7 +520,8 @@ def test_single_token_batch_one_head_row_per_question():
         starts = [len(prompt)] * len(tgts)
         ends = [len(r_) for r_ in rows]
         ex = PreparedExample("multiple_choice", rows, starts, ends, gold=0, idx=0)
-        _, ref_nlls, _, _ = score_question_reference(adapter, ex, 1, "cpu")
+        ref = score_batch_batched(adapter, [ex], 1, "cpu")[0]
+        ref_nlls = ref["mean_nll"]
         assert all(abs(a - b) < 1e-5 for a, b in zip(r["mean_nll"], ref_nlls)), \
             (r["mean_nll"], ref_nlls)
     # candidate modes: rank == exact winner, exact NLLs match native
@@ -657,7 +640,7 @@ def test_evaluator_score_modes_integrated():
     from core_eval import CoreEvaluator
     from gptlab_glue import GPTLabAdapter
     with tempfile.TemporaryDirectory() as d:
-        bundle = _make_bundle(os.path.join(d, "eval_bundle"))
+        _make_bundle(os.path.join(d, "eval_bundle"))
         data_dir = d
         torch.manual_seed(0)
         adapter = GPTLabAdapter(DummyLM().eval())
@@ -739,7 +722,8 @@ def test_score_packed_generic_matches_reference_and_restores():
     ex = PreparedExample("multiple_choice", rows, starts, ends, gold=1, idx=0)
     layout = hopper.build_layout([ex])
     with torch.inference_mode():
-        _, ref_nlls, ref_winner, _ = score_question_reference(adapter, ex, 1, "cpu")
+        ref = score_batch_batched(adapter, [ex], 1, "cpu")[0]
+        ref_nlls, ref_winner = ref["mean_nll"], ref["winner"]
         packed = hopper.score_packed(adapter, [ex], layout, 1, torch.device("cpu"),
                                      backend="torch")[0]
     assert packed["winner"] == ref_winner

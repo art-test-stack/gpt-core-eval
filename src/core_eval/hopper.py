@@ -1,55 +1,22 @@
-"""Step 4: shared-prefix attention strategies.
+"""Shared-prefix attention strategies (packed layout + backends + KV comparator).
 
-CORE needs no autoregressive generation: every scored token is teacher-forced.
-For a multiple-choice question whose cropped option rows share a prompt, the
-prompt's K/V at every layer can be computed once and gathered into each
-branch's attention, instead of recomputed per option.
-
-Layout (``build_layout``): unique prompt and branch tokens are packed into one
-flat sequence and forwarded through the whole model once. Each segment
-(prompt, branch, or standalone row) carries:
-  - its packed token span and branch-local positions (branches start at the
-    original prompt length, so RoPE positions match the stock per-option rows)
-  - its root-to-branch K/V path (list of segment indices); the packed K/V of
-    the path is gathered at attention time (gathered varlen "tree" attention)
-  - its predictor/target map for scoring
-
-Attention backends for the packed forward (public API via ``BACKENDS`` and
-``resolve_backend``, which records the actual dispatch or the fallback reason):
-  - ``torch``  : per-segment causal SDPA over the gathered path. Portable
-                 oracle, exact on CPU/MPS, used to validate the layout, gathers,
-                 masks, sibling isolation and window locality against stock.
-  - ``fa3_varlen``: one flash_attn_varlen_func call over the packed sequence
-                 with per-segment cu_seqlens_q and per-segment cumulative
-                 cu_seqlens_k (gathered varlen FA3). Requires CUDA + Hopper
-                 (sm90) + flash-attn 3; bf16, head dims 64/128, MHA/GQA.
-  - ``fa4_varlen``: the real FA4 varlen entry (flash-attn 4) over the gathered
-                 K/V — honest name: FA4 varlen takes cu_seqlens, not a branch
-                 mask, so there is no branch-masked FA4 varlen arm.
-  - ``paged_fa3``: shared-page tile-table FA3 (PR #63 style). Currently
-                 UNSUPPORTED for the packed varlen layout: the pinned artifact
-                 exposes a 6-arg square paged d=64 ABI, not a varlen call, and
-                 silently loading stock FA3 instead is refused; the true
-                 per-question paged wiring is reserved for Hopper
-                 qualification.
-
-Prefix prefill (``prefix_prefill_score_hf``) is the second comparator: forward
-the prompt once, then each branch with a KV cache (temporary prefix K/V
-reuse as an execution choice).
-
-Everything degrades to a recorded fallback reason on unsupported
-configurations; the MPS path stays usable through the torch backend and the
-ordinary evaluator.
+For questions whose cropped option rows share a prompt, the prompt K/V is
+computed once and gathered into each branch's attention (branch-local RoPE
+positions, per-segment causal/window masks). Backends (BACKENDS): torch
+(portable exact oracle), fa3_varlen (gathered varlen FA3, Hopper), fa4_varlen
+(FA4 varlen, Hopper). prefix_prefill_score_hf is the KV-cache comparator.
+Every backend entry is recorded in DISPATCH_LOG; resolve_backend probes kernel
+entries without claiming a model dispatch.
 """
 
 import math
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
 
-from .data import common_prefix_length, stack_sequences
+from .data import common_prefix_length
 
 # Entry log for every attention-backend call: each backend records that its own
 # kernel entry was reached (before its precondition checks raise), so benchmarks
@@ -187,7 +154,7 @@ def varlen_attention_torch(q, k, v, layout, window_size=None, n_kv_heads=None, s
     the caller's `softmax_scale`); window in branch-local positions.
     """
     _record_entry("torch")
-    T, H, D = q.shape[1], q.shape[2], q.shape[3]
+    H, D = q.shape[2], q.shape[3]
     Hk = n_kv_heads or v.shape[2]
     left, right = _window_tuple(window_size)
     scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(D)
@@ -201,7 +168,7 @@ def varlen_attention_torch(q, k, v, layout, window_size=None, n_kv_heads=None, s
             rep = H // Hk
             ks = ks.repeat_interleave(rep, dim=1)
             vs = vs.repeat_interleave(rep, dim=1)
-        L, Lk = seg.length, ks.size(0)
+        L = seg.length
         # branch-local positions: query j of this segment has global position
         # seg.prompt_len - (branch tail?) -- use layout.positions directly
         qpos = torch.tensor(layout.positions[seg.start : seg.start + L], device=q.device)
@@ -245,10 +212,9 @@ def varlen_attention_fa3(q, k, v, layout, window_size=None, n_kv_heads=None, sof
         raise RuntimeError("fa3_varlen backend requires a Hopper (sm90) GPU")
     if q.dtype != torch.bfloat16:
         raise RuntimeError("fa3_varlen backend requires bf16")
-    T, H, D = q.shape[1], q.shape[2], q.shape[3]
+    D = q.shape[3]
     if D not in (64, 128):
         raise RuntimeError(f"fa3_varlen backend supports head dims 64/128, got {D}")
-    Hk = n_kv_heads or v.shape[2]
     device = q.device
     k_all, v_all = k[0], v[0]
     kv_idx = torch.tensor([i for seg in layout.segments for i in layout.kv_index[seg.seg_id]],
@@ -270,30 +236,6 @@ def varlen_attention_fa3(q, k, v, layout, window_size=None, n_kv_heads=None, sof
     return out.unsqueeze(0)
 
 
-def varlen_attention_paged_fa3(q, k, v, layout, window_size=None, n_kv_heads=None, softcap=None,
-                               softmax_scale=None):
-    """Paged shared-K/V FA3 (PR #63 style) — currently UNSUPPORTED, honestly.
-
-    The pinned precompiled artifact (kernels/shared_fa3.cu, loaded via
-    kernel_loader.load_paged_fa3 at a pinned revision) exposes a 6-argument
-    square paged kernel ``forward(q, k, v, shared_tiles, scale, window)`` with
-    q (b, width, h, d=64), bf16, paged k/v of 128-token pages and a shared-page
-    tile table — NOT the varlen (cu_seqlens) signature. Calling it with varlen
-    arguments would silently run the wrong ABI, and loading stock FA3 instead
-    would silently run a different kernel than requested, so this arm refuses
-    to dispatch the packed varlen layout through it and raises. The true
-    PR #63 call (one batch per question, prompt K/V as shared pages, per-choice
-    prompt Q/proj/MLP) is benchmark-side wiring reserved for Hopper
-    qualification.
-    """
-    _record_entry("paged_fa3")
-    raise RuntimeError(
-        "paged_fa3 unsupported for the packed varlen layout: the pinned artifact's ABI is "
-        "the 6-arg square paged d=64 kernel forward(q, k, v, shared_tiles, scale, window), "
-        "not a varlen call; wiring the true per-question paged layout (PR #63) is reserved "
-        "for Hopper qualification. Use fa3_varlen (gathered varlen FA3) here")
-
-
 def varlen_attention_fa4_varlen(q, k, v, layout, window_size=None, n_kv_heads=None, softcap=None,
                                 softmax_scale=None):
     """FA4 varlen (flash-attn 4) over the gathered root-to-branch K/V — honest
@@ -308,10 +250,9 @@ def varlen_attention_fa4_varlen(q, k, v, layout, window_size=None, n_kv_heads=No
     fa4 = load_fa4_varlen(q.device)
     if q.dtype != torch.bfloat16:
         raise RuntimeError("fa4_varlen backend requires bf16")
-    T, H, D = q.shape[1], q.shape[2], q.shape[3]
+    D = q.shape[3]
     if D not in (64, 128):
         raise RuntimeError(f"fa4_varlen backend supports head dims 64/128, got {D}")
-    Hk = n_kv_heads or v.shape[2]
     device = q.device
     kv_idx = torch.tensor([i for seg in layout.segments for i in layout.kv_index[seg.seg_id]],
                           dtype=torch.long, device=device)
@@ -329,14 +270,9 @@ def varlen_attention_fa4_varlen(q, k, v, layout, window_size=None, n_kv_heads=No
     return out.unsqueeze(0)
 
 
-# Honest alias: the old "fa4_masked" arm gathered K/V instead of applying a
-# branch mask (FA4 varlen has no mask argument) — it is varlen FA4, renamed.
-varlen_attention_fa4_masked = varlen_attention_fa4_varlen
-
 BACKENDS = {
     "torch": varlen_attention_torch,
     "fa3_varlen": varlen_attention_fa3,
-    "paged_fa3": varlen_attention_paged_fa3,
     "fa4_varlen": varlen_attention_fa4_varlen,
 }
 
@@ -418,7 +354,7 @@ def hopper_capabilities(device):
     caps["note"] = ("kernel_entry_ok means the backend's kernel entry was reached by a probe; "
                     "a successful model dispatch is only proven by DISPATCH_LOG 'entered' "
                     "entries during a real packed forward")
-    caps["supported_dtypes"] = ["bfloat16 (fa3_varlen/paged_fa3/fa4_masked)", "any (torch oracle)"]
+    caps["supported_dtypes"] = ["bfloat16 (fa3_varlen/fa4_varlen)", "any (torch oracle)"]
     caps["supported_head_dims"] = [64, 128]
     caps["attention"] = ["MHA", "GQA"]
     return caps
@@ -542,23 +478,6 @@ def score_packed(adapter, prepared_batch, layout, pad_token_id, device, backend=
                 {"correct": winner == p.gold, "mean_nll": [float(m) for m in means],
                  "winner": winner, "gold": p.gold}, tok)
     return results
-
-
-def score_packed_hf(adapter, prepared_batch, layout, pad_token_id, device, backend="torch",
-                    window_sizes=None, softcaps=None, scales=None, strict=False):
-    """Backward-compatible wrapper: score_packed with per-layer window/softcap/
-    scale lists mapped onto the adapter's layer_attention_params() format."""
-    n_layers = None
-    cfg = getattr(adapter.model, "config", None)
-    if cfg is not None:
-        n_layers = getattr(cfg, "num_hidden_layers", None)
-    layer_params = None
-    if n_layers is not None and (window_sizes or softcaps or scales):
-        layer_params = [{"window": window_sizes[i] if window_sizes else None,
-                         "softcap": softcaps[i] if softcaps else None,
-                         "scale": scales[i] if scales else None} for i in range(n_layers)]
-    return score_packed(adapter, prepared_batch, layout, pad_token_id, device, backend=backend,
-                        strict=strict, layer_params=layer_params)
 
 
 # ---------------------------------------------------------------------------

@@ -177,8 +177,7 @@ commands"); they are commands only — no local result summaries are committed.
 
 - FA3 varlen shared-prefix vs ordinary batched FA3 vs prefix-prefill vs PR #63 paged FA3
   vs FA4 varlen (flash-attn 4; FA4 varlen has no branch-mask argument, so there is no
-  branch-masked FA4 arm; `paged_fa3` honestly reports unsupported until the true
-  per-question paged ABI is wired), on H100: BF16, head dims 64 and 128, MHA and GQA,
+  FA4 varlen), on H100: BF16, head dims 64 and 128, MHA and GQA,
   full and sliding-window layers, variable lengths and batch sizes, tile boundaries,
   mixed layer windows, sibling isolation — end-to-end including layout construction,
   K/V gathers and mask preparation.
@@ -248,7 +247,7 @@ LayoutStats). Measured in `step4_hopper` (`prefix_prefill_batched_suffix`).
 Every advertised backend is exercised through the PUBLIC evaluator
 (`CoreEvaluator(strategy="packed", backend=..., strict=True)`) with a
 `DISPATCH_LOG` entry recorded at each backend's own kernel entry: on MPS,
-`torch` runs end-to-end; `fa3_varlen` / `paged_fa3` / `fa4_masked` each reach
+`torch` runs end-to-end; `fa3_varlen` / `fa4_varlen` each reach
 their kernel entry and raise their own precondition (CUDA/Hopper required) —
 no silent fallback (`strict_dispatch_ok: true`). `resolve_backend(strict=True)`
 rejects fallbacks by raising. HF Kernels artifact loading is pinned to an

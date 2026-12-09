@@ -49,97 +49,67 @@ class HFAdapter:
         predictions = logits.argmax(dim=-1)
         return losses, predictions
 
-    def forward_selected(self, input_ids, flat_positions):
-        hf = self.model
-        lm_head = getattr(hf, "lm_head", None)
-        if lm_head is None:
-            raise AttributeError("HFAdapter.forward_selected requires hf_model.lm_head")
-        b, t = input_ids.shape
-        flat = flat_positions.to(torch.long)
-        targets = input_ids.view(-1)[flat + 1].contiguous()
+    def _head_at(self, input_ids, flat_positions, position_ids=None, capture=False):
+        """One lm_head pre-hook mechanism for all selected-position head ops.
 
-        def pre_hook(module, args):
-            x = args[0]
-            gathered = x.reshape(-1, x.size(-1))[flat].unsqueeze(0)  # (1, N, d)
-            return (gathered,)
-
-        handle = lm_head.register_forward_pre_hook(pre_hook)
-        try:
-            logits = hf(input_ids=input_ids, use_cache=False).logits  # (1, N, V)
-        finally:
-            handle.remove()
-        losses = self._loss_from_logits(logits, targets.view(1, -1), "none").view(-1)
-        predictions = logits.argmax(dim=-1).view(-1)
-        return losses, predictions
-
-    def project_logits(self, input_ids, flat_positions):
-        hf = self.model
-        lm_head = hf.lm_head
-        flat = flat_positions.to(torch.long)
-
-        def pre_hook(module, args):
-            x = args[0]
-            gathered = x.reshape(-1, x.size(-1))[flat].unsqueeze(0)
-            return (gathered,)
-
-        handle = lm_head.register_forward_pre_hook(pre_hook)
-        try:
-            logits = hf(input_ids=input_ids, use_cache=False).logits
-        finally:
-            handle.remove()
-        return logits.view(-1, logits.size(-1))
-
-    def loss_from_logits(self, logits, targets):
-        return self._loss_from_logits(logits, targets, "none").view(-1)
-
-    # Adapter capability: hidden_at captures the selected hidden rows AND
-    # replaces the lm_head input with an empty tensor, so the full-vocab
-    # (B, T, V) projection is genuinely skipped (not just captured).
-    hidden_at_skips_projection = True
-
-    def hidden_at(self, input_ids, flat_positions):
-        """Hidden states (N, d) at flat positions WITHOUT projecting the vocab.
-
-        A capture hook on lm_head records the selected hidden rows and swaps
-        the head input for an empty (0, d) tensor, so lm_head never computes
-        the full-vocab projection — only the trunk forward runs.
+        capture=False: the head input is replaced by the gathered rows, so
+        only those rows are projected -> (N, V) logits. capture=True: the
+        selected hidden rows are captured and the head input is swapped for an
+        empty tensor, so the full-vocab projection is genuinely skipped ->
+        (N, d) hidden states.
         """
-        hf = self.model
-        lm_head = getattr(hf, "lm_head", None)
+        lm_head = getattr(self.model, "lm_head", None)
         if lm_head is None:
-            raise AttributeError("HFAdapter.hidden_at requires hf_model.lm_head")
+            raise AttributeError("HFAdapter selected-position head ops require hf_model.lm_head")
         flat = flat_positions.to(torch.long)
         captured = {}
 
         def pre_hook(module, args):
             x = args[0]
-            captured["h"] = x.reshape(-1, x.size(-1))[flat].contiguous()
-            return (x.new_empty((0, x.size(-1))),)  # skip the full-vocab projection
+            rows = x.reshape(-1, x.size(-1))[flat]
+            if capture:
+                captured["h"] = rows.contiguous()
+                return (x.new_empty((0, x.size(-1))),)
+            return (rows.unsqueeze(0),)  # (1, N, d)
 
         handle = lm_head.register_forward_pre_hook(pre_hook)
         try:
-            hf(input_ids=input_ids, use_cache=False)
+            kwargs = {"use_cache": False}
+            if position_ids is not None:
+                kwargs["position_ids"] = position_ids
+            out = self.model(input_ids=input_ids, **kwargs)
         finally:
             handle.remove()
-        return captured["h"]
+        if capture:
+            return captured["h"]
+        return out.logits.view(-1, out.logits.size(-1))
+
+    def forward_selected(self, input_ids, flat_positions):
+        """Selected-position losses + argmax predictions via the native head."""
+        flat = flat_positions.to(torch.long)
+        targets = input_ids.view(-1)[flat + 1].contiguous()
+        logits = self._head_at(input_ids, flat)
+        losses = self._loss_from_logits(logits, targets.view(1, -1), "none").view(-1)
+        return losses, logits.argmax(dim=-1).view(-1)
+
+    def project_logits(self, input_ids, flat_positions):
+        """Selected-position logits (N, V) through the native head."""
+        return self._head_at(input_ids, flat_positions)
 
     def project_logits_with_positions(self, input_ids, position_ids, flat_positions):
         """Selected-position logits (N, V) with explicit position_ids (shared-prefix)."""
-        hf = self.model
-        lm_head = hf.lm_head
-        flat = flat_positions.to(torch.long)
+        return self._head_at(input_ids, flat_positions, position_ids=position_ids)
 
-        def pre_hook(module, args):
-            x = args[0]
-            gathered = x.reshape(-1, x.size(-1))[flat].unsqueeze(0)
-            return (gathered,)
+    # Adapter capability: hidden_at captures the selected hidden rows AND
+    # skips the full-vocab projection (the head input is emptied).
+    hidden_at_skips_projection = True
 
-        handle = lm_head.register_forward_pre_hook(pre_hook)
-        try:
-            logits = hf(input_ids=input_ids, position_ids=position_ids, use_cache=False).logits
-        finally:
-            handle.remove()
-        return logits.view(-1, logits.size(-1))
+    def hidden_at(self, input_ids, flat_positions):
+        """Hidden states (N, d) at flat positions WITHOUT projecting the vocab."""
+        return self._head_at(input_ids, flat_positions, capture=True)
+
+    def loss_from_logits(self, logits, targets):
+        return self._loss_from_logits(logits, targets, "none").view(-1)
 
     # ------------------------------------------------------------------
     # Packed shared-prefix capabilities (used by core_eval.hopper.score_packed)

@@ -2,11 +2,12 @@
 
 Single-token MC questions (variable choice counts; four-option shared prompts
 included): forward the prompt ONCE, then compare
-  - full_proj_gather        : one native full-vocab projection + gather
-  - selected_proj           : project only the predictor (last prompt) row
-  - fused_candidate_rank    : candidate-target logits only (ranking; the
-                              full-vocab normalizer is shared across options)
-  - fused_candidate_exact   : candidate logits + streamed full-vocab LSE
+  - native               : project only the last REAL prompt row per question
+                           through the native head, gather candidate columns,
+                           exact NLL with ONE shared logsumexp per question
+  - candidate_rank       : candidate-target logits only (ranking proxy; the
+                           full-vocab normalizer is shared across options)
+  - candidate_exact      : candidate logits + streamed full-vocab LSE (exact)
 Multi-token / schema answers: native selected-position CE vs fused projection
 + loss vs streaming full-vocab log-sum-exp at scored predictor positions only.
 Also measures batched readback vs per-item readback, and overlap of scoring
@@ -23,14 +24,13 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import (Timer, add_common_args, apply_max_seq_len, default_out, env_report,
-                    load_model, model_kwargs_from_args, resolve_device, save_result,
-                    sync, tokenizer_fp)
+                    load_model, model_kwargs_from_args, resolve_device, save_result, sync)
 
 import torch
 
 import core_eval.data as D
 from core_eval import scoring
-from core_eval.strategies import score_batch_selected, score_question_reference
+from core_eval.strategies import score_batch_batched
 
 
 def main():
@@ -50,7 +50,6 @@ def main():
                                           ckpt_dir=os.path.join(args.data_dir, "ckpt"),
                                           **model_kwargs_from_args(args))
     adapter, laptop_limits = apply_max_seq_len(adapter, args, device, model_info)
-    fp_tok = tokenizer_fp(args.model)
     pad = tok.get_bos_token_id()
     bundle_dir = D.ensure_bundle(args.data_dir)
     tasks = D.load_tasks(bundle_dir)[: args.tasks]
@@ -85,20 +84,20 @@ def main():
     report["single_token"]["choice_counts"] = sorted({len(t) for _, _, _, t in single_qs})
     report["multi_token"]["questions"] = len(multi_qs)
 
-    modes = ("full_proj_gather", "selected_proj", "fused_candidate_rank", "fused_candidate_exact")
+    modes = ("native", "candidate_rank", "candidate_exact")
     # reference winners + NLLs
     ref = {}
     for label, ex, prompt, targets in single_qs:
-        _, nlls, winner, _ = score_question_reference(adapter, ex, pad, device)
-        ref[(label, ex.idx)] = (nlls, winner)
+        r = score_batch_batched(adapter, [ex], pad, device)[0]
+        ref[(label, ex.idx)] = (r["mean_nll"], r["winner"])
 
     with torch.inference_mode():
         for mode in modes:
             t0 = time.perf_counter()
             winners, nlls_all, be_used = [], [], set()
             for label, ex, prompt, targets in single_qs:
-                r = scoring.score_single_token_question(adapter, prompt, targets, device, pad,
-                                                        mode=mode, backend=args.backend)
+                r = scoring.score_single_token_batch(adapter, [prompt], [targets], pad, device,
+                                                     mode=mode, backend=args.backend)[0]
                 winners.append(r["winner"])
                 nlls_all.append(r["mean_nll"])
                 be_used.add(r.get("backend_used", "torch"))
@@ -156,8 +155,8 @@ def main():
 
         ref_multi = []
         for label, ex in multi_qs:
-            _, nlls, winner, _ = score_question_reference(adapter, ex, pad, device)
-            ref_multi.append((nlls, winner))
+            r = score_batch_batched(adapter, [ex], pad, device)[0]
+            ref_multi.append((r["mean_nll"], r["winner"]))
         multi_arms = ["selected_ce", "fused_proj_loss", "streaming_lse"]
         if args.backend in ("auto", "cuda") and scoring.cuda_output_kernel_available():
             multi_arms.append("fused_cuda_nll")
@@ -215,13 +214,13 @@ def main():
                     flat = torch.tensor([x.size(1) - 1], device=device)
                     scores.append(adapter.project_logits(x, flat)[0])
                 sync(device)
-                one = torch.stack([s.max() for s in scores]).tolist()  # single readback
+                torch.stack([s.max() for s in scores]).tolist()  # single readback
             t_batched_s = t_batched.elapsed
             with Timer(device) as t_peritem:
                 for x in ids_list:
                     xd = x.to(device)
                     flat = torch.tensor([xd.size(1) - 1], device=device)
-                    v = adapter.project_logits(xd, flat)[0].max().item()  # per-item readback
+                    adapter.project_logits(xd, flat)[0].max().item()  # per-item readback
                 sync(device)
             t_peritem_s = t_peritem.elapsed
             report["readback"] = {"batched_s": t_batched_s, "per_item_s": t_peritem_s,

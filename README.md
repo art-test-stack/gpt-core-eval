@@ -9,7 +9,7 @@ The package is small and independently installable: it needs only `torch`, `jinj
 Eval-Lab, or transformers installed). It evaluates a live model object through a thin
 adapter (`GPTLabAdapter` for GPT-Lab's `DenseTransformer`, `HFAdapter` for HuggingFace
 causal LMs such as SmolLM2), runs locally on Apple MPS, and has a guarded optimized
-inference path for Hopper GPUs (FA3 varlen / FA4 / paged FA3).
+inference path for Hopper GPUs (FA3 varlen / FA4 varlen).
 
 ## Compatibility target
 
@@ -107,8 +107,8 @@ src/core_eval/
 ├── dataset.py      # versioned HF dataset of tokenizer-independent preprocessing (cap16/cap500/full)
 ├── model.py        # HFAdapter / HFTokenizerAdapter, inference-mode context
 ├── strategies.py   # reference, multi-question batching, selected-position head, single-token
-├── evaluator.py    # CoreEvaluator entry point (stock-shaped results) + step-1 workload measure
-├── hopper.py       # shared-prefix layout + attention backends (torch oracle, fa3_varlen, fa4_varlen, paged_fa3 [unsupported ABI], prefill + batched suffix)
+├── evaluator.py    # CoreEvaluator entry point (stock-shaped results)
+├── hopper.py       # shared-prefix layout + attention backends (torch oracle, fa3_varlen, fa4_varlen) + prefill/batched-suffix comparator
 ├── scoring.py      # output-scoring modes: PyTorch reference + optional forward-only CUDA kernel
 ├── rust_loader.py  # guarded loader for the optional Rust loader (CEPB prepared cache + CETX dataset blobs)
 ├── kernel_loader.py # guarded loader for the optional precompiled Hopper kernel (pinned revision)
@@ -185,9 +185,10 @@ $PY benchmarks/step3_head.py --model gptlab-tiny --device cuda --cap 16
 $PY benchmarks/step3_head.py --model smollm2 --device cuda --cap 16
 $PY benchmarks/step3_scoring_kernel.py --model smollm2 --device cuda --cap 16 --backend cuda
 # 4) packed shared-prefix on the REQUESTED backends + strict dispatch through the
-#    public evaluator (paged_fa3 is expected to reject: its pinned artifact ABI is
-#    the 6-arg square paged d=64 kernel, not a varlen call)
-$PY benchmarks/step4_hopper.py --model gptlab-tiny --device cuda --cap 16 --backends torch,fa3_varlen,fa4_varlen,paged_fa3
+#    public evaluator (paged FA3 is not a src/ backend: the pinned artifact's ABI
+#    is the 6-arg square paged d=64 kernel; PR #63 per-question paged wiring is
+#    benchmark-side, Hopper-only)
+$PY benchmarks/step4_hopper.py --model gptlab-tiny --device cuda --cap 16 --backends torch,fa3_varlen,fa4_varlen
 $PY benchmarks/step4_strict.py --model smollm2 --device cuda --cap 16 --tasks 3
 # 5) verify sweep (batched/selected/single_token/fused/packed arms, matched warm
 #    medians, per-arm executed-layout FLOPs and forward MFU vs measured peak)
@@ -269,9 +270,9 @@ score it with a portable torch SDPA oracle (exact, runs on MPS/CPU — validated
 against stock on GPT-Lab models), with one `flash_attn_varlen_func` call on Hopper
 (bf16, head dims 64/128, MHA/GQA, variable lengths/batch sizes), FA4 varlen (flash-attn 4;
 FA4's varlen entry takes cu_seqlens, not a branch mask, so there is no branch-masked FA4
-arm), paged FA3 via the pinned artifact (its 6-arg square paged d=64 ABI does not fit the
-packed varlen layout, so the arm honestly reports unsupported until the PR #63 per-question
-paged wiring is done on Hopper), or prefix-prefill + batched suffix scoring via a KV cache.
+arm), or prefix-prefill + batched suffix scoring via a KV cache. (Paged shared-K/V FA3
+via the pinned artifact — PR #63 style — is not a src/ backend: its 6-arg square paged
+d=64 ABI does not fit the packed varlen layout; that wiring is benchmark-side, Hopper-only.)
 Branch-local positions keep RoPE identical to the stock per-option rows; prompt attention
 stays causal, siblings and unrelated questions stay isolated, and sliding windows follow
 branch-local positions. RoPE scaling is checked before sharing states across differently

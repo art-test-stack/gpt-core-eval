@@ -1,38 +1,12 @@
-"""Versioned Hugging Face dataset of tokenizer-independent CORE preprocessing.
+"""Versioned HF dataset of tokenizer-independent CORE preprocessing.
 
-The raw CORE bundle (see core_eval.data) is JSONL + a yaml task list. This
-module freezes ALL tokenizer-independent preprocessing into a versioned HF
-dataset layout so that downstream runs never re-parse JSONL, re-shuffle,
-re-sample few-shot demos or re-render prompts:
-
-  out_dir/
-    README.md            dataset card with `configs:` YAML (HF load_dataset)
-    manifest.json        builder version, bundle hashes, per-config revisions
-    <config>/
-      data/*.parquet     one row per question (all tasks; column `task_label`)
-      tasks/<label>.cetz per-task binary text blob (CETX v1, read by the Rust
-                         loader in rust/core_eval_dataloader on warm hits)
-
-Configs are the stock caps applied BEFORE few-shot sampling:
-  cap16 (the 352-question slice), cap500, full (-1).
-
-Each row stores: task label/type/uri, continuation delimiter, num_fewshot,
-question index (within the capped shuffled task data), the stock-seeded demo
-indices, the rendered options in stock order (MC: one prompt per choice;
-schema: one prompt per context option; LM: [prompt-only, prompt-with-continuation]
-with stock whitespace/trimming preserved verbatim), the gold label and the
-task's random baseline. Tokenization is deliberately left to the checkpoint
-tokenizer; score spans, crops and shareable prefixes are derived afterwards
-(see prepare_from_rows, which reproduces stock batch_sequences_* exactly).
-
-Reproducibility: the per-config `revision` is a sha256 over the builder
-version, the bundle zip sha256 and the config content hash, so identical
-inputs give identical revisions. stock_parity_check re-derives rows from the
-raw bundle with the stock render path and requires exact string equality.
-
-Redistribution: the bundle ships without a license file (see
-redistribution_status); publishing to the Hub is only done when terms permit
-and credentials are present, otherwise the dataset is staged locally.
+Freezes stock shuffle (1337) -> cap -> few-shot sampling (1234+idx) -> jinja
+rendering into manifest.json + CETX blobs (Rust loader) + parquet, per config
+(cap16/cap500/full). Rows keep rendered options verbatim; tokenization, spans
+and crops are derived afterwards (prepare_from_rows reproduces stock exactly).
+verify_dataset_integrity re-hashes all content against the manifest;
+load_hf_dataset_rows loads via HF datasets at a pinned revision. The upstream
+bundle ships no license, so publication stays blocked (redistribution_status).
 """
 
 import hashlib

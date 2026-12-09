@@ -19,9 +19,8 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from compare import compare_details as _compare_details_guard, token_savings
-from common import (default_out, apply_max_seq_len, RESULTS_DIR, Timer, add_common_args, env_report, load_model,
-                    model_kwargs_from_args, peak_memory, resolve_device, save_result, tokenizer_fp)
+from common import (default_out, apply_max_seq_len, Timer, add_common_args, env_report, load_model,
+                    model_kwargs_from_args, peak_memory, resolve_device, save_result)
 
 import torch
 
@@ -32,7 +31,7 @@ from core_eval.hopper import (build_layout, hopper_capabilities, prefix_prefill_
                               score_packed, check_rope_scaling, resolve_backend,
                               classify_fallback)
 from gptlab_packed import score_packed_gptlab
-from core_eval.strategies import score_question_reference
+from core_eval.strategies import score_batch_batched
 from step2_batching import compare_details
 
 
@@ -108,7 +107,6 @@ def main():
             args.budget = max_packed
         laptop_limits["max_packed_tokens"] = max_packed
     model_kind = "hf" if args.model in ("smollm2", "hf-nano") else "gptlab"
-    fp = tokenizer_fp(args.model)
     pad = tok.get_bos_token_id()
     cap = args.cap
 
@@ -131,9 +129,10 @@ def main():
             prepared = [p for p in prepared if max(p.row_lengths()) <= args.max_example_len]
         with torch.inference_mode():
             for ex in prepared:
-                correct, mean_nll, winner, _tnll = score_question_reference(adapter, ex, pad, device)
-                ref_details.append({"task": meta["label"], "idx": ex.idx, "correct": correct,
-                                    "mean_nll": mean_nll, "winner": winner, "gold": ex.gold})
+                r = score_batch_batched(adapter, [ex], pad, device)[0]
+                ref_details.append({"task": meta["label"], "idx": ex.idx, "correct": r["correct"],
+                                    "mean_nll": r["mean_nll"], "winner": r["winner"],
+                                    "gold": ex.gold, "token_nlls": r["token_nlls"]})
         ref_by_task[meta["label"]] = prepared
 
     # packed varlen with each REQUESTED backend (torch always runs; the others
@@ -243,9 +242,9 @@ def main():
     out["pending_hopper"] = {
         "fa3_varlen": "pending Hopper (sm90) hardware + flash-attn 3 (or the pinned artifact); "
                       "bf16, head dims 64/128, MHA/GQA, varlen batch sizes",
-        "paged_fa3_pr63": "unsupported for the packed varlen layout (pinned artifact ABI is the "
-                          "6-arg square paged d=64 kernel); the true per-question paged wiring "
-                          "is reserved for Hopper qualification",
+        "paged_fa3_pr63": "not a src/ backend: the pinned artifact's ABI is the 6-arg square "
+                          "paged d=64 kernel, which does not fit the packed varlen layout; the "
+                          "true per-question paged wiring (PR #63) is benchmark-side, Hopper-only",
         "fa4_varlen": "pending Hopper + flash-attn>=4; gathered-K/V varlen (FA4 varlen has no "
                       "branch-mask argument, so there is no branch-masked FA4 arm)",
     }

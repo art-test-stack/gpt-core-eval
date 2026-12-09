@@ -8,7 +8,7 @@ import time
 
 import torch
 
-from .data import PreparedExample, stack_sequences, shared_prompt_single_token
+from .data import stack_sequences, shared_prompt_single_token
 from .scoring import batched_readback  # one host transfer for per-option means
 
 
@@ -100,12 +100,6 @@ def _with_token_nlls(detail, token_nlls):
     return detail
 
 
-def decide_mc_schema(mean_losses):
-    """mean_losses: 1-D tensor of per-option mean NLLs -> (winner, margins)."""
-    winner = first_argmin(mean_losses)
-    return winner
-
-
 def lm_exact_match(predictions_row, input_ids_row, start, end):
     """predictions[i] predicts input_ids[i+1]; all scored targets must match."""
     predicted = predictions_row[start - 1 : end - 1]
@@ -139,66 +133,6 @@ class TaskTimer:
 
     def elapsed(self):
         return time.time() - self.start
-
-
-# -----------------------------------------------------------------------------
-
-
-def score_question_reference(adapter, prepared, pad_token_id, device, padded_width=None,
-                             stats=None):
-    """Stock per-question scoring: one forward per option row (reference path).
-
-    padded_width only right-pads the stacked rows to a fixed width (causally
-    identical, used to bound the number of kernel shapes on MPS); the scored
-    spans never touch padding.
-
-    Returns (is_correct, per-option mean NLLs as python floats, winner).
-    """
-    input_ids = stack_sequences(prepared.tokens, pad_token_id)
-    if padded_width is not None and padded_width > input_ids.size(1):
-        input_ids = torch.nn.functional.pad(
-            input_ids, (0, padded_width - input_ids.size(1)), value=pad_token_id)
-    if stats is not None:
-        stats.add(input_ids.size(0), input_ids.size(1), sum(len(t) for t in prepared.tokens))
-    input_ids = input_ids.to(device)
-    losses, predictions = adapter.forward_full(input_ids)
-
-    if prepared.task_type == "language_modeling":
-        s, e = prepared.starts[0], prepared.ends[0]
-        is_correct = lm_exact_match(predictions[0], input_ids[0], s, e)
-        mean_losses = [float(option_mean_nll(losses[0], s, e).item())]
-        token_nlls = [option_token_nlls(losses[0], s, e).tolist()]
-        return is_correct, mean_losses, 0, token_nlls
-
-    mean_losses, token_nlls = [], []
-    for i, (s, e) in enumerate(zip(prepared.starts, prepared.ends)):
-        mean_losses.append(losses[i, s - 1 : e - 1].mean().item())
-        token_nlls.append(option_token_nlls(losses[i], s, e).tolist())
-    winner = first_argmin(mean_losses)
-    return winner == prepared.gold, mean_losses, winner, token_nlls
-
-
-@torch.no_grad()
-def evaluate_task_reference(adapter, prepared_list, pad_token_id, device, rank=0, world_size=1,
-                            padded_width=None, stats=None):
-    """Stock evaluate_task: stride examples over ranks, return (accuracy, per-example).
-
-    The caller is expected to have sharded once (shard_indices) and to reduce
-    correct/total globally (reduce_correct_total) when distributed.
-    """
-    correct = torch.zeros(len(prepared_list), dtype=torch.float32)
-    details = []
-    for pos in range(rank, len(prepared_list), world_size):
-        is_correct, mean_losses, winner, token_nlls = score_question_reference(
-            adapter, prepared_list[pos], pad_token_id, device, padded_width=padded_width, stats=stats
-        )
-        correct[pos] = float(is_correct)
-        details.append(_with_token_nlls(
-            {"idx": prepared_list[pos].idx, "correct": is_correct,
-             "mean_nll": mean_losses, "winner": winner, "gold": prepared_list[pos].gold},
-            token_nlls))
-    accuracy = correct.mean().item() if len(correct) else 0.0
-    return accuracy, details
 
 
 # -----------------------------------------------------------------------------
@@ -358,29 +292,6 @@ def score_batch_batched(adapter, prepared_batch, pad_token_id, device, padded_wi
                  "mean_nll": batched_readback(list(mean_t)),
                  "winner": winner, "gold": p.gold}, tok_nlls)
     return results
-
-
-@torch.no_grad()
-def evaluate_task_batched(adapter, prepared_list, pad_token_id, device, *,
-                          max_questions=None, token_budget=None, padded_width=None,
-                          rank=0, world_size=1, stats=None, max_rows=None):
-    """Batched evaluation of one task; returns (accuracy, details)."""
-    local = prepared_list[rank::world_size]
-    batches = plan_batches_for(local, max_questions=max_questions,
-                               token_budget=token_budget, padded_width=padded_width,
-                               max_rows=max_rows)
-    correct = torch.zeros(len(prepared_list), dtype=torch.float32)
-    details = []
-    for batch_indices in batches:
-        batch = [local[i] for i in batch_indices]
-        results = score_batch_batched(adapter, batch, pad_token_id, device,
-                                      padded_width=padded_width, stats=stats, max_rows=max_rows)
-        for qi, res in zip(batch_indices, results):
-            pos = rank + qi * world_size
-            correct[pos] = float(res["correct"])
-            details.append({"idx": local[qi].idx, **res})
-    accuracy = correct.mean().item() if len(correct) else 0.0
-    return accuracy, details
 
 
 # -----------------------------------------------------------------------------

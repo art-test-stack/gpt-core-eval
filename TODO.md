@@ -125,7 +125,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | K0-FA4 | P0 | Read-only upstream FA4 inspection | in_progress (agent k0-fa4) |
 | K0-METAL | P0 | Read-only upstream Metal/builder inspection | in_progress (agent k0-metal) |
 | D1 | P1 dataset contract (C1) | dataset/build.py, tests/test_dataset.py | in_progress (worker d1, rewrite/d1) |
-| L1 | P1 layout contract (C2/C3) | src/core_eval/layout.py, src/core_eval/attention.py (Torch oracle only), tests/test_layout.py | in_progress (worker l1, rewrite/l1) |
+| L1 | P1 layout contract (C2/C3) | src/core_eval/layout.py, src/core_eval/attention.py (Torch oracle only), tests/test_layout.py | merged (PR #3, squash 3cdddea) |
 | A1 | P1 model contract (C4) | src/core_eval/model.py, benchmarks/gptlab.py, tests/test_model.py | in_progress (worker a1, rewrite/a1) |
 | S1 | P1 scoring contract | scoring.py, tests/test_scoring.py | pending |
 | D2 | P1 data contract | data.py, rust/, tests/test_data.py | pending |
@@ -522,7 +522,13 @@ Coordinator: keep one live handoff record per assigned task (not another orchest
 
 - ID / owner / worktree / branch / base SHA: K0-FA3, K0-FA4, K0-METAL — read-only child agents `k0-fa3`, `k0-fa4`, `k0-metal` (no repo writes, no worktree), base = P1 commit on master; status `in_progress`; deliverable = concise source-based feasibility note returned to coordinator (not a PR, not a tracked file).
 - ID / owner / worktree / branch / base SHA: D1 — implementation worker `d1`, worktree `~/.vibe/worktrees/gpt-core-eval-4d0a4dff1f76/rewrite-d1`, branch `rewrite/d1`, base = P1 commit; owns `dataset/build.py`, `tests/test_dataset.py`; status `in_progress`; PR pending review.
-- ID / owner / worktree / branch / base SHA: L1 — implementation worker `l1`, worktree `.../rewrite-l1`, branch `rewrite/l1`, base = P1 commit; owns `src/core_eval/layout.py`, `src/core_eval/attention.py`, `tests/test_layout.py`; status `in_progress`.
+- ID / owner / worktree / branch / base SHA: L1 — worker `l1`, worktree `.../rewrite-l1`, branch `rewrite/l1`, base `8b2b45e`; owns `src/core_eval/layout.py`, `src/core_eval/attention.py`, `tests/test_layout.py`.
+- Owned paths / prerequisite SHAs / status / PR: exactly the 3 owned files changed (+1259 LOC); PR #3 (head `3a7c2ce`), merged via squash as `3cdddea` on master after coordinator review.
+- Implementation and scope verification: full diff inspected; branch positions continue at `prefix_len + local` (reset after shared prompt, not after sibling — matches spec); oracle visibility = same segment OR shared prefix + logical causal/window, GQA, native scale, softcap pre-softmax; dense mask confined to oracle/tests.
+- Tests/commands actually executed and outcomes: coordinator re-ran `PYTHONPATH=src python3.10 -m pytest tests/test_layout.py -q` → 16 passed (torch 2.9.1 CPU); worker reported the same.
+- Net LOC / complete diff review / independent reviewer: +1259/−0 across 3 files; complete diff reviewed by coordinator against base `8b2b45e`.
+- Pending hardware/build/rights checks / blockers / deviations: none blocking; no CUDA/Metal by design; anchor-at-0 single-root segment encoding documented by worker (consistent with C3/C5).
+- Review decision / merge SHA / released paths / next ready tasks: merged `3cdddea`; paths released for A1/E1/K1-K4 consumers; next ready: S1, D2 (worker slots free as d1/a1 finish).
 - ID / owner / worktree / branch / base SHA: A1 — implementation worker `a1`, worktree `.../rewrite-a1`, branch `rewrite/a1`, base = P1 commit; owns `src/core_eval/model.py`, `benchmarks/gptlab.py`, `tests/test_model.py`; status `in_progress`.
 - K0 results (read-only inspections, delivered to coordinator; no repo files changed):
   - K0-FA3: kernels-community `flash-attn3` pins Dao-AILab/flash-attention @ `0816ef12f424c6ec94b057a72c275b14f6e6edb2` (historical ref `71242fd3...` is a kernels-community commit, not Dao-AILab). Verified: stable API rejects `cu_seqlens_k`+`page_table` (`flash_api_stable.cpp` L823-824); `flash_attn_with_kvcache` supports `page_table`+`cache_seqlens`+varlen queries. Direct two-range traversal over original contiguous K/V is feasible with a small patch (~seqlen.h second per-batch range, block.h/mainloop two-interval K-loop sharing one online-softmax state, mask.h element predicate, host glue); two-call LSE-merge over views is the zero-kernel-change comparator. SM90a-only TMA/WGMMA path.

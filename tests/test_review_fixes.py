@@ -667,6 +667,17 @@ def test_attention_override_restores_and_passes_layer_params():
     import transformers.modeling_utils as mu
     assert not any(n.startswith("core_eval_packed_") for n in mu.ALL_ATTENTION_FUNCTIONS)
     assert seen and seen[0][0] == (7, 0) and seen[1][0] is None  # per-layer windows passed
+    # NATIVE module scaling must win over the inferred per-layer scale:
+    # give layer 0 a distinct native scaling and check it is what the fn gets
+    seen.clear()
+    # native value differs from inferred 1/sqrt(d_head); set it on the attention module
+    m.model.layers[0].self_attn.scaling = 0.123
+    with adapter.attention_override(params, fn):
+        with torch.inference_mode():
+            adapter.project_logits_with_positions(torch.tensor([_LAYOUT.tokens]),
+                                                  torch.tensor([_LAYOUT.positions]),
+                                                  torch.tensor([0, 1]))
+    assert seen and seen[0][2] == 0.123, seen  # native scaling, not params["scale"]
 
 
 def test_score_packed_generic_matches_reference_and_restores():
@@ -692,6 +703,29 @@ def test_score_packed_generic_matches_reference_and_restores():
     assert packed["winner"] == ref_winner
     assert all(abs(a - b) < 1e-4 for a, b in zip(packed["mean_nll"], ref_nlls))
     assert packed["token_nlls"] and len(packed["token_nlls"]) == 4
+    # actual token IDs, logical positions and score spans vs the original rows
+    prefix = len(prompt)
+    assert layout.tokens == prompt + [30] + [31, 32] + [33, 34, 35] + [36]
+    assert layout.positions[:prefix] == list(range(prefix))  # prompt positions 0..5
+    prompt_seg = layout.segments[0]
+    assert prompt_seg.kind == "prompt" and prompt_seg.length == prefix
+    for qi, opts in layout.score_map:
+        for o, preds, tgts in opts:
+            assert [layout.tokens[t] for t in tgts] == rows[o][starts[o]:ends[o]]
+            assert [layout.tokens[p] for p in preds] == rows[o][starts[o] - 1:ends[o] - 1]
+            # branch-local positions: the branch continues at the prompt length
+            br = [s for s in layout.segments if s.kind == "branch" and s.option == o][0]
+            assert layout.positions[br.start:br.start + br.length] == \
+                list(range(prefix, len(rows[o])))
+    # LM decision through the packed scorer matches the reference
+    # (stock LM prep always yields starts >= 1 because BOS is prepended)
+    lm = PreparedExample("language_modeling", [[1, 50, 51, 52]], [1], [4], gold=0, idx=1)
+    with torch.inference_mode():
+        ref_lm = score_batch_batched(adapter, [lm], 1, "cpu")[0]
+        packed_lm = hopper.score_packed(adapter, [lm], hopper.build_layout([lm]), 1,
+                                        torch.device("cpu"), backend="torch")[0]
+    assert packed_lm["correct"] == ref_lm["correct"]
+    assert all(abs(a - b) < 1e-4 for a, b in zip(packed_lm["mean_nll"], ref_lm["mean_nll"]))
     # sibling isolation through the generic scorer: alone vs packed with others
     other = PreparedExample("multiple_choice",
                             [[1, 40, 41] + [50], [1, 40, 41] + [51]], [3, 3], [4, 4], 0, 1)
@@ -711,14 +745,75 @@ def test_score_packed_generic_matches_reference_and_restores():
         assert "attention_override" in str(e)
 
 
+def test_core_evaluator_packed_with_gptlab_adapter(bundle_dir, tmp_path):
+    """The benchmark-side GPT-Lab adapter runs through the PUBLIC evaluator
+    (CoreEvaluator(strategy="packed", backend="torch")) — no separate scoring
+    pipeline — and matches ordinary independent sequence evaluation on a tiny
+    native DenseTransformer; patched functions are restored afterwards."""
+    import os as _os
+    from common import GPTLAB_REPO
+    gptlab_src = _os.path.join(GPTLAB_REPO, "src")
+    if not _os.path.isdir(gptlab_src):
+        pytest.skip("gpt-lab checkout not available")
+    if gptlab_src not in sys.path:
+        sys.path.insert(0, gptlab_src)
+    from common import load_gptlab_nano
+    import gpt_lab.model.layers as layers_mod
+    from core_eval import CoreEvaluator
+
+    torch.manual_seed(0)
+    adapter, tok, info = load_gptlab_nano(torch.device("cpu"), dtype=torch.float32,
+                                           seed=0, n_layers=2, n_kv_heads=2)
+    adapter.max_seq_len = 258  # laptop context limit
+    model = adapter.model
+    # laptop limits respected by the tiny config
+    assert info["arch"]["n_layers"] <= 2 and info["arch"]["n_heads"] <= 2
+
+    # capture the functions the packed path patches, to verify restoration
+    orig_apply_rope = layers_mod.apply_rope
+    orig_fa = [b.attention.flash_attn.flash_attn_func for b in model.blocks]
+
+    ev_ref = CoreEvaluator(bundle_dir, cache_dir=str(tmp_path / "c1"), strategy="reference",
+                           task_labels={"mc_task"})
+    r_ref = ev_ref.evaluate(adapter, tok, torch.device("cpu"), max_per_task=3,
+                            tokenizer_fp="bytes")
+    ev_packed = CoreEvaluator(bundle_dir, cache_dir=str(tmp_path / "c2"), strategy="packed",
+                              backend="torch", task_labels={"mc_task"}, max_rows=4)
+    r_packed = ev_packed.evaluate(adapter, tok, torch.device("cpu"), max_per_task=3,
+                                  tokenizer_fp="bytes")
+
+    # packed shared-prefix == ordinary independent sequence evaluation
+    assert abs(r_packed["core/accuracy"] - r_ref["core/accuracy"]) < 1e-9
+    assert abs(r_packed["core/core"] - r_ref["core/core"]) < 1e-9
+    assert r_packed["core/backend"] == "torch"
+    # patched functions restored after the run
+    assert layers_mod.apply_rope is orig_apply_rope
+    assert [b.attention.flash_attn.flash_attn_func for b in model.blocks] == orig_fa
+    # restoration also on exceptions inside the packed forward
+    from core_eval import hopper
+    ex = PreparedExample("multiple_choice",
+                         [[1, 5, 6] + [20], [1, 5, 6] + [21]], [3, 3], [4, 4], gold=0, idx=0)
+    layout = hopper.build_layout([ex])
+    fn = hopper.make_varlen_attention_fn(layout, backend="torch")
+    try:
+        with adapter.attention_override(None, fn, layout):
+            assert layers_mod.apply_rope is not orig_apply_rope  # patched inside
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    assert layers_mod.apply_rope is orig_apply_rope
+    assert [b.attention.flash_attn.flash_attn_func for b in model.blocks] == orig_fa
+
+
 def test_rope_scaling_rejected_when_dynamic():
     from core_eval.hopper import check_rope_scaling
     from types import SimpleNamespace
     assert check_rope_scaling(SimpleNamespace(rope_scaling=None)) is None
-    msg = check_rope_scaling(SimpleNamespace(rope_scaling={"type": "dynamic", "factor": 8}))
-    assert msg and msg.startswith("unsupported")
-    msg2 = check_rope_scaling(SimpleNamespace(rope_scaling={"type": "default"}))
-    assert msg2 and "WARNING" in msg2
+    assert check_rope_scaling(SimpleNamespace(rope_scaling={"type": "default"})) is None
+    # any non-default (length-dependent or unknown) rope scaling is rejected
+    for t in ("dynamic", "longrope", "llama3", "yarn", "linear", "some-future-type"):
+        msg = check_rope_scaling(SimpleNamespace(rope_scaling={"type": t, "factor": 8}))
+        assert msg and msg.startswith("unsupported"), t
 
 
 if __name__ == "__main__":

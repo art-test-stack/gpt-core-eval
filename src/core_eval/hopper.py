@@ -655,12 +655,13 @@ def check_rope_scaling(model_config):
     if not rope:
         return None
     rtype = rope.get("type") if isinstance(rope, dict) else getattr(rope, "type", None)
-    if rtype in ("dynamic", "longrope", "llama3", "yarn"):
+    # length-dependent or unknown RoPE scaling would diverge from stock
+    # per-option rows (positions are branch-local in the packed path) — reject
+    if rtype not in (None, "default"):
         return (f"unsupported rope_scaling type {rtype!r} for the packed shared-prefix path: "
-                "length-dependent RoPE scaling is rejected (fallback required); positions are "
-                "branch-local and must match stock per-option rows")
-    return f"WARNING: rope_scaling={rope} is set; shared-prefix states across differently " \
-           f"sized forwards may not match stock"
+                "length-dependent or non-default RoPE scaling is rejected (fallback required); "
+                "positions are branch-local and must match stock per-option rows")
+    return None
 
 
 def score_packed(adapter, prepared_batch, layout, pad_token_id, device, backend="torch",
@@ -668,10 +669,11 @@ def score_packed(adapter, prepared_batch, layout, pad_token_id, device, backend=
     """Forward the packed unique tokens once through the model, score all options.
 
     Model-agnostic: the packed attention is installed through the adapter's
-    ``attention_override(layer_params, attention_fn)`` context-manager
+    ``attention_override(layer_params, attention_fn, layout)`` context-manager
     capability (HFAdapter implements it; repo-specific adapters live under
     benchmarks/), and per-layer window/softcap/scale come from the adapter's
-    ``layer_attention_params()``. Uses the adapter's selected-position head
+    ``layer_attention_params()`` (HF's native module scaling takes precedence
+    over the inferred scale). Uses the adapter's selected-position head
     projection on the packed forward: one trunk forward + one selected
     projection. With strict=True a backend that cannot dispatch raises
     RuntimeError before the forward (no silent fallback); every backend entry
@@ -722,7 +724,7 @@ def score_packed(adapter, prepared_batch, layout, pad_token_id, device, backend=
     position_ids = torch.tensor([layout.positions], dtype=torch.long, device=device)
 
     try:
-        with adapter.attention_override(layer_params, varlen_fn), torch.inference_mode():
+        with adapter.attention_override(layer_params, varlen_fn, layout), torch.inference_mode():
             # selected positions: all predictors in the score map
             flat, span_of = [], {}
             for qi, opts in layout.score_map:

@@ -47,7 +47,6 @@ from core_eval.hopper import (build_layout, hopper_capabilities,
                               score_packed, check_rope_scaling, resolve_backend,
                               classify_fallback)
 from prefix_prefill import prefix_prefill_score_hf  # benchmark-only comparator
-from gptlab_packed import score_packed_gptlab
 from core_eval.strategies import score_batch_batched
 from step2_batching import compare_details
 
@@ -215,11 +214,11 @@ def run_packed(model_kind, adapter, prepared_list, pad, device, token_budget, ba
             layout = build_layout(batch)
             forwarded_tokens += layout.width
             try:
-                if model_kind == "hf":
-                    results = score_packed(adapter, batch, layout, pad, device, backend=backend)
-                else:
-                    results = score_packed_gptlab(adapter, batch, layout, pad, device,
-                                                   backend=backend)
+                # one generic scorer for both model families: the adapter's
+                # attention_override/project_logits_with_positions capabilities
+                # carry the model-specific wiring (HFAdapter in src/, the
+                # benchmark-side GPTLabAdapter under benchmarks/)
+                results = score_packed(adapter, batch, layout, pad, device, backend=backend)
             except RuntimeError as e:
                 rec = {"backend": backend, "status": "runtime_fallback", "reason": str(e)}
                 return None, forwarded_tokens, 0, len(batches), rec
@@ -335,7 +334,9 @@ def main():
               ("ran" if cand_details else f"fallback ({entry['classification']})"), flush=True)
 
     # ARM 1: ordinary batched FA3/FA4 over each question's padded option rows
-    for backend in ("fa3", "fa4"):
+    # (HF models only — the batched stock kernels are wired through the HF
+    # attention registry; gpt-lab models use the packed arms instead)
+    for backend in ("fa3", "fa4") if model_kind == "hf" else ():
         cand_details = []
         fwd_rows = padded_tokens = 0
         rec = None
@@ -380,12 +381,8 @@ def main():
     others = [p for p in prepared if p is not target][:2]
     mixed = build_layout([target] + others)
     with torch.inference_mode():
-        if model_kind == "hf":
-            r_alone = score_packed(adapter, [target], alone, pad, device)[0]
-            r_mixed = score_packed(adapter, [target] + others, mixed, pad, device)[0]
-        else:
-            r_alone = score_packed_gptlab(adapter, [target], alone, pad, device)[0]
-            r_mixed = score_packed_gptlab(adapter, [target] + others, mixed, pad, device)[0]
+        r_alone = score_packed(adapter, [target], alone, pad, device)[0]
+        r_mixed = score_packed(adapter, [target] + others, mixed, pad, device)[0]
     iso = {"alone_mean_nll": r_alone["mean_nll"], "mixed_mean_nll": r_mixed["mean_nll"],
            "bitwise_equal": all(a == b for a, b in zip(r_alone["mean_nll"], r_mixed["mean_nll"])),
            "winner_equal": r_alone["winner"] == r_mixed["winner"]}

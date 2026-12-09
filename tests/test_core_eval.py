@@ -413,7 +413,7 @@ def test_packed_oracle_matches_independent_causal_sequences():
     q2 = PreparedExample("multiple_choice",
                          [prompt2 + [30, 31], prompt2 + [32]],
                          [3, 3], [5, 4], gold=0, idx=1)
-    q3 = PreparedExample("language_modeling", [[40, 41, 42, 43]], [0], [4], gold=0, idx=2)
+    q3 = PreparedExample("language_modeling", [[40, 41, 42, 43]], [1], [4], gold=0, idx=2)
     prepared = [q1, q2, q3]
     layout = build_layout(prepared)
     torch.manual_seed(0)

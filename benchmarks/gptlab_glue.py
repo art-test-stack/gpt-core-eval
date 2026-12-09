@@ -12,6 +12,8 @@ Pinned references (recorded with every result):
   - TRL PR #7328 (gathered varlen FA3 / tree attention)
 """
 
+from contextlib import contextmanager
+
 import torch
 
 
@@ -19,6 +21,52 @@ def _nan_last(losses):
     losses = losses.clone()
     losses[:, -1] = float("nan")
     return losses
+
+
+def install_gptlab_varlen(model, layout, varlen_fn):
+    """Patch a GPT-Lab DenseTransformer for ONE packed forward; returns a
+    restore() callable (also used on exceptions by attention_override).
+
+    Two patches, both reverted by restore():
+      - every block's ``attention.flash_attn.flash_attn_func`` is replaced by a
+        wrapper around the packed varlen attention fn. GPT-Lab passes Q/K/V as
+        (B, T, H, D) natively and expects (B, T, H, D) back — no transpose.
+        Native per-layer window_size / softmax_scale kwargs are forwarded;
+        Q/K normalization happens in the layer BEFORE this call and is
+        untouched.
+      - ``gpt_lab.model.layers.apply_rope`` is wrapped so RoPE uses the layout's
+        logical branch-local positions instead of packed offsets.
+    """
+    import gpt_lab.model.layers as layers_mod
+
+    pos = torch.as_tensor(layout.positions, dtype=torch.long,
+                          device=next(model.parameters()).device)
+
+    orig_apply_rope = layers_mod.apply_rope
+
+    def apply_rope_positions(x, rope_cache, pairwise_split=True):
+        return orig_apply_rope(x, rope_cache[pos], pairwise_split)
+
+    def flash_attn_packed(q, k, v, **kwargs):
+        # (B, T, H, D) in, (B, T, H, D) out — the packed varlen fn's native layout
+        return varlen_fn(q, k, v,
+                         window_size=kwargs.get("window_size"),
+                         softmax_scale=kwargs.get("softmax_scale"),
+                         n_kv_heads=k.size(-2))
+
+    layers_mod.apply_rope = apply_rope_positions
+    originals = []
+    for block in model.blocks:
+        attn = block.attention
+        originals.append((attn, attn.flash_attn.flash_attn_func))
+        attn.flash_attn.flash_attn_func = flash_attn_packed
+
+    def restore():
+        layers_mod.apply_rope = orig_apply_rope
+        for attn, orig in originals:
+            attn.flash_attn.flash_attn_func = orig
+
+    return restore
 
 
 class GPTLabAdapter:
@@ -119,3 +167,34 @@ class GPTLabAdapter:
         return {"weight": lm_head.weight, "bias": getattr(lm_head, "bias", None),
                 "vocab_size": int(vocab) if vocab is not None else None,
                 "softcap": float(softcap) if softcap is not None else None}
+
+    # ------------------------------------------------------------------
+    # Packed shared-prefix capabilities: this makes the benchmark-side adapter
+    # usable through CoreEvaluator(strategy="packed", backend=...) — the single
+    # generic scorer in core_eval.hopper, no separate pipeline.
+    # ------------------------------------------------------------------
+
+    def layer_attention_params(self):
+        """Per-layer windows are passed by GPT-Lab itself (model.window_sizes ->
+        the flash_attn_func call kwargs), so no inferred per-layer params are
+        needed here; attention scaling stays the native FA default."""
+        return None
+
+    @contextmanager
+    def attention_override(self, layer_params, attention_fn, layout=None):
+        """Install the packed varlen attention + branch-local RoPE for one
+        packed forward; restores every patched function afterwards (also on
+        exceptions)."""
+        if layout is None:
+            raise ValueError("GPTLabAdapter.attention_override needs the packed layout "
+                             "(branch-local RoPE positions)")
+        restore = install_gptlab_varlen(self.model, layout, attention_fn)
+        try:
+            yield
+        finally:
+            restore()
+
+    def project_logits_with_positions(self, input_ids, position_ids, flat_positions):
+        """Selected-position logits (N, V); RoPE positions come from the
+        patched apply_rope (layout positions), so position_ids is unused here."""
+        return self.project_logits(input_ids, flat_positions)

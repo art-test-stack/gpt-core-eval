@@ -137,7 +137,10 @@ class HFAdapter:
     def layer_attention_params(self):
         """Per-layer attention params for the packed forward, from the HF
         config (duck-typed): [{"window": (left, right) | None, "softcap": float
-        | None, "scale": float}]. window None or (-1, -1) = full causal."""
+        | None, "scale": float}]. window None or (-1, -1) = full causal.
+        NOTE: "scale" here is INFERRED (1/sqrt(head_dim)) and used only as a
+        fallback — the layer module's native ``scaling`` argument takes
+        precedence in attention_override."""
         cfg = self.model.config
         n = getattr(cfg, "num_hidden_layers", 0)
         d_head = getattr(cfg, "head_dim", None)
@@ -158,11 +161,13 @@ class HFAdapter:
         return params
 
     @contextmanager
-    def attention_override(self, layer_params, attention_fn):
+    def attention_override(self, layer_params, attention_fn, layout=None):
         """Swap every decoder layer's attention math for ``attention_fn`` (a
         callable q,k,v in (1, T, H, D) -> (1, T, H, D), receiving per-layer
         window_size/softcap/softmax_scale) for the duration of the packed
-        forward; restores the original implementation afterwards.
+        forward; restores the original implementation afterwards. ``layout`` is
+        passed through for non-HF adapters that need branch-local positions
+        (HF gets them via position_ids, so it ignores it).
 
         Uses the attention-function registry of the already-loaded
         transformers package (looked up in sys.modules, never imported here),
@@ -170,6 +175,14 @@ class HFAdapter:
         HF-provided attention_mask is ignored on purpose: the packed layout
         applies its own per-segment causal/window masks in branch-local
         positions, which a packed-sequence mask cannot express.
+
+        Native semantics are preserved because only the attention INTERFACE is
+        swapped: q/k projections, Q/K normalization (applied inside the layer
+        module before the interface call), RoPE (applied in the module from
+        position_ids — branch-local in the packed forward) and the module's
+        native ``scaling`` all stay in the model's own code. The native
+        ``scaling`` argument takes precedence over any inferred per-layer scale
+        (layer_params["scale"] is only a fallback when the module passes none).
         """
         modeling_utils = sys.modules.get("transformers.modeling_utils")
         if modeling_utils is None:
@@ -195,7 +208,9 @@ class HFAdapter:
                 q_, k_, v_,
                 window_size=params.get("window"),
                 softcap=params.get("softcap"),
-                softmax_scale=params.get("scale") or scaling,
+                # NATIVE module scaling wins; the inferred per-layer scale is
+                # only a fallback (it must never override the model's own value)
+                softmax_scale=scaling if scaling is not None else params.get("scale"),
                 n_kv_heads=k_.size(2),
             )  # (1, S, H, D)
             return out, None  # interface returns (B, S, H, D); the layer reshapes

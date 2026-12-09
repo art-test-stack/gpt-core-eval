@@ -4,11 +4,17 @@ For questions whose cropped option rows share a prompt, the prompt K/V is
 computed once and reused by every answer branch (branch-local RoPE positions,
 per-segment causal/window masks). Backends (BACKENDS): torch (portable exact
 oracle), fa3_varlen / fa4_varlen (gathered varlen stock FA3/FA4, Hopper), and
-shared_prefix_fa3 (dedicated packed shared-prefix kernel from
-kernels/shared_prefix_attn/: unique paged K/V + a per-branch page table, no
-gather; layout metadata built ONCE per batch by build_page_layout). The
-KV-cache prefix-prefill comparator lives under benchmarks/
-(benchmarks/prefix_prefill.py), not here.
+the PAGED comparators paged_fa3_stock (stock flash_attn_with_kvcache) and
+shared_prefix_fa3 (dedicated kernel from kernels/shared_prefix_attn/: unique
+paged K/V + per-branch page table; layout built ONCE per batch by
+build_page_layout). The paged implementations are FROZEN EXPERIMENTAL
+COMPARATORS: their source stays, their launchers are not extended, and no GPU
+qualification is claimed for them. The primary research direction is DIRECT
+CONTIGUOUS packed shared-prefix attention over the plain SharedPrefixLayout
+(unique packed q/k/v in (1, T, H, D) + segment spans — no page tables, no
+gathered K/V in that interface); varlen_attention_torch is its mathematical
+contract (see its docstring). The KV-cache prefix-prefill comparator lives
+under benchmarks/ (benchmarks/prefix_prefill.py), not here.
 Every backend entry is recorded in DISPATCH_LOG; resolve_backend probes kernel
 entries without claiming a model dispatch.
 """
@@ -294,12 +300,21 @@ def _apply_softcap(scores, softcap):
 
 def varlen_attention_torch(q, k, v, layout, window_size=None, n_kv_heads=None, softcap=None,
                            softmax_scale=None):
-    """Portable oracle: per-segment causal SDPA over the gathered root-to-branch K/V.
+    """Portable oracle — the MATHEMATICAL CONTRACT for direct contiguous packed
+    shared-prefix attention.
 
-    q, k, v: (1, T, H, D) packed. Returns (1, T, H, D).
-    GQA: n_kv_heads < H -> repeat_interleave kv heads.
-    softcap: native logits softcap applied before softmax (per-layer scale is
-    the caller's `softmax_scale`); window in branch-local positions.
+    q, k, v: (1, T, H, D) packed UNIQUE tokens (one contiguous buffer; the only
+    layout metadata used is the segment spans/paths, never page tables or a
+    pre-gathered K/V). Returns (1, T, H, D).
+
+    Contract: for every segment, each query attends exactly to its own causal
+    history plus the shared prompt prefix (its path), in branch-local logical
+    positions — never to sibling branches or other questions. The prompt
+    segment itself is purely causal. MHA/GQA (n_kv_heads < H ->
+    repeat_interleave kv heads), native softmax_scale, native logits softcap
+    (applied to scores before softmax), and sliding left window in branch-local
+    positions are preserved. Verified against independent causal sequences in
+    tests/test_core_eval.py (test_packed_oracle_matches_independent_causal_sequences).
     """
     _record_entry("torch")
     H, D = q.shape[2], q.shape[3]

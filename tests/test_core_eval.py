@@ -395,6 +395,97 @@ def test_hopper_sibling_perturbation_isolated():
             assert torch.equal(a, b), f"segment {seg.seg_id} changed though not perturbed"
 
 
+def test_packed_oracle_matches_independent_causal_sequences():
+    """Mathematical contract of DIRECT CONTIGUOUS packed shared-prefix attention
+    (the torch oracle over SharedPrefixLayout): for every segment, each query
+    attends exactly to its own causal history plus the shared prompt — never to
+    sibling branches or other questions — with branch-local positions, GQA,
+    native scale, softcap and sliding window preserved. Outputs are checked
+    against independent causal attention over each segment's logical sequence
+    (built from the original example rows, not from layout.kv_index)."""
+    import math
+    from core_eval.hopper import build_layout, varlen_attention_torch
+    prompt1 = [1, 5, 6, 7, 8]
+    q1 = PreparedExample("multiple_choice",
+                         [prompt1 + [20], prompt1 + [21, 22], prompt1 + [23, 24, 25], prompt1 + [26]],
+                         [5, 5, 5, 5], [6, 7, 8, 6], gold=1, idx=0)
+    prompt2 = [2, 9, 9]
+    q2 = PreparedExample("multiple_choice",
+                         [prompt2 + [30, 31], prompt2 + [32]],
+                         [3, 3], [5, 4], gold=0, idx=1)
+    q3 = PreparedExample("language_modeling", [[40, 41, 42, 43]], [0], [4], gold=0, idx=2)
+    prepared = [q1, q2, q3]
+    layout = build_layout(prepared)
+    torch.manual_seed(0)
+    T, H, Hk, D = layout.width, 4, 2, 8
+    qq = torch.randn(1, T, H, D)
+    kk = torch.randn(1, T, Hk, D)
+    vv = torch.randn(1, T, Hk, D)
+
+    def ref_causal(qs, ks, vs, scale, softcap, left):
+        """Independent reference: standard bottom-right causal (+left window)
+        attention over the FULL logical sequence, manual einsum path."""
+        if ks.shape[1] != qs.shape[1]:  # GQA expand
+            rep = qs.shape[1] // ks.shape[1]
+            ks = ks.repeat_interleave(rep, dim=1)
+            vs = vs.repeat_interleave(rep, dim=1)
+        L, Lk = qs.shape[0], ks.shape[0]
+        scores = torch.einsum("qhd,khd->hqk", qs.float(), ks.float()) * scale
+        if softcap:
+            scores = softcap * torch.tanh(scores / softcap)
+        n = torch.arange(Lk)
+        qabs = (Lk - L) + torch.arange(L)  # absolute position of each query
+        allowed = n.unsqueeze(0) <= qabs.unsqueeze(1)
+        if left is not None and left >= 0:
+            allowed &= (qabs.unsqueeze(1) - n.unsqueeze(0) <= left)
+        scores = scores.masked_fill(~allowed, float("-inf"))
+        attn = scores.softmax(-1)
+        return torch.einsum("hqk,khd->qhd", attn, vs.float())
+
+    for scale, softcap, window in ((1.0 / math.sqrt(D), None, None),
+                                   (0.5, 30.0, None),
+                                   (1.0 / math.sqrt(D), 15.0, (2, 0))):
+        out = varlen_attention_torch(qq, kk, vv, layout, window_size=window,
+                                     n_kv_heads=Hk, softcap=softcap, softmax_scale=scale)
+        left = window[0] if window else -1
+        for seg in layout.segments:
+            # logical sequence of this segment, built from the ORIGINAL rows
+            if seg.kind == "row":
+                logical = list(range(seg.start, seg.start + seg.length))
+                q_rows = slice(0, seg.length)
+            else:
+                prompt_seg = next(s for s in layout.segments
+                                  if s.question == seg.question and s.kind == "prompt")
+                prefix = prompt_seg.length
+                if seg.kind == "prompt":
+                    logical = list(range(seg.start, seg.start + seg.length))
+                    q_rows = slice(0, seg.length)
+                else:  # branch: full original row = shared prompt + own suffix
+                    logical = (list(range(prompt_seg.start, prompt_seg.start + prefix))
+                               + list(range(seg.start, seg.start + seg.length)))
+                    q_rows = slice(prefix, prefix + seg.length)
+            ref = ref_causal(qq[0][logical], kk[0][logical], vv[0][logical],
+                             scale, softcap, left)
+            got = out[0, seg.start:seg.start + seg.length]
+            assert torch.allclose(got.float(), ref[q_rows], atol=1e-5, rtol=1e-4), \
+                (seg.seg_id, seg.kind, seg.option, scale, softcap, window)
+
+    # cross-question isolation at the attention level: perturbing question 2's
+    # packed tokens must not change question 1's (or the LM row's) outputs
+    out = varlen_attention_torch(qq, kk, vv, layout)
+    qq2, kk2, vv2 = qq.clone(), kk.clone(), vv.clone()
+    for s in layout.segments:
+        if s.question == 1:
+            qq2[0, s.start] += 10.0
+            kk2[0, s.start] += 10.0
+            vv2[0, s.start] += 10.0
+    out2 = varlen_attention_torch(qq2, kk2, vv2, layout)
+    for seg in layout.segments:
+        if seg.question != 1:
+            assert torch.equal(out[0, seg.start:seg.start + seg.length],
+                               out2[0, seg.start:seg.start + seg.length]), seg.seg_id
+
+
 def test_fused_candidate_logits_matches_native_projection():
     from core_eval import scoring
     torch.manual_seed(2)

@@ -120,13 +120,13 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | Task | Required predecessors | Exclusive implementation ownership | Initial status |
 |---|---|---|---|
 | P0 | — | None: already-clean baseline | done |
-| P1 | P0 | Coordinator: contracts in TODO, minimal package metadata/exports | ready |
-| K0-FA3 | P0 | Read-only upstream FA3 inspection | ready |
-| K0-FA4 | P0 | Read-only upstream FA4 inspection | ready |
-| K0-METAL | P0 | Read-only upstream Metal/builder inspection | ready |
-| D1 | P1 dataset contract | dataset/build.py, tests/test_dataset.py | pending |
-| L1 | P1 layout contract | layout.py, attention.py (Torch oracle only), tests/test_layout.py | pending |
-| A1 | P1 model contract | model.py, benchmarks/gptlab.py, tests/test_model.py | pending |
+| P1 | P0 | Coordinator: contracts in TODO, minimal package metadata/exports | done (C1–C7 frozen in §14) |
+| K0-FA3 | P0 | Read-only upstream FA3 inspection | in_progress (agent k0-fa3) |
+| K0-FA4 | P0 | Read-only upstream FA4 inspection | in_progress (agent k0-fa4) |
+| K0-METAL | P0 | Read-only upstream Metal/builder inspection | in_progress (agent k0-metal) |
+| D1 | P1 dataset contract (C1) | dataset/build.py, tests/test_dataset.py | in_progress (worker d1, rewrite/d1) |
+| L1 | P1 layout contract (C2/C3) | src/core_eval/layout.py, src/core_eval/attention.py (Torch oracle only), tests/test_layout.py | in_progress (worker l1, rewrite/l1) |
+| A1 | P1 model contract (C4) | src/core_eval/model.py, benchmarks/gptlab.py, tests/test_model.py | in_progress (worker a1, rewrite/a1) |
 | S1 | P1 scoring contract | scoring.py, tests/test_scoring.py | pending |
 | D2 | P1 data contract | data.py, rust/, tests/test_data.py | pending |
 | D3 | D1, D2 | data.py + dataset compatibility/integration tests by explicit handoff | pending |
@@ -169,6 +169,8 @@ Dependencies mean reviewed merged code, except read-only/design tasks. K0 is the
 | Attention op | Q `(T,Hq,D)`, K/V `(T,Hkv,D)` or one equivalent fixed batch-axis convention, branch span/position tensors, per-layer scale/window/softcap; shape/dtype/device rules; output same query ordering; no page/gather API in dedicated operation | L1, K1–K4, K5 |
 | Scoring | Unique predictor states, mapping to target IDs/spans, exact per-token NLL and/or LM argmax, single-token rank-only result with explicit kind; one reduction to decisions | S1, S2, E1/E2 |
 | Public evaluator | Dataset/config + tokenizer/model adapter/device; cap, row/token limits, strategy/backend/strict settings; standard CORE/per-task aggregate and opt-in audit; actual dispatch evidence | E1/E2, B0 |
+
+**Status: all seven contracts are frozen as decision records C1–C7 in §14 (P1 commit on master). They are ready and unblock the listed tasks; deferred micro-choices are listed in the same record.**
 
 Prefer ordinary functions/dataclasses or typed tensors over registries/protocol hierarchies. Decide whether an explicit adapter capability is required by real native models; do not make a generic framework for hypothetical architectures. Worker tests can use agreed tiny fixtures and directly import their owned modules until package exports are integrated. Do not introduce placeholder modules solely to let imports succeed. A minimal package metadata PR may remove stale legacy package-data entries and select approved dependencies; workers request dependency changes instead of editing `pyproject.toml` independently. No implementation parity requirement to old master. Record approved signatures, choices, dependency versions and their commit SHA; mark each contract ready. Start ready independent tasks without waiting for all kernel design decisions.
 
@@ -485,18 +487,41 @@ Coordinator: keep one live handoff record per assigned task (not another orchest
 
 ### Approved contract/decision records (coordinator fills)
 
-- Contract / task ID:
-- Decision, exact agreed signature/schema and constraints:
-- Alternatives considered only if unresolved at checkpoint:
-- User approval or already-settled requirement:
-- Commit SHA and affected workers:
+- Contract / task ID: P1 / C1 — Rendered row (tokenizer-independent dataset artifact)
+- Decision, exact agreed signature/schema and constraints: one HF Datasets row per example, configs `cap16`, `cap500`, `full`. Columns: `task` (str), `question_id` (str, `"{task}/{source_index}"`, assigned before shuffle/cap), `source_index` (int), `type` (`"mc"|"schema"|"lm"`), `prompt` (str, fully rendered incl. few-shot demos), `choices` (Sequence[str], mc/schema, original order), `gold` (int, mc/schema), `full` (str, lm continuation), `demo_ids` (Sequence[str]), `delimiter` (str). Per-config `manifest.json`: `schema_version`, source repo + revision + content hash, `cap`, `tasks` ([{`task`,`type`,`N_t`,`random_baseline`}]), per-file sha256, HF datasets fingerprint (content fingerprint, distinct from Hub commit SHA). Transport: Parquet + manifest, consumable via `datasets` / `snapshot_download(repo_type="dataset", revision=...)`.
+- User approval or already-settled requirement: settled by TODO §1.4 and §6 D1; frozen by coordinator per session goal revision 1 ("start P1 immediately").
+- Commit SHA and affected workers: P1 commit on master (see git log); D1, D2, R1.
+
+- Contract / task ID: P1 / C2 — Prepared records (tokenized runtime format)
+- Decision: one binary format `corebin` v1 (magic + version header; flat int32 `token_ids`; int64 `row_offsets` of length n_rows+1; per row: string-table index for `question_id`/`task`, int32 `score_start`/`score_end` = scored token span within the row, predictor of token i is i-1 and `score_start >= 1` is enforced, int32 `gold`, uint8 `cropped`). Python reader `core_eval.data.read_prepared`; Rust reader in `rust/` reading the same bytes. Prepared-cache filename embeds fingerprint = sha256(dataset content hash + config + revision + tokenizer identity + context/crop policy + format version); cache lookup happens before any parsing/tokenization.
+- Commit SHA / affected workers: P1 commit; D2, L1.
+
+- Contract / task ID: P1 / C3 — Layout
+- Decision: `src/core_eval/layout.py` exposes `plan_ordinary(rows, max_rows, max_tokens)` and `pack_shared_prefix(rows, ...) -> PackedBatch` with fields `input_ids` (int32, 1D contiguous unique tokens), `positions` (int32, branch-local logical positions), `segments` (int32 `(R,3)` = [start, end, prefix_len)), `score_map` (per row packed (predictor, target) positions), `row_meta`. Limits: <=4 rows per forward including expanded options, logical context <=258, packed physical width bounded and recorded separately from logical context.
+- Commit SHA / affected workers: P1 commit; L1, A1, K1–K4.
+
+- Contract / task ID: P1 / C4 — Model adapter
+- Decision: `src/core_eval/model.py` `ModelAdapter` wraps an already-in-memory model + tokenizer: one native trunk forward per batch returning selected-position hidden states, native selected-head projection, attention call substitutable with guaranteed restoration on normal and exceptional exit; declared capability flags (native scale, softcap, sliding window, GQA, head bias/dtype/softcap semantics). GPT-Lab glue lives only in `benchmarks/gptlab.py`.
+- Commit SHA / affected workers: P1 commit; A1, S1, E1/E2.
+
+- Contract / task ID: P1 / C5 — Attention op
+- Decision: `src/core_eval/attention.py` `shared_prefix_attn(q, k, v, *, segments, positions, scale, softcap=None, window=None)`; `q` `(T,Hq,D)`, `k`/`v` `(T,Hkv,D)` on the single contiguous T axis (no batch dim, no page/gather API); visibility = same root-to-branch path (shared prefix segment + own segment) plus logical causal/window condition on `positions`; output `(T,Hq,D)` in query order. Torch oracle (L1) may gather K/V or use a dense mask in tests only; that never enters the dedicated kernel contract.
+- Commit SHA / affected workers: P1 commit; L1, K1–K4, K5.
+
+- Contract / task ID: P1 / C6 — Scoring
+- Decision: `src/core_eval/scoring.py` `candidate_logits(hidden, weight, bias=None, rows=None)` (rank-only candidate weight rows), `exact_lse(hidden, head)` = one full-vocab LSE per unique predictor state, `token_nll` exact conditional NLL, `lm_argmax`; reduction to decisions: mc/schema winner = lowest mean conditional NLL over actual scored tokens, first option wins an exact tie; lm = greedy argmax. Result kinds explicitly labeled `nll` vs `ranking_proxy`.
+- Commit SHA / affected workers: P1 commit; S1, S2, E1/E2.
+
+- Contract / task ID: P1 / C7 — Public evaluator
+- Decision: `src/core_eval/evaluator.py` `evaluate(model, tokenizer, dataset, *, device, cap=None, max_rows=4, max_context=258, strategy="ordinary"|"packed", attention_backend="torch", scoring="exact", strict=True, audit=False, rank_id=0, world_size=1) -> EvalResult`; `EvalResult` = `core`, `per_task` ({`a_t`,`b_t`,`c_t`,`n_evaluated`}), execution counts (forwards, rows, crops/skips), optional audit records kept separate from the timed path.
+- Commit SHA / affected workers: P1 commit; E1/E2, B0.
+
+- Deferred micro-choices (decide only when the dependent task needs them; not blocking): exact Parquet column serialization details (D1, within C1); Rust crate name and build tool with coordinator-approved deps (D2, within C2); HF kernels project arrangement noarch vs compiled (K5); rank sidecar schema details (R1).
 
 ### Task handoff and review records (coordinator fills)
 
-- ID / owner / worktree / branch / base SHA:
-- Owned paths / prerequisite SHAs / status / PR:
-- Implementation and scope verification:
-- Tests/commands actually executed and outcomes:
-- Net LOC / complete diff review / independent reviewer:
-- Pending hardware/build/rights checks / blockers / deviations:
-- Review decision / merge SHA / released paths / next ready tasks:
+- ID / owner / worktree / branch / base SHA: K0-FA3, K0-FA4, K0-METAL — read-only child agents `k0-fa3`, `k0-fa4`, `k0-metal` (no repo writes, no worktree), base = P1 commit on master; status `in_progress`; deliverable = concise source-based feasibility note returned to coordinator (not a PR, not a tracked file).
+- ID / owner / worktree / branch / base SHA: D1 — implementation worker `d1`, worktree `~/.vibe/worktrees/gpt-core-eval-4d0a4dff1f76/rewrite-d1`, branch `rewrite/d1`, base = P1 commit; owns `dataset/build.py`, `tests/test_dataset.py`; status `in_progress`; PR pending review.
+- ID / owner / worktree / branch / base SHA: L1 — implementation worker `l1`, worktree `.../rewrite-l1`, branch `rewrite/l1`, base = P1 commit; owns `src/core_eval/layout.py`, `src/core_eval/attention.py`, `tests/test_layout.py`; status `in_progress`.
+- ID / owner / worktree / branch / base SHA: A1 — implementation worker `a1`, worktree `.../rewrite-a1`, branch `rewrite/a1`, base = P1 commit; owns `src/core_eval/model.py`, `benchmarks/gptlab.py`, `tests/test_model.py`; status `in_progress`.
+- Implementation and scope verification / tests / LOC / review decision: to be filled at each PR review.

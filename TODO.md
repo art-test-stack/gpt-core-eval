@@ -1,101 +1,502 @@
-# CORE Eval rewrite — task registry
+# CORE Eval — greenfield implementation and parallel work plan
 
-Status vocabulary: `pending`, `ready`, `in_progress`, `blocked`, `review`, `merged`. Coordinator is the sole editor of this file. For each task record owner, worktree, branch, exact base SHA, PR, status, evidence and blockers. A worker may not claim another task or edit files owned by another worker. Dependencies refer to reviewed and merged implementations, not agent reports. Read-only inspection may proceed earlier.
+**This file is the source of truth for scope, work assignment, dependencies and acceptance.** Read `AGENTS.md` first. The coordinator maintains this file; implementation workers receive an assigned task and the relevant sections. This plan specifies a new implementation, not a migration or a compatibility exercise.
 
-## Objective and invariants
+## 0. Starting point — already settled
 
-Standalone fast, numerically faithful CORE evaluation of in-memory causal LMs. The central experiment is one contiguous packed transformer forward: shared prompt states computed once at every layer, unique Q/K/V consumed directly by branch-aware attention, each suffix sees its prompt and its own causal history only. Reuse native FA3/FA4/Metal algorithms and APIs rather than reimplementing MMA/softmax. MPS is qualified independently of Hopper. Native RoPE, Q/K normalization, scale, softcap, sliding windows, MHA/GQA, variable lengths and precision must be preserved; unsupported semantics must be rejected explicitly.
+- **P0 is DONE.** The user cleaned master. Verified starting commit: `c68b346bab468211770afdf2d5c1011c1d19c06a`. At that point master contains only `.gitignore`, `.python-version`, `AGENTS.md`, `LICENSE`, `README.md`, `TODO.md`, and `pyproject.toml`. There is no functional package to preserve.
+- Build the package from scratch in new focused PRs targeting clean master and its subsequent approved greenfield commits. Do not clean master again, archive it again, recreate deleted files to maintain compatibility, migrate old APIs, or merge PR #1. Do not interpret 'stock parity' as parity with the deleted package.
+- PR #1 (`fix/review`, last reviewed `f39ae10cee3303163fd10cc051d92cc0d6be0302`), old master `1fe2481c06c0a6095c17d7142aeab9ef12785185`, and GPT-Lab PR #63 are optional read-only research references. Look at a particular useful fragment if needed; never port a whole legacy module by default. Some of those implementations are incorrect or unqualified. Do not make a legacy audit a prerequisite.
+- Ground correctness in the pinned original CORE evaluator (nanochat), the actual native model forward, and the actual upstream kernel APIs. Record exact revisions in the task evidence. GPT-Lab native reference: `art-test-stack/gpt-lab@3a2b132a442c0896edd6c2f976c3ca43e885bf5c`, unless a later revision is explicitly selected. This is a benchmark consumer, not a runtime dependency.
 
-Separate three workflows: runtime package, standalone HF kernel build/export, standalone tokenizer-independent HF dataset rendering. Keep benchmarks small: one common runner (`benchmarks/run.py`), GPT-Lab glue (`benchmarks/gptlab.py`), and a reference helper only if needed. No numbered benchmark scripts, no tracked local results. Keep legacy research in archival refs; recover experimental comparators selectively for actual qualification, never silently delete the research objective.
+## 1. Product and research requirements
 
-Existing references observed at planning time (verify latest refs before cleanup): master `1fe2481c06c0a6095c17d7142aeab9ef12785185`; PR #1 `fix/review` at `f39ae10cee3303163fd10cc051d92cc0d6be0302`; GPT-Lab native source reference `3a2b132a442c0896edd6c2f976c3ca43e885bf5c`; original GPT-Lab PR #63 paged prototype. Read the actual pinned sources, not only old agent reports. No force-push or history rewrite.
+### 1.1 Product
 
-## Queue and ownership
+A small standalone evaluator for CORE on an already-in-memory causal LM, suitable for pausing and resuming pretraining. Primary consumer: GPT-Lab. Other supported native causal models (initially HF-style causal LMs) must use the same evaluator. Do not load a new model inside evaluation; do not require a separate generation server, training framework, or GPT-Lab import in `src/`. Preserve the model's training/eval state and any temporarily patched functions even on exceptions.
 
-| ID | Depends on | Exclusive implementation ownership | Status |
+A single public evaluation interface accepts a model adapter, tokenizer, dataset artifact/config, device, sampling budget, batch limits and explicitly selected attention/scoring mode. It returns standard CORE and per-task results. Exact public signatures belong to P1; do not invent incompatible interfaces independently. Keep optional audit details separate from the timed hot path.
+
+### 1.2 Core algorithm — the primary research objective
+
+For multiple-choice answers with identical causal prompt tokens, pack the prompt and answer branches in one contiguous sequence. Run one native transformer forward over unique tokens per batch. At each layer compute prompt Q/K/V, normalization, attention, MLP and residual states once; compute branch states once. The only modified connectivity is attention. Other token-wise computations remain native.
+
+Example: `[P, A, B, C]`. P queries see causal P. A queries see P and causal A, B sees P and causal B, etc. Independent questions/rows cannot see each other. Branch-local positions reset after each shared prompt, not after the preceding sibling. Attention outputs must equal independent teacher-forced rows within the agreed numerical contract.
+
+The dedicated attention operation receives **original contiguous unique Q/K/V plus compact branch/position metadata**. Its kernel visits only visible K/V ranges, uses online softmax across them, skips fully masked tiles and masks partial tiles. No expanded branch K/V, per-branch gathered prompt tensor, page-table conversion, boundary-page copying, persistent generation cache, separate prefix-prefill forward or materialized dense attention mask in this dedicated path. Those are different experimental comparators. No assumption of exact alignment at token, page or tile boundaries. Parallelize query tiles where possible; 'sequentially packed' describes logical order, not serial GPU execution of all branches.
+
+Use FA3/FA4/Metal's existing optimized machinery rather than rewriting the matrix multiplications, softmax or memory pipeline. On Hopper reuse WGMMA, TMA where applicable, warp specialization, online softmax and native scheduling. FA4: investigate actual `mask_mod`, `score_mod`, sparse block metadata and supported SM90 execution. MPS: use a genuine Metal kernel, independently evaluate against native MPS SDPA and existing Metal FlashAttention. MPS is NOT a proxy for H100. More GPU architectures may be supported later only when qualified. Keep a portable Torch correctness oracle; it may gather internally for simplicity, but that is not the custom kernel implementation.
+
+### 1.3 Three independent workflows
+
+1. `src/core_eval/`: installed runtime, artifact loading, tokenizer-specific preparation/cache, Rust loading, batching, model forward, scoring, aggregation. No dataset rendering/building or bespoke kernel compilation during runtime or installation.
+2. `dataset/`: one-time tokenizer-independent stock CORE rendering, manifest and (later) embedding ranks. Render once per revision/config, stage HF Datasets-compatible artifacts, publish only when redistribution rights are established.
+3. `kernels/`: standalone HF Kernels projects for shared-prefix attention and output scoring. Compile/build once per supported target/config, qualify locally before publication, pin immutable revisions at runtime. Use official kernel-builder; FA4 noarch/CuTe DSL may have upstream runtime JIT, which must be disclosed and timed separately from warm execution. Do not promise AOT for a DSL that is not AOT.
+
+### 1.4 Numerical and statistical contract
+
+- Preserve stock upstream CORE order, cap semantics, few-shot draws, rendering, tokenizer BOS/delimiter/continuation handling, scoring spans and task random baselines. No answer leakage, changed examples or crop policies disguised as speedup.
+- MC/schema: mean normalized conditional NLL over the actual scored answer tokens; first option wins an exact tie. LM: native greedy vocabulary argmax must match every scored continuation token. Preserve vocabulary trimming, bias, softcap, projection and loss precision. Exact NLL and candidate-only ranking proxy are different quantities.
+- Standard centered task score `c_t = (a_t - b_t)/(1 - b_t)`; standard CORE `mean_t(c_t)`. Correct global numerator/denominator and task aggregation in distributed runs (including uneven or empty rank shards); no averaging rank averages. Record which tasks/examples were actually evaluated.
+- Single-token options sharing the same predictor state can rank via negative candidate logits; the normalization cancels **only** across that state. Exact mode computes one full-vocab LSE per unique predictor state. Arbitrary multi-token/schema states need conditional normalization; LM needs argmax. Do not accidentally execute the full output head just to intercept hidden states, or run the trunk twice for LM. Deduplicate selected predictor positions where safe.
+- Stratified sampling and population-weighted CORE are separate opt-in research features, not replacements for stock CORE. See R1/R2.
+
+## 2. Engineering, resource and evidence rules (apply to every task)
+
+- Prefer the smallest working code for each agreed behavior. Reuse an existing operation or upstream API instead of wrapping/reimplementing it. Add no speculative provider registry, generic compatibility framework, workflow engine, duplicated CLI, abstraction layer or numbered step scripts. Do not make LOC reduction a separate optimization goal; nevertheless inspect new LOC and justify all new paths against the clean target branch. Remove redundant code in the owning task rather than work around it. No placeholder production implementations that merely report support.
+- Before an unresolved design, API, dependency, workflow or testing decision, present one concrete next choice with options, tradeoffs and recommendation; wait for the user as specified in AGENTS.md. Do not ask again for a settled choice. Continue other independent work. Coordinator handles shared decisions once and communicates them to affected workers. Task splitting is allowed; scope expansion is not.
+- Use small deterministic behavioral tests, preferably extend the test module owned by that task family. Do not add a test file for each tiny change, source-presence checks, tests that validate only dispatch strings, or large redundant suites. Test the actual data/outputs. Run relevant checks. Report hardware skips distinctly, never as kernel correctness. Use an independent reviewer for substantial work.
+- Local model limit: at most 2 layers, d_model/depth aspect <=32, <=2 query heads, logical context <=258, <=4 input rows per forward including expanded options. Microbatch and reassemble without changing scores. Enforce actual padded and packed physical widths separately from logical context; choose a legal packed token budget within model position/mask capacity and local memory constraints. Never silently disable a limit for an oversized question. Record crops/skips and denominators. Kernel-only fixtures may exercise required head dimensions independently, but must remain small; no larger local model loads. Larger models, batches or full model benchmarks need separate authorization.
+- No H100 provisioning, remote compute or CUDA execution without explicit user authorization. Local Metal/MPS and CPU verification are allowed. CUDA source preparation, static inspection and build-only verification may be done if the local toolchain exists and within constraints; compilation does not intrinsically require a GPU, execution does. Don't install costly dependencies, provision hardware or publish to the Hub on your own. Serialize MPS performance runs; concurrent agents must not run compute-heavy tests during a timed experiment.
+- Temporary paths: each worktree uses `.tmp/codex/<task-id>/` for disposable scripts, logs, downloads, binaries, environments and intermediates; M2 results `.tmp/codex/benchmarks/m2/`. All ignored, no committed model weights, raw dataset dumps, prepared caches, generated build outputs, local benchmark result summaries or secrets. Commit minimal reproduction commands, source, needed lockfiles and support status. Clean only files you created once no longer needed. Use isolated environments or non-editable dependencies; shared editable installs can point at the wrong worktree. Give each Rust/CUDA build a separate target/cache directory.
+- No unapproved publication, and no dataset redistribution without actual verified rights (presence of a LICENSE file alone is insufficient). Use the user-authorized HF namespace; do not invent a production repo ID as if available. Artifacts remain staged if publication is blocked.
+- Every task handoff must state inspected, implemented, executed and verified separately. Full diff against assigned base and later integration target, changed paths, net LOC, commands and actual outcomes, evidence of parity, pending checks, deviations, blockers. No claims of performance or full completion without supporting evidence.
+
+## 3. Coordinator protocol — parallel work without collisions
+
+### 3.1 Scheduling
+
+P1 is the first implementation prerequisite. Start read-only K0-FA3, K0-FA4 and K0-METAL upstream investigations immediately, in parallel with P1; they do not modify any files. Stock CORE and native model source inspection can inform P1 without waiting for kernel decisions. Complete only the minimal common contracts; freeze each contract once approved, not a massive up-front architecture. Workers do not wait for unrelated GPU execution. Suggested concurrency: at most three active implementation workers on the local Mac, plus light read-only inspections/reviews within resource limits.
+
+Use the dependency registry below as a DAG. A task is ready only when its required contracts are approved, its code prerequisites are reviewed/merged (read-only prerequisites done), its design decision is settled, and none of its exclusive paths is owned by an active task. A parent group label is not an extra implementation task. Do not assign multiple workers to the same module. Split further if a task mixes independent hypotheses, but update the registry first. Never send 'do Goals 2–7' to a worker that has no context.
+
+When a worker is blocked on an unresolved interface or toolchain, record the precise blocker, release unused resources, assign another ready task. Do not make workers fill gaps by writing stubs, duplicate adapters or local private APIs. Cross-task blockers go to coordinator. Hardware absence blocks execution/qualification, not independent source preparation, local correctness or other backends. If an upstream API cannot implement the required semantics on SM90, record the exact limitation; do not replace the required experiment with a different algorithm and declare it complete.
+
+### 3.2 Worktrees and PRs
+
+Coordinator only: check git status, branches, active worktrees and latest origin/master. Starting master is already clean of old implementation. Do not stash, overwrite or delete unrelated user changes. Ensure revised TODO and AGENTS are present on the greenfield planning baseline before delegation. Commit agreed contracts in a normal focused PR if needed. No cleanup or archival PR.
+
+For each ready code task, use an exact new-master SHA containing all prerequisites. Example (replace TASK and BASE; choose an unused sibling directory):
+
+```sh
+git fetch origin
+BASE=$(git rev-parse origin/master)
+git worktree add -b rewrite/<TASK> ../core-eval-<TASK> "$BASE"
+```
+
+Workers get their own branch and physical worktree, not just a separate agent session in the same directory. Check actual `pwd`, branch, HEAD, ownership and clean/unrelated state before writing. Native Vibe subagents may inspect/review; only use them for implementation if verified isolated worktrees are supported. If the coordinator cannot launch independent Vibe sessions, provide exact worktree/session commands and a self-contained assignment prompt for the user to launch. Never claim background execution that did not start. Do not build an orchestration service in this repository.
+
+One task, one branch, one worktree, one PR. Worker commits only task-owned changes. No worker edits master, another branch/worktree, merges, rebases, force pushes or changes shared contracts without coordinator authorization. A worker that needs another path requests ownership; coordinator waits for the current owner, assigns an explicit follow-up, or splits the integration. No worker edits TODO, AGENTS, README, pyproject, common exports, common kernel build/bindings or lockfiles unless specifically assigned. Coordinator owns those shared paths and serializes their changes.
+
+Review: worker reports evidence, coordinator inspects entire PR diff, checks original scope and acceptance, requests minimal fixes, obtains independent review as appropriate. Integrate against current new master with no lost work. Resolve dependencies through normal reviewed PRs; no mega-merge of unreviewed parallel branches. Merge only with required approvals. If user has not authorized merging/publishing, leave the PR ready for review. After merge update registry and release paths. Retain worktrees until their PRs are reviewed and user changes safe; don't delete a worktree with unrelated work.
+
+### 3.3 Handoff template (use for EVERY worker)
+
+Keep the launch prompt within the agent's prompt limit (for Vibe, <=4000 characters); use this file as the detailed specification. Include the relevant actual requirements, not only task IDs. Instruct the worker to read AGENTS, this section, the assigned task and agreed contracts from its own worktree. If details are omitted from the short prompt, they must exist in the committed task spec available to that worker.
+
+```text
+Implement <ID> only, a greenfield task (no legacy compatibility).
+Repo / base SHA / worktree / branch:
+Owned paths and prohibited paths:
+Required merged prerequisites and contract versions:
+Objective and concrete requirements (include relevant user instructions):
+Settled design decisions and unresolved decision checkpoint (if any):
+Explicit exclusions:
+Acceptance checks, resource limits and evidence to report:
+Commit/PR instructions:
+Do not start other tasks. Stop at scope conflicts; coordinator handles integration.
+```
+
+Coordinator's record for each task: ID | owner | branch | worktree | base SHA | owned paths | prerequisite commits | status | PR | checks and evidence | blockers | review/merge decision. Status values: `pending`, `ready`, `in_progress`, `blocked`, `review`, `merged`, `done` (read-only/design). Maintain hardware qualification separately (`not_run`, `blocked`, `passed`, `failed`) per backend/variant. A source PR may be reviewed without hardware qualification if accurately labeled experimental; do not advertise an unqualified backend as supported. Only coordinator changes registry state.
+
+## 4. Target files and dependency registry
+
+Suggested minimal structure, not an instruction to create empty files or premature scaffolding:
+
+```text
+src/core_eval/{__init__,evaluator,data,layout,model,attention,scoring}.py
+rust/                       # one runtime loader extension
+dataset/{build,rank}.py      # rank only for opt-in follow-up
+kernels/shared_prefix_attn/ # one logical op, backend-specific source folders
+kernels/output_scoring/    # separate op project
+benchmarks/run.py           # common runner, modes/arms, no numbered scripts
+benchmarks/gptlab.py        # only GPT-Lab glue
+benchmarks/reference.py     # optional if independent reference/comparators need it
+tests/                      # small tests by owned module/task family
+```
+
+Actual file names/signatures follow P1. Use official kernel-builder source layouts, not arbitrary package conventions. If one project cannot mix FA4 noarch and compiled Metal/CUDA in the actual builder, agree the smallest supported arrangement with the same logical operation. Do not duplicate the runtime pipeline. Common files are owned by coordinator; backend sources and isolated tests have distinct paths. Tests within the same module are handed off serially. Table ownership is exhaustive for concurrent writes; shared-path amendments need explicit permission.
+
+| Task | Required predecessors | Exclusive implementation ownership | Initial status |
 |---|---|---|---|
-| P0 | — | Coordinator: archival refs, AGENTS.md, TODO.md, cleanup PR | pending |
-| P1 | P0 | Coordinator: minimal shared contracts in this file, package metadata, exports | pending |
-| D1 | P1 | dataset/build.py; tests/test_dataset.py | pending |
-| L1 | P1 | src/core_eval/layout.py, attention.py (Torch oracle only); tests/test_layout.py | pending |
-| A1 | P1 | src/core_eval/model.py, benchmarks/gptlab.py; tests/test_model.py | pending |
-| S1 | P1 | src/core_eval/scoring.py; tests/test_scoring.py | pending |
-| D2 | D1 | src/core_eval/data.py, rust/; runtime-data tests | pending |
-| E1 | D2, L1, A1, S1 | src/core_eval/evaluator.py; tests/test_evaluator.py | pending |
-| E2 | E1 | evaluator.py; tests/test_evaluator.py; coordinated adapter/layout corrections only if approved | pending |
-| K0 | P1 | Read-only: pinned FA3, FA4, Metal feasibility; coordinator records findings | pending |
-| K1 | L1, K0 | shared attention project FA4 mask implementation and its isolated tests | pending |
-| K2 | K1 | Same FA4 files + sparse tile metadata; L1 files only after explicit handoff | pending |
-| K3 | L1, K0 | Shared attention project FA3 source and isolated tests; approved design required | pending |
-| K4 | L1, K0 | Shared attention project Metal source and isolated tests | pending |
-| S2 | S1 | kernels/output_scoring/ and isolated kernel tests | pending |
-| K5 | E2, K1/K2, K3, K4, S2 | Coordinator: shared bindings/build configuration, kernel loading and evaluator integration | pending |
-| R1 | D1 | dataset/rank.py; tests/test_rank.py | pending |
-| R2 | R1, E2, D2 | data.py/evaluator.py aggregation + selection; tests/test_evaluator.py, exclusive handoff | pending |
-| B1 | E2, K5 | benchmarks/run.py, optional benchmarks/reference.py; benchmark tests only if essential | pending |
+| P0 | — | None: already-clean baseline | done |
+| P1 | P0 | Coordinator: contracts in TODO, minimal package metadata/exports | ready |
+| K0-FA3 | P0 | Read-only upstream FA3 inspection | ready |
+| K0-FA4 | P0 | Read-only upstream FA4 inspection | ready |
+| K0-METAL | P0 | Read-only upstream Metal/builder inspection | ready |
+| D1 | P1 dataset contract | dataset/build.py, tests/test_dataset.py | pending |
+| L1 | P1 layout contract | layout.py, attention.py (Torch oracle only), tests/test_layout.py | pending |
+| A1 | P1 model contract | model.py, benchmarks/gptlab.py, tests/test_model.py | pending |
+| S1 | P1 scoring contract | scoring.py, tests/test_scoring.py | pending |
+| D2 | P1 data contract | data.py, rust/, tests/test_data.py | pending |
+| D3 | D1, D2 | data.py + dataset compatibility/integration tests by explicit handoff | pending |
+| E1 | D3, L1, A1, S1 | evaluator.py, tests/test_evaluator.py | pending |
+| E2 | E1 | evaluator.py, tests/test_evaluator.py; other module edits only via approved ownership handoff | pending |
+| K1 | L1, K0-FA4 | FA4-specific mask implementation/isolated tests in shared attention project | pending |
+| K2a | L1, K0-FA4 | FA4-specific sparse tile metadata and same test family (not while K1 owns them) | pending |
+| K2b | K1, K2a | FA4-specific sparse execution and same tests | pending |
+| K3a | L1, K0-FA3 | Read-only FA3 design checkpoint | pending |
+| K3b | K3a approved | FA3-specific source and isolated tests | pending |
+| K4a | L1, K0-METAL | Metal-specific source and isolated tests | pending |
+| K4b | K4a, applicable local kernel build | Same Metal paths; isolated parity/benchmark evidence, serialized MPS time | pending |
+| S2a | S1 | CUDA output kernel candidate operation source/tests | pending |
+| S2b | S2a | Same output kernel files; exact/streaming operations | pending |
+| K5 | P1, relevant source task | Coordinator: shared bindings/build/lock/exports/loaders, per-backend small PRs | pending |
+| I1 | E2, relevant K5 | Coordinator: attention.py/model.py/evaluator.py integration, scoped tests | pending |
+| I2 | E1, S2a/S2b + relevant K5 | Coordinator: scoring/model/evaluator integration, scoped tests | pending |
+| B0 | E1 | benchmarks/run.py, optional reference.py | pending |
+| B1 | B0, E2 | Same benchmark paths, add reviewed arms incrementally after I1/I2 | pending |
+| Q-METAL | I1 Metal, B1 applicable arms | Local qualification only; no source edits during timing | pending |
+| Q-H100 | Relevant I1/I2, B1 arms; authorization for execution only | Prepared qualification commands; execute only when authorized | pending |
+| R1 | D1 | Separate worktree: dataset/rank.py, tests/test_rank.py | pending |
+| R2 | R1, E2, D3 | data.py/evaluator.py, tests/test_evaluator.py by exclusive handoff | pending |
+| R3 | R2, B1 and suitable checkpoints | benchmarks/run.py by exclusive handoff or analysis using existing outputs | pending |
 
-A slash in `K1/K2` means K2 replaces or adds to K1 after its own review; a source-verified upstream limitation may block either task without blocking unrelated supported backends. K5/B1 can integrate reviewed implementations incrementally; never represent blocked hardware arms as qualified. Coordinator may split an overly broad task into smaller sequential PRs, but must record dependencies and nonoverlapping paths before delegation. Do not create a PR for read-only inspection alone. No worker edits common kernel bindings, build.toml or package exports in parallel; the coordinator assigns a single owner and integrates backend-specific sources. If official builder support requires separate FA4 noarch and compiled CUDA/Metal projects, agree the smallest supported arrangement with the same logical operation before implementation.
+Dependencies mean reviewed merged code, except read-only/design tasks. K0 is the group of the three read-only inspections. K2 is K2a+K2b, K3 is K3a+K3b, K4 is K4a+K4b, S2 is S2a+S2b. K5/I1/I2/B1 are incremental: do not wait for all hardware backends. K5 can establish approved shared project configuration before backend implementation if needed to compile locally; serialize common file ownership. A proven upstream limitation may block one backend without blocking others. Q-H100 is not a dependency of any unrelated source task. R2 must not edit runtime files concurrently with E2/I1/I2; R1 can proceed in parallel with them. B1 only adds applicable arms, not another runner. A task family shares its test module; if separate isolated test paths are necessary, coordinator approves those in the handoff.
 
-## P0 — Preserve and clean master
+**Example schedule, not a fixed barrier:** P1 + K0 read-only inspections; then D1, L1, A1; as workers finish, start S1 and D2 on frozen contracts; D3/E1 then E2 while K1/K3a/K4a and S2a run independently. K2a can be designed alongside K1 but may not edit the same FA4 files at the same time (split ownership explicitly or wait). B0 starts on E1, R1 starts on D1, K5/I1/I2 integrate each reviewed backend as ready. MPS qualification reserved a quiet time slot. H100 remains prepared/pending authorization. Coordinator chooses the actual schedule from readiness and path ownership, not a mandate to run every task at once.
 
-Inspect git status, branches, worktrees, remote refs and any concurrent work. Do not stash, overwrite or delete user-authored changes. Preserve current master and PR #1 with durable, pushed archival refs; verify they resolve to the recorded SHAs before removing code. Leave PR #1 and its branch intact as research references, not a merge candidate. Save AGENTS.md and TODO.md in a reviewed commit before removing legacy implementation. Create a cleanup PR targeting master, retaining LICENSE, gitignore, Python/project metadata as applicable, the two planning files and a minimal README; remove the obsolete runtime, Rust, kernels, benchmarks and tests from the new baseline, not Git history. Do not copy legacy implementations into a new tracked archive directory. Preserve untracked local data/environments. Merge cleanup after review and required approvals. No parallel implementation starts on the old master.
+## 5. P1 — minimal contracts and clean installable baseline
 
-## P1 — Agree interfaces, then freeze the baseline
+**Owner:** coordinator. **No other implementation task owns these decisions.** Do not design a complete framework. Ask the user only for choices genuinely unresolved, one next concrete choice at a time; a choice may be deferred until a dependent task needs it. Pin original nanochat CORE behavior and actual target model versions. Allow workers to inspect upstream independently. Freeze the smallest compatible contracts below in this section (or an appended decision record) before assigning affected writers. The following are semantic requirements; exact Python names and types are to be agreed, not assumed settled.
 
-Read archived code selectively and agree the smallest data and call contracts needed by independent tasks. Record in this file: public evaluator entry and returned metrics; tokenizer-independent row schema/stable IDs/manifest; prepared token representation and score spans; row and packed layout including branch-local positions; native model adapter inputs/outputs (single trunk, selected hidden states and native head semantics); attention tensor shapes, metadata and parameter semantics; scoring return contract (exact NLL vs ranking proxy, LM decisions). Decide format/dependencies only where required. Use one concrete choice at a time for unresolved decisions; obtain user approval before freezing. Create only the minimal installable package baseline, no speculative stubs/placeholder implementations. Record its merge SHA. Give every worker the relevant agreed signatures, original requirements, exclusions and owned paths. Workers should import their modules directly in scoped tests until exports are integrated.
+| Contract | Minimum content to settle | Unblocks |
+|---|---|---|
+| Rendered row | Task label/type, stable example ID/source index, original order, full task population, rendered MC/schema alternatives or LM prompt/full, gold, demo IDs, continuation delimiter, random baseline; config + revision and manifest/hash format | D1, D2, R1 |
+| Prepared records | Flat token IDs, row/example offsets, start/end score spans, gold/ID/task, lengths/crop metadata; tokenizer/context/cache identity; one format and Python/Rust read contract | D2, L1 |
+| Layout | Row and packed input IDs, logical positions, compact segment spans/path and per-score predictor/target mapping, microbatch reassembly, actual width/row budget; metadata ownership/lifetime | L1, A1, K1–K4 |
+| Model adapter | Existing model/tokenizer input, one native trunk forward with selected hidden states and native selected head, declared supported model features, attention call substitution/restoration; native parameters and head compute semantics | A1, S1, E1/E2 |
+| Attention op | Q `(T,Hq,D)`, K/V `(T,Hkv,D)` or one equivalent fixed batch-axis convention, branch span/position tensors, per-layer scale/window/softcap; shape/dtype/device rules; output same query ordering; no page/gather API in dedicated operation | L1, K1–K4, K5 |
+| Scoring | Unique predictor states, mapping to target IDs/spans, exact per-token NLL and/or LM argmax, single-token rank-only result with explicit kind; one reduction to decisions | S1, S2, E1/E2 |
+| Public evaluator | Dataset/config + tokenizer/model adapter/device; cap, row/token limits, strategy/backend/strict settings; standard CORE/per-task aggregate and opt-in audit; actual dispatch evidence | E1/E2, B0 |
 
-## D1 — Offline dataset renderer
+Prefer ordinary functions/dataclasses or typed tensors over registries/protocol hierarchies. Decide whether an explicit adapter capability is required by real native models; do not make a generic framework for hypothetical architectures. Worker tests can use agreed tiny fixtures and directly import their owned modules until package exports are integrated. Do not introduce placeholder modules solely to let imports succeed. A minimal package metadata PR may remove stale legacy package-data entries and select approved dependencies; workers request dependency changes instead of editing `pyproject.toml` independently. No implementation parity requirement to old master. Record approved signatures, choices, dependency versions and their commit SHA; mark each contract ready. Start ready independent tasks without waiting for all kernel design decisions.
 
-Render tokenizer-independent CORE examples once per revision into HF-compatible artifacts. Stock cap16/cap500/full must reproduce stock order, seeded shuffle, cap BEFORE few-shot selection, demo IDs, exact rendered strings and option order, LM prompt/full, gold labels and task random baselines. Preserve stable IDs and full task population sizes. Record provenance and manifest integrity. Use the existing stock implementation as the independent reference, compare rendered rows across all configurations, keep the simplest interoperable format. Stage locally; establish redistribution rights before publication. No model evaluation, embedding ranks, runtime loader or packaging work here.
+## 6. Dataset and runtime data tasks
 
-## L1 — Layout and portable oracle
+### D1 — Offline stock CORE renderer
 
-Implement ordinary cross-question batching and contiguous shared-prefix layout using original rows and score spans. Prompt, suffix and independent rows retain native logical positions; no sibling/cross-question connectivity. The Torch oracle may gather internally for simplicity, but the dedicated operation consumes original contiguous unique Q/K/V + minimal segment/position metadata. Handle unequal lengths, schema/LM, cap and padding; verify actual token IDs, predictor/target mapping and numerical attention outputs against independent causal sequences. Check MHA/GQA, nondefault scale, softcap, window, sibling isolation; reject unsupported configurations. Enforce row and width limits, microbatch/reassemble oversized questions instead of disabling limits. No hardware kernel or page layout in the primary path.
+**Deliverable:** `dataset/build.py`, a standalone one-time build command and deterministic manifest. **Owns:** dataset/build.py and dataset tests. **Depends:** P1 rendered-row contract, pinned upstream reference.
 
-## A1 — Native model interface
+- Inspect original CORE bundle/evaluator, including task configuration, seeded shuffle, cap application BEFORE few-shot draws, demonstration exclusion of current question, templating, exact whitespace/delimiters and random baselines. Do not assume prompt rendering is interchangeable across caps. Use cap16, cap500 and full stock-compatible configurations. Earlier bundle counts were 352 / 9,345 / 91,037 examples; verify against the pinned source rather than hard-coding those numbers.
+- Stable question ID derived from original task/source identity and original example index, before shuffle/cap. Retain ordered choices, gold and task type, demo IDs, rendered MC/schema strings and LM prompt plus full string, task metadata, full population N_t and random baseline b_t. No tokenizer-specific IDs or pretokenization in published dataset. Keep question/context text suitable for later rank computation without leaking gold labels. Ensure exact source/render identity across repeated builds.
+- Stock full configuration contains frozen full-population prompts and can be reused by future stratified selection. Stock capped configurations preserve their own cap-dependent demos. Do not generate separate rendered copies for every possible stratified cap or embedding model.
+- Use the smallest interoperable HF Datasets representation consistent with the agreed runtime/Rust contract (e.g. Parquet plus necessary manifest; if an additional transport representation is justified, document why and avoid gratuitous duplicates). Manifest includes schema version, source revision/hash, task counts, config cap, full population, file hashes, deterministic dataset fingerprint. Distinguish content fingerprint from actual HF Hub commit SHA.
+- Provide reproducible staging and publication instructions; verify rights task-by-task and actual destination authorization before any publication. Publication is not part of this source task. Do not download or commit large outputs without need.
 
-Minimal adapter for existing causal LMs, using actual HF and pinned GPT-Lab forwards. Preserve normal projections, RoPE, Q/K norm, layer windows/scales/softcap, dtype and original native behavior; reject unsupported configurations. Capture selected hidden states without executing the full vocabulary head; one transformer forward. Explicit head metadata only for supported scoring semantics. GPT-Lab adapter exclusively in benchmarks/gptlab.py. Verify real tiny model outputs, hooks restored on error, and genuine skipped projection. Do not invent a model compatibility framework or change evaluator/layout/scoring files.
+**Acceptance:** compare exact rendered rows/IDs/demo IDs/golds/baselines against independent pinned stock preparation for each supported configuration, including tiny caps, full task, LM/schema and uneven task sizes. Record actual compared counts/mismatches. Test deterministic build and tamper detection on tiny fixtures. Full rendering is CPU work; if actual source download/size/license prevents running it, record pending validation honestly. No inference needed.
 
-## S1 — Output scoring math
+**Exclusions:** runtime cache, Rust, model integration, embedding clustering, artifact uploads.
 
-One operation for normalized conditional NLL at arbitrary scored positions, one candidate-only ranking operation for single-token options sharing a predictor state, native vocabulary argmax for LM. Exact shared-state NLL computes one normalizer per unique state; never cancel normalizers across differing states. Preserve trimming, bias, native projection/softcap precision and first-option ties. Prefer native selected GEMM+CE as exact baseline. Distinguish exact NLL from proxy; avoid redundant forward/head work and host readback. Test deterministic native parity and rank equivalence; no custom CUDA kernel here.
+### D2 — Runtime prepared format and Rust loader
 
-## D2 — Runtime data and Rust
+**Deliverable:** one versioned prepared format and one normal optimized Rust reader, with Python reference/fallback. **Owns:** `data.py`, `rust/`, data tests. **Depends:** P1 rendered/prepared contracts; can implement from tiny agreed fixtures concurrently with D1. No need to wait for full dataset rendering.
 
-Consume a revision-pinned Hub snapshot or local artifact through one loader; validate manifest, dataset repo type and cap. Tokenize/cache per dataset/config/tokenizer/context fingerprint. Warm cache lookup before raw reads/render/tokenization. Use one prepared-record format readable by Rust and Python; Rust is the normal optimized path, Python an explicit correctness reference/fallback with honest reporting. Prefer flat arrays usable directly for collation, not rebuilding every token list. Preserve atomicity and invalidation. Test roundtrip and scoped warm-loading+collation; no duplicate serializers or new abstraction layer. Use isolated Rust build outputs.
+- Runtime consumes already-rendered rows from local artifact or revision-pinned Hub snapshot. Pin and verify dataset repository type and exact immutable Hub revision; use dataset APIs, not `model_info` for datasets. Reuse snapshot path for runtime loading. Don't create separate Hub loader whose results cannot be consumed by the evaluator. D3 handles cross-workflow integration.
+- Tokenize as stock does, derive continuation boundaries from original tokenization, preserve BOS, padding, answer order and start/end spans. A scored token at index i is predicted by i-1; no negative predictors. Preserve crop behavior from the chosen stock reference and explicitly handle unscorable/cropped spans. Document how LM/schema and multi-token alternatives are represented. Validate max context and cap/config compatibility before scoring.
+- Prepared-cache fingerprint covers dataset content/config/revision, tokenizer identity (including vocabulary/special tokens/settings), context/crop policy, format/preparation version, and any factor changing token IDs/spans. Rank-only changes must not invalidate unchanged full prepared rows. Cache lookup occurs BEFORE loading/parsing rendered examples or tokenizing; cheap manifest/cache identity reads are fine. No repeated full raw-data scans on a warm hit. Avoid stale sidecar assumptions that treat mutable input files as immutable.
+- One prepared serialization format readable by Python and Rust. Rust is a mandatory implementation deliverable, not an optional future optimization; its availability and actual use are reported. Do not write both `.pt` and `.corebin` for the same record content. Prefer flat arrays/offsets that can feed collation without reconstructing huge Python nested lists; check actual allocations/ownership. Validate sizes, bounds, format version and integrity. Atomic writes and correct concurrent reader/writer behavior (including interrupted writes and invalidation). Don't overengineer a general data engine.
+- Runtime install must not build CUDA/Metal kernels. Rust extension packaging/build instructions are separate and reproducible; coordinator approves dependencies/build approach. Use isolated cargo target directories. No hidden compilation triggered during evaluation. Python reference path may be used for portability and correctness; strict Rust benchmark must not silently fall back.
 
-## E1/E2 — Working evaluator
+**Acceptance:** tiny local roundtrip, exact prepared token IDs/spans/golds/IDs, same bytes/semantics read by Python and Rust; cache hit bypasses parsing/tokenization (instrument actual call counts), changed fingerprint invalidates; malformed/incomplete input rejected; collation from the same flat records. Measure warm loader + collation matched on actual records, distinguish Rust importable vs Rust invoked, include conversion time. No performance claim from pure parser microbench alone.
 
-E1: integrate stock independent-row and cross-question batching with D2/L1/A1/S1. Verify stock task accuracy, centered CORE, exact sample identity, all scored spans, NLLs and LM decisions. Correct distributed aggregation and missing/duplicate IDs. E2: plug the existing packed layout/Torch oracle into the same public evaluator; compare actual logits/NLLs/decisions with ordinary rows on tiny real HF and GPT-Lab models, including sibling isolation and restoration. Reuse scoring, avoid double trunk passes, batch device-to-host reductions. Optional detailed parity audit is not part of timed evaluation. No CUDA implementation during E1/E2.
+**Exclusions:** dataset rendering, layout scheduling, new cache formats, embedding generation, GPU optimization.
 
-## K0–K2 — FA4 path, in small steps
+### D3 — Data workflow integration
 
-K0 read-only: inspect pinned real sources/APIs for FA4 mask_mod/score_mod/block_sparse_tensors and SM90 support, FA3 mainloop/tile traversal/TMA/WGMMA, and metal-flash-sdpa/official Metal builder. Report exact limitations, no invented API. K1: implement only a branch-aware FA4 mask over original contiguous unique tensors, no dense mask/gather/page conversion; reuse supported mask mechanism, prepare isolated parity. K2: construct sparse tile metadata (full/partial/empty) on CPU, verify expansion equals token-level connectivity incl. unaligned boundaries and windows; connect to existing FA4 sparse scheduling only after review. Skip masked tiles, use online softmax/MMA unchanged. Cache metadata per batch and layer-parameter configuration. Preserve mask-only comparator. If pinned SM90 support is absent, mark blocked and retain reference, don't silently substitute another backend.
+**Deliverable:** actual staged dataset -> runtime -> prepared cache -> Rust/Python read and collation contract. **Owns:** `data.py` and focused integration assertions in existing data/dataset tests after D1/D2 handoff. No concurrent writer to these files.
 
-## K3 — FA3 direct packed experiment
+- Build a tiny stock-compatible artifact with the real D1 builder, read it through D2, verify exact stock-derived prepared records and repeat warm hits. If using HF `snapshot_download`, validate repo_type='dataset' and revision, with local artifacts providing the same manifest semantics; do not require publication to test. Prefer standard HF tooling to a second fetch/verify framework. Confirm user-facing cap16/cap500/full mapping and full population preserved.
+- Measure local cold preparation, warm loading and collation on identical records; record actual Rust dispatch and fallback. Keep prepared caches ignored. Correct any contract mismatch by changing the owning module with coordinator approval, not by adapters that duplicate serialization.
 
-Use K0 and L1 to present the smallest viable FA3 change (physical offsets/tile traversal and branch-local masking). Obtain design approval before editing. Read two disjoint visible K/V ranges directly; preserve native tile loads, TMA/WGMMA where valid, online softmax and warp specialization. No page-table or gathered-K/V conversion for the dedicated operation. Support BF16, head dims 64/128, MHA/GQA, windows/softcap/scale or reject clearly. Recover original PR #63 prototype only as a distinct comparator. No CUDA execution; prepare isolated correctness tests. Do not write a duplicate stock paged launcher.
+**Acceptance:** documented reproduction command for staged local artifact; exact records and verified warm cache bypass, both reader paths, integrity/cap mismatch handling. A prepared dataset can feed E1 without raw bundle access. Dataset publication remains blocked until rights are clear.
 
-## K4 — Metal direct packed experiment
+## 7. Layout, native model and scoring tasks
 
-Implement equivalent logical attention using native Metal and existing optimized metal-flash-sdpa mechanisms where possible, not a Torch composition labeled custom. Reuse the common interface, allow hardware-specific scheduling. First isolate attention parity and timings against native MPS SDPA and stock Metal FlashAttention/gathered reference, then integrate. Compile outside timed regions, serialize warm repeats. Respect laptop limits. MPS evidence applies to MPS only; no H100 comparison or deletion of CUDA arms.
+### L1 — Ordinary batching, contiguous shared-prefix layout, Torch oracle
 
-## S2 — Custom output-scoring kernel
+**Deliverable:** small layout module and portable attention reference. **Owns:** `layout.py`, `attention.py` (Torch only), layout tests. **Depends:** P1 layout and prepared contracts.
 
-Recover useful CUDA candidate and exact-NLL operations selectively; genuine tensor-only kernel, no full-head execution hidden behind hooks. Single-token rank touches candidates only; exact shares one LSE per state; arbitrary states require exact NLL. Preserve bias, trimmed vocabulary, native BF16 rounding and softcap. Compare against native selected GEMM+CE; streamed vocab can be slower, do not claim a speedup without measurements. Prepare isolated tests and leave Hopper qualification pending. No new Metal output kernel unless separately approved.
+- Ordinary rows: flatten answer alternatives across questions, plan cross-question batches with row/token/width limits, right padding that cannot alter valid causal positions, mapping from flattened row to question/option, reassemble oversize questions across microbatches. Account for actual rows after expanding choices. Empty/short/unequal answers and LM/schema retain correct score spans. Do not skip examples to make batching appear fast.
+- Shared layout: use common actual cropped token prefix, not merely common text; preserve original scored spans even when some matching tokens are scored or some options have unscored suffix tokens. If sharing is not semantically valid, use independent rows with explicit semantics. Prompt/suffix layout contains each shared prefix once, branch-local logical positions, compact source spans/path, score map. Different questions and independent rows remain isolated. Do not require per-token gathered K/V metadata for dedicated kernel; prefer compact segments and optional per-token IDs/positions for masks. No page tables in main layout contract.
+- Map original answer token IDs and predictors exactly, including one-token options whose predictor is the final prompt token; a shared predictor can serve many target IDs. Ensure position 0 never predicts a negative index. Score only the declared start/end interval, not every tail by assumption. Apply row/width bounds to all forward strategies, not just ordinary batching; split/partition or use a valid bounded alternative with explicit accounting.
+- Torch oracle computes mathematically correct causal attention over root-to-branch paths. It may gather K/V or use a dense reference mask for small tests, but no such conversion enters the dedicated kernel contract. MHA/GQA (head mapping, no fake MHA-only behavior), native scale, attention softcap before softmax, logical sliding window and bottom-right causality for suffix queries. Mask all siblings/other questions. Use actual supplied scale, not a guessed value when a model specifies a different one. Reject unsupported window/position/attention features clearly.
+- Prove logical packing independently of its own metadata: construct expected token/position/score maps directly from original rows and compare. For every segment compare attention outputs to an independently computed full causal row using the original sequence; perturb a sibling and another question. Include unequal/one-token branches, nonaligned lengths, independent schema/LM rows, GQA and nondefault scale/softcap/window. Use valid LM spans (start >=1). A metadata-shape assertion is insufficient.
 
-## K5 — Distribution and integration
+**Acceptance:** deterministic small CPU tests of actual packing/scoring positions and attention numerical outputs, sibling isolation and limit enforcement; the new contract consumed by A1/E1/E2 and hardware tasks. No actual CUDA/Metal implementation. One simple oracle, not multiple duplicate implementations.
 
-Use official HF Kernels builder conventions, independent attention/output projects (common public operation for hardware variants). Pin actual upstream/build dependencies; validate official builder schema and local exports, distinguish AOT binaries from FA4 CuTe DSL runtime JIT. Qualify through get_local_kernel/LOCAL_KERNELS before publication, then immutable get_kernel revisions. Verify intended Hub namespace and permissions. Do not compile at runtime, manually copy .so, silently fall back in strict mode or fetch GPU kernels for explicit Torch. Integrate with existing evaluator/attention/scoring via minimal loading logic. MPS build/tests where possible; CUDA compilation/ABI/execution blockers explicit, no unqualified publishing. Do not provision H100.
+### A1 — Minimal native model adapter
 
-## R1/R2 — Independent stratified sampling follow-up
+**Deliverable:** existing native model integration with selected hidden-state/head support and attention override capability. **Owns:** `model.py`, `benchmarks/gptlab.py`, model tests. **Depends:** P1 adapter/layout/scoring contracts. Can use tiny test fixtures before L1 is merged; do not implement L1 inside adapter.
 
-R1: separate worktree. Keep stock cap semantics unchanged. On full rendered questions, freeze full-population demo selection for the opt-in protocol. Agree default pinned embedding model and minimal clustering strategy; exclude gold leakage. Seeded within-stratum sampling without replacement; proportionally interleave nested ranks for arbitrary caps. Store versioned sidecar keyed by stable IDs with stratum, population sizes, embedding/revision/preprocessing/clustering/seed/hash provenance. Regenerate ranks for alternative embeddings or user matrix without rerendering unchanged text. Test deterministic nesting/coverage. R2: select ranks and estimate task accuracy from population-weighted stratum means; center by stock baseline b_t. Support C_alpha with weights N_t^alpha / sum(N_j^alpha), alpha=0 default, alpha=1 population-weighted, no new inference to change alpha. Report uncertainty with finite-population correction when estimable; explicitly handle missing/singleton strata, do not claim valid intervals without coverage. Full-population alpha=0 must equal stock full CORE. No adaptive allocation or unrelated changes; compare sampled estimation error to seeded random subsets across checkpoints later.
+- Inspect actual native model code and forward behavior. GPT-Lab reference `3a2b132`: normal attention takes/returns `(B,T,H,D)`, not `(B,H,T,D)`; HF attention registry normally uses `(B,H,T,D)` inputs with model-specific return layout. Confirm actual versions before transposing. Do not guess from tensor rank. Preserve native RoPE application and Q/K normalization before kernel entry. Preserve native causal/sliding windows, actual supplied attention scale, attention softcap if supported, and GQA. Do not override model scale with `1/sqrt(d_head)` if native supplies another value. Handle RoPE config `rope_type` as well as `type`; reject dynamic/unsupported length-dependent positions, absolute-position modes or other unsupported semantics before forward rather than silently warn and proceed. Support only demonstrated models/semantics, not every HF architecture.
+- Wrap or use minimal native trunk API to obtain selected predictor hidden states without executing the full vocabulary projection. Avoid hooks that capture hidden then still call the original full head. Preserve final normalization, embeddings, residuals, MLP, bias, tied weights, native head postprocessing, loss semantics. Preserve dtype/autocast actual projection compute/output dtype, which need not equal weight-storage dtype. GPT-Lab uses `config.softcap` for logits, applied before FP32 loss/upcast (check the actual selected forward), not a guessed `logits_softcap` field. HF has model-specific final-logit softcap/trim behavior; explicitly describe supported metadata and reject unsupported cases instead of silently assuming GPT-Lab's rules apply universally. Keep native selected head as the correctness baseline.
+- One native transformer forward per batch, return required selected states/logits without repeat trunk calls. Ordinary and packed modes share adapter; GPT-Lab-specific glue lives only in benchmarks/gptlab.py. Allow public evaluator to pass each batch's layout/positions through the approved capability; don't create a second GPT-Lab evaluator or wrapper permanently bound to one layout. Native attention override must be restored on normal and exceptional exit, along with eval/train state and any native hooks/configuration. Packed physical width must fit actual model capacity or be rejected/bounded; logical position reuse alone does not guarantee a native model accepts an arbitrarily long tensor.
 
-## B1 — Common benchmark and qualification
+**Acceptance:** use real tiny causal transformers within laptop limits, compare selected output to native full forward for identical inputs and positions. Instrument full head call/shape and trunk count; prove hidden capture skips full projection. Verify exception restoration. Exercise ordinary and injected attention contract with actual shapes/parameters. E2 handles full integration parity, not a duplicate end-to-end evaluator here.
 
-Use one runner with selected arms, not one script per historical step. Compare matched stock ordinary FA3/FA4, gathered packed, stock paged shared-prefix, original PR #63, direct branch-mask/sparse FA4, direct FA3, prefix-prefill + batched teacher-forced suffix, native/custom output scoring and data loading. MPS: native SDPA, stock Metal, gathered, direct Metal independently. Recover comparators from archived sources only when needed; label unqualified or unavailable honestly. Matched inputs/checkpoints/spans/precision/crops, warm repeat timing and synchronization. Report per-task CORE, token/option NLL drift, winners/margins for ranking proxy, LM decisions; actual trunk/head forwards, tokens/tiles, duplicated storage, peak memory, data loading+collation, transfer, layout, attention, head and trainer-pause latency. Count executed work once (no head FLOP double-counting); distinguish achieved TFLOP/s, theoretical MFU, measured GEMM efficiency. Prove real overlap with profiler evidence, not transfer order. Local MPS results only in ignored .tmp/codex/benchmarks/m2/. Prepare Hopper commands for cap16/cap500/full and trained checkpoints, but execute only with separate authorization. Report pending hardware and redistribution checks rather than invent results.
+**Exclusions:** output scoring math/kernels, layout implementation, distribution, benchmark runner, large checkpoint loads.
 
-## Handoff record (one per assigned task, coordinator maintains)
+### S1 — Output scoring math (Torch/native baseline)
 
-ID / owner / branch / worktree / base SHA / owned paths / dependencies / status / PR / checks run and outcomes / blockers / review decision. Task status changes only when evidence supports them. Stop at an unresolved design or resource conflict; do not absorb the next task.
+**Deliverable:** minimal scoring primitives plus deterministic reductions. **Owns:** `scoring.py`, scoring tests. **Depends:** P1 scoring/head contract. No custom hardware kernels yet.
+
+- Exact arbitrary-position scoring: native selected projection + cross entropy as baseline; compute only selected predictor positions, normalized conditional NLL at each actual target. Native LM vocabulary argmax; use same forward/head results when possible. Multi-token/schema scores average over their actual answer tokens. Different predictor states have different normalizers; never rank them by unnormalized target logits, even if caller selects rank mode.
+- Shared-state single-token options: one unique hidden state per prompt, project only candidate weight rows for rank-only. Exact mode full trimmed-vocab LSE computed once per unique state, reused across candidate targets. Distinguish result kind `nll` vs `ranking_proxy`, preserve candidate order and first-option tie behavior. Exact scores and candidate-only proxy can differ by an additive constant; do not compare absolute NLL drift for a proxy. Use winner agreement and additive-invariant score gaps/margins. Near ties may flip due to rounding and must be measured, not hidden.
+- Head contract from native adapter: actual valid vocabulary, weight and optional bias, projection/softcap compute and rounding semantics, output dtype then loss precision. Reject unsupported quantized/nonlinear/mixed precision configurations unless explicitly supported. Use actual native selected head rather than reinventing unsupported behavior. No generic guessing from arbitrary model attributes in scoring module. Preserve native argmax and loss even for padded vocabulary or softcap. Keep Torch implementation correct and small; no unnecessary vocabulary normalization for candidate-only ranking.
+- Batch candidate rows across questions; avoid per-option host sync. Reduce on device and transfer minimal aggregates, optional audit details separately. No duplicate operations or scoring modes merely to expose the same mathematics. Preserve explicit selection of native reference.
+
+**Acceptance:** deterministic counterexample where unnormalized multi-token scores would choose a different answer; exact native parity including trimmed padded vocab, bias, BF16/head compute dtype and softcap, first ties and LM decisions. Instrument one LSE per unique shared state, zero LSE for rank mode. Verify heterogeneous choice counts, empty safe cases, target bounds. Do not add a separate test module per operation.
+
+## 8. Evaluator tasks
+
+### E1 — Working ordinary CORE evaluator
+
+**Deliverable:** first functional installed package with stock independent-row reference and cross-question batching. **Owns:** `evaluator.py`, evaluator tests. **Depends:** D3, L1, A1, S1. Coordinator integrates exports and approved package dependencies separately.
+
+- Consume one prepared dataset/config through the runtime loader, plan bounded ordinary batches, execute model already in memory, score through S1, aggregate by actual question/task IDs. Stock reference may batch one question at a time; optimized ordinary batching must share same scoring/result assembly path. Do not create two evaluators. Set inference/eval mode correctly and restore state. No training-side optimizer/data-order effects.
+- Preserve stock cap and full coverage, task order, scored tokens/spans, gold and denominator; explicit skip/crop reporting. Distributed ranks get disjoint stable question IDs; global aggregation uses actual correct counts/totals per task, not average-of-rank-averages. Check no missing/duplicate IDs, including empty ranks/tasks and uneven shards. Keep audit records across ranks when requested; don't assume rank 0's details represent whole evaluation. Standard centered CORE computed from actual task accuracies and stock baselines, not population weighting by default.
+- Native selected-position head, candidate exact/rank where applicable, LM decision without repeat trunk; use the S1 contracts. Normal evaluation returns only necessary aggregate fields and actual execution counts. Audit mode captures input identity, spans, selected logits/NLLs/winners and provenance; do not impose per-token `.item()`/`.tolist()` synchronization on timed execution. Evaluation should be callable from a trainer; package no dependency on GPT-Lab or Transformers imports unless approved and necessary for the supported adapter.
+
+**Acceptance:** compare stock upstream preparation and scoring on identical tiny real models/questions; exact sample identities, MC/schema mean conditional NLLs and LM decisions, random-baseline correction and per-task score; compare ordinary single-question vs cross-question batches; correct distributed reduction with deterministic uneven/empty shard fixtures. Verify bound enforcement and actual forward/head counts. Do not treat successful smoke imports as parity. Run scoped CPU tests; MPS tiny-model correctness if available. Full official dataset/checkpoint parity can be staged pending resource limits.
+
+**Exclusions:** new attention implementation, kernel packaging, stratification, benchmark CLI proliferation.
+
+### E2 — Packed evaluator with Torch oracle
+
+**Deliverable:** same public evaluator supports contiguous shared-prefix packing with portable attention. **Owns:** same E1 files after merge; A1/L1/S1 changes require explicit handoff. **Depends:** E1.
+
+- Swap only layout and attention operation in existing native forward. Compute shared prompt states once throughout transformer; maintain branch-local positions, correct score spans and native selected-head contract. Cross-question batching works for packed and ordinary strategies. Use one output scoring/result reduction path; deduplicate shared predictor positions and avoid duplicate trunk forward for LM. Track actual unique vs ordinary token counts.
+- Test real tiny HF and GPT-Lab (benchmark adapter) against independent ordinary teacher-forced rows. Verify selected logits, per-token NLLs, mean NLLs, winners, LM decisions, actual input identities, branch-local positions and score maps. Perturb sibling and other question; original native attention restored even if forward throws. Test valid GQA/scale/softcap/windows where supported. Do not claim parity from a DummyLM that never executes attention. Unsupported native configuration must fail clearly or explicit reference fallback, with accurate mode report.
+- Keep no page/gather conversion in the dedicated future interface. Torch oracle may gather; that is correctness-only. No CUDA/Metal code here. Retain bounded layout/microbatch behavior including physical tensor width limits.
+
+**Acceptance:** all applicable independent-row parity tests and actual public evaluator integration for both adapters, stock CORE score unchanged under supported packed semantics within agreed numerical tolerance, documented deviations near ties if any. Report actual model calls and head work. Do not add duplicate evaluator wrappers. This establishes the end-to-end logical baseline that later backend integrations must match.
+
+## 9. Attention kernel research — independent backend tasks
+
+### K0-FA3 / K0-FA4 / K0-METAL — inspect actual upstream mechanisms
+
+**Read-only, three independent assignments.** Can run during P1. Deliver a concise source-based feasibility note to coordinator (not a PR or a new tracked research report). Record repository, full commit SHA, file/function/line references, supported operation/shape/dtype/device, dependencies, exact limitations, minimal recommended design. Each agent must examine the actual implementation, not just documentation or an old agent report. No code changes, GPU provisioning or publication.
+
+- **K0-FA3:** inspect Dao-AILab/flash-attention and `kernels-community/flash-attn3`, historical reference `71242fd3e91e5b51a70b75d7b8f418e25d881336`. Determine current actual exported API, tile scheduler/mainloop, physical K/V offsets, TMA eligibility, WGMMA, GQA, causal/window/softcap handling, required scheduler metadata and launch constraints. Identify how direct two-range traversal can reuse the native pipeline; distinguish from paged cache. The inspected historical FA3 stable API rejects `cu_seqlens_k` with `page_table`; its public `flash_attn_with_kvcache` supports `page_table`, `cache_seqlens` and variable-length queries. Verify that contract for the chosen revision if using the stock comparator. Never manually fill a private launch struct merely because a function exists.
+- **K0-FA4:** inspect `https://github.com/huggingface/kernels-community/tree/main/flash-attn4`, `https://huggingface.co/kernels/kernels-community/flash-attn4` and actual upstream CuTe DSL source. Resolve a full pin. Verify exact mask callback signature and device-accessible metadata, score modification/softcap, sparse block metadata shape and tile constraints, causal/window semantics, GQA, output layout and supported architectures (especially SM90). Determine whether mask-only and block-sparse modes are usable on Hopper. Do not equate different SM variants or promise Blackwell optimizations on SM90. Note which code is AOT and which is DSL JIT. Recommend reuse of existing masks/scheduling before any kernel rewrite.
+- **K0-METAL:** inspect `https://github.com/huggingface/kernels-community/tree/main/metal-flash-sdpa`, its actual MPS API and source, and official multi-backend builder examples (`relu`, Metal projects). Determine the minimal Metal extension for direct branch spans and online softmax, supported Apple M2 dtype/head dimensions, build/export tools and timing controls. A Metal shader is required for the native experiment, not a series of Torch calls. Identify supported common tensor API and what must be hardware-specific. `torch.mps.compile_shader`/`load_metallib` may be considered for development/qualification; don't introduce a runtime compiler outside the agreed workflow.
+
+**Acceptance:** concrete options and tradeoffs backed by actual pinned source. No unsupported API claims. Flag any unresolved design decisions and ask the coordinator to obtain user approval before implementation. Upstream limitations block only affected work; preserve alternative research directions. K0 does not require waiting for a GPU.
+
+### K1 — Minimal direct FA4 branch-aware mask
+
+**Owns:** FA4-specific source + isolated test family only; common build/export files owned by K5. **Depends:** L1 and K0-FA4. **Deliverable:** a minimal correct mask-only FA4 operation over original contiguous unique tensors (source and prepared GPU parity).
+
+- Use actual supported FA4 custom masking with branch membership and logical position metadata. Query key visibility is same question AND same causal segment or shared ancestor, with logical causal/window conditions. No sibling/cross-question access. Do not use global packed indices for causal or sliding windows when logical positions differ. Metadata produced once per batch; native layer configuration passed through.
+- Use original Q/K/V with actual FA4 tensor layout/API. Never materialize a production dense mask, expand prompt K/V, create pages or copy boundary pages. Do not implement new MMA, softmax, scheduler or a fake Python mask callback that cannot compile under the chosen DSL. Reuse native score modification for scale/softcap only where supported. Explicitly reject missing semantics.
+- Mask-only implementation is deliberately a comparator: it may still execute masked tiles. Do not claim sparse execution until K2b. If pinned FA4 cannot execute the required mask on SM90, document source evidence and mark this Hopper arm blocked; retain correct portable contract and investigate other backend independently. Do not silently use FA2/FA3 and call it FA4.
+
+**Acceptance:** CPU expansion/evaluation of the intended token-level predicate matches L1 independent causal reference across multiple questions/unequal branches/windows. Prepare isolated GPU parity with valid pinned callable and native layout, BF16, supported dims 64/128, MHA/GQA, actual scale/softcap and sibling perturbation; run only available non-CUDA checks. Report exact source capability vs unrun hardware test. No sparse scheduling work in this PR.
+
+### K2a — Sparse tile metadata (CPU-verifiable)
+
+**Owns:** FA4-specific metadata/test paths after explicit handoff from K1; if independent file needed, coordinator assigns it first. **Depends:** L1, K0-FA4. Can design/inspect while K1 runs, but cannot concurrently edit same paths. **Deliverable:** compact metadata that matches the actual FA4 sparse interface.
+
+- For actual kernel query/key tile dimensions classify each pair as fully visible, partially visible (requires element mask), or fully invisible (skip). Handle unaligned prompt/answer boundaries, tiles spanning questions and siblings, unequal lengths, standalone rows, logical sliding window and GQA. Do not assume one segment per tile or page-aligned packing. Fully visible means every real pair is permitted; boundary/padded positions must not leak.
+- Generate only metadata needed by supported interface; avoid materializing O(T^2) token mask on production path. CPU oracle may expand a tiny dense mask to verify correctness. Reuse common compact layout; do not introduce a second layout framework. Cache batch metadata per actual tile/window configuration, not per layer when identical. Account for metadata generation and transfer overhead in later timings.
+
+**Acceptance:** for adversarial small layouts, expand full/partial/empty tiles plus mask predicate and prove exact equality with independent token-level connectivity. Assert no allowed pair is skipped, no forbidden pair admitted; compare metadata sizes, actual tile counts. No GPU execution or low-level CUDA changes here. This task must be independently reviewable before connecting execution.
+
+### K2b — Connect sparse tile scheduling to FA4
+
+**Owns:** FA4 source and same isolated tests; handoff after K1/K2a merge. **Depends:** K1 + K2a, supported upstream API. **Deliverable:** sparse branch-aware FA4 path using native execution machinery.
+
+- Pass validated compact sparse metadata and partial-tile mask to actual FA4 operation. Reuse original contiguous Q/K/V, native online softmax, MMA and memory pipeline. Skip fully masked tiles; do not concatenate prompt/suffix K/V or use paged attention. Build/upload reusable device metadata once per batch/config; no per-layer CPU tensor creation for the same layout.
+- Preserve mask-only arm as separate hypothesis to isolate the benefit of sparse traversal, sharing code wherever possible. Don't duplicate the evaluator or softmax implementation. Explicitly preserve native parameters or reject unsupported combinations.
+
+**Acceptance:** prepared isolated comparison of mask-only, sparse and Torch oracle using same Q/K/V; valid sparse metadata and invocation verified against pinned source; report executed tile counts vs theoretical allowed pairs, partial tile overhead and memory. H100 timing/parity pending. If upstream SM90 sparse path is unsupported, report blocker rather than creating a speculative low-level replacement. K3/Metal can proceed.
+
+### K3a — FA3 direct packed design checkpoint
+
+**Read-only design task.** Depends L1 + K0-FA3. Present the smallest viable change to FA3 physical offsets/tile traversal over original contiguous K/V, with actual affected upstream files. Inspect whether existing abstractions can express two disjoint visible spans without paged/gathered conversion. Compare minimal upstream extension versus alternate existing API; include tile boundary masks, TMA alignment/stride constraints, correct scheduler metadata, GQA/window/softcap and native stream semantics. Identify exact research hypothesis beyond the stock paged comparator. Obtain user decision before editing. Do not add a duplicate stock paged launcher or rewrite FA3 softmax/MMA. Output a short approved design record in TODO through coordinator, not implementation.
+
+### K3b — Implement approved direct FA3 kernel
+
+**Owns:** FA3-specific source and isolated tests in shared attention project. **Depends:** K3a approved. **Deliverable:** actual direct SM90a branch-aware attention experiment, not a wrapper around paged cache.
+
+- Follow only approved design. Unique contiguous tensors + compact branch metadata; each query tile visits its shared prompt range and own causal range using native online softmax state across both. Skip masked sibling/other-question tiles. Preserve WGMMA, TMA where legal, asynchronous pipeline and warp specialization rather than replacing optimized math. Handle unaligned boundary tiles and real variable lengths. No duplicated/gathered prompt K/V, page-table or generation cache conversion, no per-layer rebuilding of common metadata.
+- Native BF16, head dimensions 64/128, MHA/GQA, scale, softcap and sliding windows supported where implemented; reject unsupported configurations clearly. Use upstream launch checks and proper metadata buffers. If using private launch internals is unavoidable and approved, allocate all required scheduler buffers, ensure physical strides and actual tile-size/architecture constraints, validate against pinned implementation. Do not confuse `cu_seqlens_k` with per-sequence used lengths; no unsupported ABI mix. Prefer a small patch and reproducible pin over a fork of whole FlashAttention.
+- Source may remain unqualified until H100 exists. Do not delete this research direction because GPU is unavailable or because MPS results are poor. If a necessary upstream restriction prevents implementation, report exact limitation and request the next design choice; do not fake a working kernel or replace it with stock paged.
+
+**Acceptance:** static/source verification against actual ABI/build dependencies and prepared isolated parity tests for full/sliding causal, scale/softcap, GQA, dims 64/128, unaligned ranges and sibling isolation. Test host-side layout on CPU. Fixtures must be internally consistent, use legal dimensions and actual copied/shared data where needed; assertions compare outputs rather than only shapes. Build-only checks where possible; no CUDA execution. K5/I1 integrate once source reviewed; Q-H100 performs hardware qualification.
+
+### K4a — Native Metal direct packed attention
+
+**Owns:** Metal-specific source and isolated tests in shared attention project. **Depends:** L1 + K0-METAL. **Deliverable:** genuine Metal implementation of same logical attention operation, independently optimized for Apple Silicon.
+
+- Reuse existing optimized `metal-flash-sdpa` machinery where feasible; implement smallest necessary changes to branch visibility and tile traversal. Preserve direct original contiguous Q/K/V, correct branch-local positions and same public semantics as CUDA. No gathered/paged K/V conversion or dense-mask production path. Native Metal source (not Torch composition called a kernel). Hardware-specific tiling/scheduling and supported dtype dimensions allowed; clearly report unsupported features. Keep shared API independent of backend-specific mechanics.
+- First isolate attention correctness against L1 Torch oracle, using tiny inputs and actual supported M2 dtype/head dimensions. Support required native scale, softcap, windows, MHA/GQA where available or reject explicitly. No speculative multi-platform framework. Use official builder Metal support for eventual export (K5); development compile allowed once outside timings. Do not add an MPS-specific evaluator.
+
+**Acceptance:** reviewed source, verified actual native Metal operation invoked where local toolchain allows, isolated numerical checks against independent causal attention including sibling perturbation. If local build unsupported, record exact blocker and leave unqualified. K4b performs controlled measurement, not a comparison with Hopper.
+
+### K4b — Isolated Metal qualification
+
+**Owns:** only necessary corrections to K4a Metal paths/test family, with K5 build artifact available; no concurrent writer. **Depends:** K4a and relevant K5 local build support. Reserve exclusive local performance slot.
+
+- Same Q/K/V/layout/precision: native MPS SDPA, stock Metal FlashAttention where supported, gathered packed reference, dedicated direct Metal. Compare actual numeric outputs, isolated attention latency, metadata cost, memory allocation/peak and supported shapes. Use matched warm repeats and identical synchronization boundaries; separate compile/JIT/cold setup. Record actual backend invocation, not only import availability. No simultaneous compute-heavy agents during timings.
+- Isolated parity first; if it fails correct only owning Metal defect or mark blocker. Q-METAL later evaluates end-to-end. Results stay under ignored `.tmp/codex/benchmarks/m2/`, reproduction commands only in tracked docs. MPS results assess MPS only; do not infer H100 utility, remove CUDA source, or label a transfer-order microbenchmark as custom-kernel acceleration.
+
+## 10. Custom output-scoring kernel tasks
+
+### S2a — Candidate-only CUDA projection
+
+**Owns:** output_scoring-specific source and isolated tests; common build/exports coordinated by K5. **Depends:** S1. **Deliverable:** tensor-only operation selecting candidate weight rows, no full vocabulary normalization/projection. Use actual selected hidden states from runtime (I2 later), not a full head hidden behind hooks.
+
+- Batch variable choice counts across questions using approved mapping to unique hidden rows; correct shapes, device and dtype (e.g. repeat counts must be a tensor/int if using repeat_interleave). Preserve valid vocabulary bounds, optional bias, actual native compute/rounding and softcap. Respect supported mixed-dtype contract rather than silently casting incompatibly. Do not project padded vocab rows or calculate a full LSE in rank-only mode. Avoid per-option synchronization/launch when batching suffices. Use existing optimized operations where sufficient; don't write two equivalent candidate kernels.
+- Compare against S1 candidate-only Torch/native full-head candidate columns. Prepare small deterministic GPU tests with real matching CUDA devices, valid target bounds, ties, different choice counts, BF16 and softcap. CPU test dispatch/composition where possible. Record candidate-dot FLOPs and row count for benchmarks.
+
+**Acceptance:** source and API verified, prepared numerical tests, actual no-LSE path demonstrated by CPU routing tests or source; hardware results pending. No new exact kernel, attention or data work in this task.
+
+### S2b — Exact conditional NLL / streamed normalization
+
+**Owns:** same output kernel paths/tests after S2a merge. **Depends:** S2a. **Deliverable:** exact normalization at selected positions, shared-state LSE reuse.
+
+- Exact single-token shared state: one full trimmed-vocab logsumexp per unique state, reuse across all candidate targets. Do not repeat LSE for expanded choices; one launch with many blocks is not automatically one normalization. Prefer reusing existing candidate and LSE operations before fusing new math. Arbitrary predictor positions need exact conditional NLL; no canceling normalizers across differing states.
+- Stream vocabulary reduction without materializing giant full logits only if appropriate to the experiment. Use numerically stable online LSE, native bias/trimmed vocab, actual projection dtype rounding then native softcap semantics then FP32 loss as appropriate. For GPT-Lab BF16 softcap operations occur before FP32 loss upcast; other models may differ and must declare supported semantics. Native selected GEMM+CE is the baseline. Scalar streamed-vocab loops may be slower than optimized GEMM: preserve the hypothesis, do not claim throughput until measured. LM argmax from native selected projection or validated equivalent with no repeated transformer pass.
+- Keep small public operations; no duplicated rank-only mode inside exact API unless a real consumer requires it. No Metal output kernel in this task unless separately approved; Metal attention is already explicitly in scope.
+
+**Acceptance:** compare native per-token NLL, candidate winner, first ties, exact shared-state reuse, trim/bias/softcap and BF16 cases; test real nonzero softcap numerical values, not just shape. Prepared tests can load locally built artifacts, not require published artifact first. Actual GPU execution pending. Count actual full-vocab reductions and selected rows. No new test file solely for each variation.
+
+## 11. Kernel distribution and runtime integration (incremental, coordinator owned)
+
+### K5 — Official HF Kernels projects and loading
+
+**Owner:** coordinator or a specifically assigned single integration worker for a small PR per artifact/variant. Backend agents own distinct source/test files; do not allow concurrent changes to common build.toml, flake/lock, registration bindings, Python exports or runtime loaders. K5 may prepare shared configuration after approved source/API design, then qualify actual build after source merges; no all-backend barrier.
+
+- Use official docs `https://huggingface.co/docs/kernels/builder/writing-kernels` and current working examples in `huggingface/kernels-community` (`relu` compiled multi-backend, `flash-attn4` noarch/CuTe DSL, `metal-flash-sdpa`, actual FA3 layout). Verify schema with supported official tooling, not only `tomllib` or `kernels info` on another project. Follow actual required edition/version/license/backends, source paths, generated registration/export conventions, dependency pins, lockfiles, card/provenance/license notices. Choose common project and backend variants where supported; if noarch vs compiled backends require separate projects, obtain decision without duplicating public evaluator API.
+- Pin actual upstream commits, dependency artifact revisions, build environment/toolchain and supported Torch/CUDA/Metal variants. Build reproducibly with official commands. Verify native includes and dependencies actually exist in build context; a Hub kernel dependency is not automatically a source/header dependency. No hand-written copying `.so` into site-packages, private brittle packaging infrastructure or local module names pretending to be Hub exports.
+- Use official local artifact loading (`get_local_kernel` or supported `LOCAL_KERNELS` mechanism) to run tests **before publication**, including evaluator integration. Provide actual executable build/test commands. No requirement to publish first just to exercise strict dispatch. If toolchain or GPU absent, state separate source-schema/build/ABI/import/execution/parity status. `kernels info`, TOML parsing and skipped tests do not establish ABI or executable kernels. CUDA compile may be possible without physical GPU; do not provision one simply to build.
+- Runtime consumes immutable `get_kernel(owner/repo, revision=commit_sha)` for qualified artifacts. Verify authorized Hub namespace, actual revision and hardware-appropriate variant. Use existing stock pinned kernel artifacts/APIs for comparator backends where applicable. Explicit Torch must not load a CUDA kernel or contact Hub for it. Strict explicit backend must surface original load/unsupported/exec errors, unknown names rejected; automatic fallback only when explicitly part of the agreed contract, with actual used backend/reason. No device mismatch, unqualified support claim or silent substitutions. Avoid elaborate dispatch framework; reuse library selection. No unapproved publication or compilation of our custom binaries in evaluation/package installation. Report upstream DSL JIT separately.
+
+**Acceptance:** actual local builder/config validation where possible, exported callable signatures and imports on applicable target, artifact provenance and exact immutable production loading contract; isolated test path for unpublished build. Record unsupported variants and pending hardware checks. Merge source-only experimental variants with explicit qualification status when appropriate; do not advertise performance. Do not let absence of CUDA block Metal or runtime work.
+
+### I1 — Integrate reviewed attention backend (one small PR per backend)
+
+**Owns:** attention.py, model.py/evaluator.py only as needed and scoped existing tests, after explicit coordinator handoff. **Depends:** E2 + relevant K5. No simultaneous I2/R2 edits to shared modules.
+
+- Plug the actual backend into E2's single attention call, preserving existing common layout/model/scoring; no extra evaluator. Metadata device transfer once per batch/required layer config, actual native parameters passed, no repeated allocations or probes in every layer/forward. Dedicated direct path must consume original contiguous unique K/V; stock paged/gathered/prefix-prefill remain separate comparator paths, never silent fallback claimed as direct kernel.
+- Verify exact native operation invocation and shape/dtype/device, sibling isolation and selected-token parity where locally possible; unsupported hardware/config rejected or explicit known fallback. Separate 'entered Python function', 'kernel imported', 'kernel executed', 'numerically qualified'. Backend version or config name alone is not dispatch proof. Preserve eval/training restoration. Avoid loader duplication.
+
+**Acceptance:** tiny local end-to-end parity for available backend and public evaluator path; prepared real Hopper test commands for CUDA; truthful unqualified status. Report actual execution counts. Keep generic runtime model-independent. No dataset or output math changes.
+
+### I2 — Integrate reviewed output-scoring backend
+
+**Owns:** scoring/model/evaluator modules only where needed, after exclusive handoff. **Depends:** E1 and relevant reviewed S2 + K5. Packed path must use same scoring operation when E2 available; don't fork it.
+
+- Connect kernel to actual selected hidden states without full projection or second trunk forward. Deduplicate shared predictor states, exact one LSE/state, rank no LSE, arbitrary conditional NLL and native LM argmax. Preserve explicit native fallback/reference and strict selection semantics. Reuse E1/E2 result assembly and audit option. Count actual projected rows/candidate pairs/normalizations/forwards, not theoretical intent. No unrelated attention redesign.
+
+**Acceptance:** native/reference vs integrated selected scoring on identical inputs, actual skipped full head and one trunk forward, proxy/normalized labeling and correct MC/schema/LM behavior. Prepare GPU parity/benchmark commands without CUDA execution. Keep runtime simple; no duplicate adapters.
+
+## 12. Independent stratified sampling and population weighting
+
+These tasks are opt-in and developed in **a separate worktree**, not mixed into kernel/data tasks. R1 can run as soon as D1 exists; R2 waits for exclusive runtime ownership, not hardware qualification. No adaptive Neyman allocation in initial implementation (future experiment only).
+
+### R1 — Embedding-based nested sampling ranks
+
+**Owns:** dataset/rank.py and rank tests. **Depends:** D1. **Deliverable:** independently versioned ranking metadata over the stock full rendered dataset; not new prompt rendering.
+
+- Agree default embedding model and minimal clustering strategy before implementation; pin model revision, actual embedding/preprocessing settings, clustering seed/parameters. Embed question/context only, without gold labels or answer leakage. Allow another user-preferred embedding model or supplied matrix aligned by stable question IDs; validate exact ID coverage, dimensions and provenance. Do not add a provider framework or a heavy embedding dependency to runtime. Use small supplied embeddings for local tests, no large encoder without approval.
+- Within each task form a small number of semantic strata. Seeded random permutation without replacement inside each stratum; deterministic proportionally interleaved nested sampling rank. A cap n selects ranks <=min(n,N_t); every larger cap includes smaller cap. Choose and document allocation/rounding and small-stratum coverage rules. Avoid too many strata for cap16. Sampling within strata stays random (not deterministic nearest-centroid representatives); changing embedding model changes rank identity. Fixed rank makes training monitoring reproducible. Different seeds enable later estimation experiments.
+- Freeze demonstration selection independently of cap using full-population stock-rendered prompts; preserve original stock full sample/prompt identity. Do not reuse cap-specific stock prompts and label them stratified. Stock cap16/cap500/full configurations unchanged, because stock caps affect few-shot draws. No per-cap duplicated prompts, per-cap boolean column proliferation or rerendering/re-tokenization solely for a rank change.
+- Sidecar keyed by stable question IDs/task: stratum ID, sampling rank, N_t, N_{t,h}, seed, embedding model/revision/text preprocessing/clustering configuration, dataset fingerprint and rank content hash. Rank artifact independent of rendered dataset. Provide one reproducible offline generation command, allow user-supplied alternative ranks, validation that ranks are a complete permutation and strata/population counts match source. Do not publish without rights/authorization.
+
+**Acceptance:** small deterministic embeddings/fixtures; seeded reproducibility, changed embedding matrix generates valid alternative ranks, nesting at caps 16/128/500/full (use a sufficiently sized synthetic population), no duplicate/missing IDs, coverage and population counts, identical full prompts. Rank sidecar can be rebuilt without rendering/tokenization. No evaluator/attention modifications in R1.
+
+### R2 — Stratified selection, estimators and uncertainty
+
+**Owns:** data.py/evaluator.py and existing evaluator tests by exclusive handoff; no concurrent I1/I2/E2. **Depends:** R1, D3, E2. **Deliverable:** opt-in stratified cap and population weighting computed from same per-task results. No new inference pipeline.
+
+- Select nested ranks from full rendered/prepared rows by stable ID, preserving required row/option/score identity and cache reuse. Use full task/stratum population sizes from verified metadata, not observed sample counts or packed token counts. Do not reorder or modify native stock evaluation behavior unless opt-in. Track selected protocol, rank artifact fingerprint, cap, seed, actual sample/population/coverage counts and any crop/skip. Report missing strata explicitly; do not silently estimate their means from other strata. If requested cap is too small for full stratum coverage, expose the limitation (invalid/incomplete estimate or agreed explicit fallback), not a falsely unbiased metric.
+- For task t, stratum h, estimate accuracy `a_hat_t = sum_h (N_th/N_t) * a_hat_th`. This corrects disproportionate allocations/rounding when all required strata are represented. Center with stock random baseline `c_t = (a_hat_t-b_t)/(1-b_t)`. Standard equal-task aggregation remains default. Optional `w_t(alpha)=N_t^alpha / sum_j(N_j^alpha)` and `C_alpha=sum_t w_t*c_t`; alpha=0 equal-task, alpha=1 population-weighted centered CORE, intermediate alpha optional. Label weighted metric separately; task size does not define capability importance. Recompute from same task results for another alpha without inference. Weights normalize over the explicitly evaluated task set; never substitute sample counts for N_t. Opt-in weighting can also be applied to valid stock task results without altering their sampling protocol.
+- When sampling without replacement with fixed stratum counts, finite-population variance for a task: `sum_h (N_th/N_t)^2 * (1-n_th/N_th) * s_th^2/n_th`, where `s_th^2` is the sample variance (binary correctness), with census strata contributing zero. For independent task samples, aggregate variance `sum_t (w_t/(1-b_t))^2 * Var(a_hat_t)`. Report standard error and clearly labeled approximate interval only when estimable/appropriate; n=0 or noncensus n=1 lacks variance/coverage information, degenerate small samples are not proof of certainty. Account for actual sampling design; no invalid uncertainty estimates when selection is outcome-dependent or additional examples skipped. Full population alpha=0 matches stock full CORE for same inputs/demos. Distinguish estimation uncertainty from numerical kernel drift and from model-to-model paired change; do not imply nested evaluation scores are independent.
+
+**Acceptance:** deterministic hand-calculated strata, proportional/disproportionate sample weights, missing/singleton/census cases, alpha=0/1/intermediate, no extra forward for aggregation, rank selection/cache reuse, full-population equivalence. Standard stock protocol unchanged. No adaptive allocation or unrelated runtime refactoring.
+
+### R3 — Compare sampling estimators (later research evaluation)
+
+**Owns:** analysis using existing outputs; if runner changes needed, exclusive benchmark handoff after B1. **Depends:** R2, suitable full-checkpoint results and applicable benchmark support. Compare ordinary seeded random sampling with nested embedding-stratified sampling at matched per-task caps and/or matched compute, multiple independent seeds and trained checkpoints. Use the same frozen full-population prompts for fair comparison of sampling estimators; report stock cap-dependent few-shot protocol separately. Estimate error relative to full population, bias/variance/RMSE, interval coverage when estimable, runtime/cost and task-level behavior. No claim stratification improves accuracy until measured. Do not add adaptive allocation without separate decision. Larger GPU experiments pending authorization.
+
+## 13. Benchmarking and qualification — one runner, not a suite of step scripts
+
+### B0 — Minimal common benchmark runner
+
+**Owns:** benchmarks/run.py, optional benchmarks/reference.py if needed. **Depends:** E1. GPT-Lab glue remains A1-owned unless handed off. **Deliverable:** one runner with configurable arms, caps, checkpoint/model, device, row/token budget, warm repeats and audit/timing mode. Avoid one file per experiment; share CLI and result/measurement code. Model benchmarks use an already-loaded model in evaluator; runner may construct tiny local model or load authorized checkpoint. No extra production dependencies just for reporting.
+
+- Stock reference and ordinary cross-question batching; prepared vs cold data loading (Python/Rust), native full vs selected head, candidate rank/exact as applicable. Compare same exact inputs, tokenizer, stock config, cap, precision, crop, answer order and model state. Validate actual token IDs, logical positions and score spans before parity claims. Report per-task counts, CORE, per-token/option NLL drift for exact modes, winner/margin agreement for rank proxy, LM decisions. Missing/duplicate IDs fail audit; don't compare just lengths or intersection of result sets. Audit detailed outputs separate from timed execution.
+- Include actual warm/cold timing definitions, synchronize device at measurement boundaries, separate setup/JIT/compile from warm runs; multiple matched repetitions, report median and individual times/variation. Avoid always comparing cold first arm vs warm second. No unrealistic laptop settings or local full checkpoint. Keep one measurement helper only when reused. All results ignored. B1 expands same runner incrementally as implementations arrive.
+
+**Acceptance:** executable tiny CPU smoke and appropriate small MPS check, matched reference/results and actual bounded layouts; basic timings and counts. No claim untested hardware support. Provide reproduction command, not checked-in JSON or result summaries.
+
+### B1 — Incremental experiment arms and accounting
+
+**Owns:** same B0 paths; serialize worker ownership. **Depends:** B0, E2 and each applicable reviewed integration; not all GPU backends. Deliver distinct arms using existing APIs/reference helpers. Do not recreate whole legacy benchmark suite. Experimental comparators may remain archived/pending if not yet runnable; record exact qualification limitations and commands instead of treating a note as execution evidence.
+
+Required matched comparisons (include only supported/runnable arms in actual timing, prepare unavailable ones explicitly):
+
+| Arm | Hypothesis / representation |
+|---|---|
+| Stock independent / ordinary batched FA3 and FA4 | Duplicate prompt states, native actual attention. Verify correct native API, not HF flash_attention_2 mislabeled FA3. |
+| Cross-question ordinary batching | Less dispatch overhead at same semantic work. |
+| Gathered varlen packed Torch/FA3/FA4 | Prompt computed once, branch K/V gathered; not direct custom attention. |
+| Stock paged shared-prefix FA3 | Temporary pages per layer, complete prompt-page sharing and correct partial-boundary copies. Use public API, not a duplicate private CUDA launcher. |
+| Original PR #63 paged prototype | Distinct historical approach, preserve its research reference and run only if qualified/available; don't silently replace it or port broken infrastructure. |
+| Prefix prefill + parallel teacher-forced suffix | One prompt prefill, batched suffix branches (bounded chunks), temporary K/V discarded; not persistent generation cache or serial per-answer decode. |
+| Direct FA4 mask-only | Correct contiguous branch mask, may compute masked tiles. |
+| Direct FA4 sparse | Same unique tensors, skip wholly masked tiles. |
+| Direct FA3 | Approved contiguous branch tile traversal. |
+| Native/custom scoring | Native selected GEMM+CE, shared candidate-only rank, exact shared LSE, exact arbitrary selected NLL; one trunk pass. |
+| MPS native SDPA / stock Metal / gathered / direct Metal | Independent M2 experiment; no comparison against H100. |
+
+Comparator correctness: construct independent ordinary attention from actual valid row lengths/padding, not the first causal mask row; use correct native Q/K/V axes and scale/window/softcap. For paged comparator, page table follows actual branch path (never sibling range); share complete pages, copy partial prompt boundary then suffix contiguously, correct per-sequence used lengths and bottom-right causal suffix alignment; verify logical reconstruction and native supported page sizes. This work belongs only to comparator, not dedicated path. Avoid reintroducing old paged launcher bugs or making an unnecessary custom implementation to benchmark stock attention. For prefix-prefill compare matched output semantics and count all prefill/suffix forwards, including repeated projection. GPU-only comparators stay unqualified until actually tested.
+
+**Measurement contract:**
+
+- Matched checkpoint, input IDs/example IDs, scored spans, task cap, batch/width constraints, precision/autocast, windows and crop policy. Compare cumulative improvements and isolated components at identical workload: batching, offline rendering/Rust, selected head, candidate rank/exact, packed layout, direct kernel, real overlap. Use actual completed questions for throughput and correct denominators. Never declare a faster incomplete run a win.
+- Separate dataset fetch/render/tokenization, prepared cold/warm loading, collation, layout/device metadata construction, transfer, trunk/attention, output head/normalization, reduction/readback and end-to-end trainer pause. Avoid per-token Python synchronization in timed path. Count actual model forwards, executed real/padded/unique tokens, actual query/key tiles, K/V storage/duplication, actual head rows and candidate dot products, full-vocab LSE/argmax rows, peak allocated memory. Record padding, crops/skips, fallback and what actually executed. Compare allocation/storage and traffic separately; sharing K/V values does not imply identical queries or zero repeated reads.
+- FLOP accounting: explicit convention per operation and actual layout. Trunk excludes output head if head counted separately; do not add padded full-head work to selected rows. Include all repeated forwards and actual attention tile work (distinguish theoretical valid pairs from tiles actually executed; if unavailable label estimate). Candidate-only costs reflect candidate dots, exact full-vocab normalization reflects actual projected rows/reductions. Achieved TFLOP/s = estimated/observed executed FLOPs / timed seconds / 1e12; disclose what is modeled vs profiled. Forward MFU uses clearly stated theoretical hardware peak for appropriate dtype/device, not measured GEMM throughput as if theoretical peak. Measured GEMM efficiency a separate diagnostic. Do not claim precise MFU from unknown work or mix different model/device settings.
+- Real overlap: compare synchronous loading/transfer/compute with genuine asynchronous scheduling, matched inputs and sync boundaries; verify actual overlap with profiler/traces, events/streams/nonblocking transfer where supported. No assumption that ordering a copy before forward causes concurrency. The earlier 1.015x MPS transfer-order experiment did not establish genuine overlap or custom-kernel speedup. MPS unified memory differs; report MPS findings only. Serialize MPS timing, prepare Hopper overlap experiment without executing it until authorized.
+- Correctness: exact scores use normalized NLL drift and near-tie analysis; rank proxies use winner agreement and additive-invariant gaps/margins. Compare actual per-token values, input and score identities, per-task centered CORE and full rank coverage. Unsupported settings fail or explicitly recorded fallback, never counted as custom speed. Record source/build/exec qualification separately. If a kernel changes winners/CORE outside agreed tolerance, investigate native semantics before performance claims. No performance threshold invented without user agreement.
+
+**Acceptance:** runnable common runner for available arms; exact comparison and actual work reports, cold/warm separation, reproducible commands, no local result files in Git. Prepared commands for remaining supported CUDA arms; no fake timings. B1 remains incremental: add only distinct reviewed hypotheses; no numbered scripts or duplicated reporting framework.
+
+### Q-METAL — End-to-end M2 qualification (independent experiment)
+
+**Depends:** I1 Metal + applicable B1 arms, K4b isolated correctness. Reserve a quiet local timing slot. Use only permitted tiny models/contexts/rows. Compare identical checkpoints/questions in native MPS SDPA, stock Metal if supported, gathered packed and direct Metal (plus native selected scoring as appropriate). Report actual kernel execution, numerical parity, layout/transfer overhead, allocated/peak memory, latency and variation. Separate compilation and warm timings. No claim about H100; do not abandon CUDA hypothesis based on these results. Store results outside Git. Only fix demonstrated owning-module defects through a new scoped assignment; don't edit source during timing.
+
+### Q-H100 — Hopper qualification (prepare now, execute only when authorized)
+
+**Depends for each prepared command:** relevant reviewed I1/I2/K5 and B1 arm. **Execution additionally requires explicit GPU authorization.** No provisioning, running CUDA tests, publication or cost commitments in initial rewrite. Record hardware/toolchain blockers separately. GPU absence is not a reason to block all other PRs or remove research code.
+
+- Build/check ABI/load actual local artifacts on target Torch/CUDA/SM90a, verify actual supported BF16 dims 64/128, MHA/GQA, native full/sliding attention, scale/softcap, unequal lengths and partial tile boundaries. Validate isolated numerical parity, then tiny and trained-model end-to-end parity (HF SmolLM2 and GPT-Lab checkpoints subject to access/approval). No source-only or skipped test counted as pass. Include original historical comparator only if actually recovered and valid.
+- Prepare cap16, cap500, full CORE commands, matched native stock and cumulative/isolated optimized arms; multiple warm repeats, actual task coverage, NLL/winner/LM/CORE drift, memory, actual executed work and achieved throughput, profiler overlap. Use approved GPU budget and benchmark sizes only after authorization. Do not use M2 tiny timing as predictive speedup. Native selected GEMM+CE vs streamed exact output kernel may favor native; let measured evidence determine default. Keep original hypotheses accessible until evaluated; no automatic deletion based on missing data.
+- Publication is separate: after source/build/import/isolated/model parity qualification, verify rights/namespace and obtain authorization, publish via standard HF tooling and pin actual immutable commit. Do not require publication to qualify. If a backend is unqualified, it stays experimental or unavailable by default, with transparent status.
+
+## 14. Definition of completion and live record
+
+A worker task is complete only when its agreed implementation scope and scoped tests are verified, full diff is reviewed, and remaining hardware/rights limitations are explicitly identified. A source-only kernel PR can be merged as experimental; that is not a successful kernel benchmark. Do not report the entire package complete until the actual requested workflows and applicable integrations are satisfied. Independent research experiments may remain blocked on hardware/access without blocking completed runtime tasks.
+
+Coordinator: keep one live handoff record per assigned task (not another orchestration database). At each review/merge, update table status and append actual evidence below. Record the approved P1 contracts and later design decisions here so each worker has sufficient context. Summarize current ready tasks, exclusive owners, blocked dependencies and next user decision if needed. Do not create additional goals or perform unrelated cleanup.
+
+### Approved contract/decision records (coordinator fills)
+
+- Contract / task ID:
+- Decision, exact agreed signature/schema and constraints:
+- Alternatives considered only if unresolved at checkpoint:
+- User approval or already-settled requirement:
+- Commit SHA and affected workers:
+
+### Task handoff and review records (coordinator fills)
+
+- ID / owner / worktree / branch / base SHA:
+- Owned paths / prerequisite SHAs / status / PR:
+- Implementation and scope verification:
+- Tests/commands actually executed and outcomes:
+- Net LOC / complete diff review / independent reviewer:
+- Pending hardware/build/rights checks / blockers / deviations:
+- Review decision / merge SHA / released paths / next ready tasks:

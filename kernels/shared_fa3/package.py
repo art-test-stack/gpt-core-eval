@@ -1,7 +1,7 @@
 """Stage a prebuilt Hopper kernel for the Hugging Face Kernel Hub.
 
 From a core-eval checkout, run:
-  python -m core_eval.kernels.package_fa3 --output /tmp/fa3-hub
+  python kernels/shared_fa3/package.py --output /tmp/fa3-hub
   kernel-builder upload /tmp/fa3-hub --repo-id OWNER/core-eval-shared-fa3
 
 Use --binary with a shared library already built from these sources. Put the
@@ -67,7 +67,7 @@ def package(binary, output):
         (variant / "__init__.py").write_text(LOADER)
         license_text = distribution("core-eval").read_text("LICENSE")
         if license_text is None:  # Editable source checkout with egg-info rather than wheel metadata.
-            license_text = (Path(__file__).resolve().parents[4] / "LICENSE").read_text()  # repo root
+            license_text = (Path(__file__).resolve().parents[2] / "LICENSE").read_text()  # repo root
         (variant / "LICENSE-core-eval").write_text(license_text)
         for filename, upstream in {
             "LICENSE-FlashAttention": f"Dao-AILab/flash-attention/{FLASH_REV}/LICENSE",

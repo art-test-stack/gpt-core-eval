@@ -6,7 +6,7 @@ stock flash-attn 3 varlen API. load_fa4_varlen: flash-attn>=4 varlen entry.
 
 import torch
 
-# Pinned provenance for the precompiled artifact (see core_eval.kernels.package_fa3).
+# Pinned provenance for the precompiled artifact (see kernels/shared_fa3/package.py).
 FA3_KERNEL_REPO = "core-eval-shared-fa3"
 FLASH_REV = "0816ef12f424c6ec94b057a72c275b14f6e6edb2"  # Dao-AILab/flash-attention port
 KERNEL_VARIANT = "torch211-cxx11-cu128-x86_64-linux"

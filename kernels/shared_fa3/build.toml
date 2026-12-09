@@ -1,0 +1,25 @@
+# HF Kernels / kernel-builder project for the shared-K/V FA3 SM90a forward kernel.
+# Independent kernel project: compiled ONCE per supported target configuration on
+# a GPU host (CUDA 12.8, torch 2.11.0+cu128, SM90a), never during evaluation or
+# package installation. Build + stage the precompiled artifact (GPU host):
+#   python kernels/shared_fa3/build.py            # compile for sm_90a
+#   python kernels/shared_fa3/package.py --output /tmp/fa3-hub   # stage HF Kernels artifact
+# Publication to the Hub happens only at a pinned immutable revision
+# (core_eval.kernel_loader.KERNEL_ARTIFACT_REVISION); unpinned loads are rejected.
+
+[general]
+name = "core-eval-shared-fa3"
+version = "0.1.0"
+description = "Shared-K/V FlashAttention-3 varlen forward for packed CORE suffix scoring (SM90a, BF16, head dim 64/128)"
+
+[build]
+python-depends = ["torch==2.11.0+cu128"]
+
+[torch]
+src = ["shared_fa3.cu"]
+# public tensor-only interface exported by the extension
+functions = ["forward"]
+
+[cuda]
+cuda-version = "12.8"
+arch = ["sm_90a"]

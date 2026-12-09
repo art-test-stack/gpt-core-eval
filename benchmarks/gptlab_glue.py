@@ -97,16 +97,24 @@ class GPTLabAdapter:
         return self.model.loss_fn(logits.float(), targets, reduction="none").view(-1)
 
     def head_metadata(self):
-        """Explicit output-head metadata for core_eval.scoring (repo-specific):
-        the native lm_head weight/bias, the trimmed vocab size the model scores
-        over (the forward trims logits[..., :vocab_size]), and the softcap."""
+        """Explicit output-head metadata for core_eval.scoring, matching the
+        pinned GPT-Lab native forward (gpt_lab @ 3a2b132, model/dumas.py):
+        logits = lm_head(x) in the head dtype -> trimmed to config.vocab_size
+        -> float() upcast -> softcap * tanh(logits / softcap) with
+        softcap = config.softcap (NOT logits_softcap) in fp32 -> loss_fn in
+        fp32. core_eval.scoring's contract (round to head dtype, then fp32
+        softcap + loss) reproduces exactly this."""
         model = self.model
         lm_head = getattr(model, "lm_head", None)
         if lm_head is None:
             raise AttributeError("GPTLabAdapter.head_metadata requires model.lm_head")
         cfg = getattr(model, "config", None)
-        vocab = getattr(model, "vocab_size", None) or getattr(cfg, "vocab_size", None)
-        softcap = getattr(model, "logits_softcap", None) or getattr(cfg, "logits_softcap", None)
+        vocab = getattr(cfg, "vocab_size", None)
+        if vocab is None:
+            vocab = getattr(model, "vocab_size", None)
+        softcap = getattr(cfg, "softcap", None)
+        if softcap is None:
+            softcap = getattr(model, "softcap", None)
         return {"weight": lm_head.weight, "bias": getattr(lm_head, "bias", None),
                 "vocab_size": int(vocab) if vocab is not None else None,
-                "softcap": float(softcap) if softcap else None}
+                "softcap": float(softcap) if softcap is not None else None}

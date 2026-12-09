@@ -22,7 +22,7 @@ import torch
 import torch.nn.functional as F
 
 # Optional forward-only CUDA output-scoring kernel (kernels/output_scoring.cu,
-# built via `python -m core_eval.kernels.build_output --install`). When absent
+# built via `python kernels/output_scoring/build.py --install`). When absent
 # (CPU/MPS hosts, or not built yet) every mode below uses the PyTorch reference
 # composition and records backend_used="torch"; nothing here claims fused-kernel
 # performance until the kernel is compiled and benchmarked on GPU.
@@ -43,7 +43,7 @@ def _resolve_backend(backend):
     if backend == "cuda" and _cuda_out is None:
         raise RuntimeError(
             "CUDA output-scoring kernel not built; run "
-            "`python -m core_eval.kernels.build_output --install` on a host with "
+            "`python kernels/output_scoring/build.py --install` on a host with "
             "nvcc + a CUDA torch build (GPU-side only)")
     if backend == "torch":
         return "torch"
@@ -255,6 +255,8 @@ def score_single_token_batch(adapter, prompts, targets_per_q, pad_token_id, devi
         raise ValueError(mode)
     be = _resolve_backend(backend)
     E = len(prompts)
+    if E == 0:
+        return []
     nll_rows = []
     from .data import stack_sequences
     ids = stack_sequences(prompts, pad_token_id)
@@ -279,12 +281,24 @@ def score_single_token_batch(adapter, prompts, targets_per_q, pad_token_id, devi
     else:
         hidden = adapter.hidden_at(ids, flat)                    # (E, d), projection skipped
         if be == "cuda":
+            weight, bias, sc = _cuda_head_args(adapter, hidden, None)
+            counts = [len(t) for t in targets_per_q]
+            tg_all = torch.cat([torch.as_tensor(t, dtype=torch.long, device=device)
+                                for t in targets_per_q])
+            # candidate logits need one row per (question, choice) ...
+            hidden_rep = hidden.repeat_interleave(counts, dim=0).contiguous()
+            cand_all = _cuda_out.candidate_logits(hidden_rep, weight, tg_all, bias, sc)
+            # ... but the full-vocab LSE is computed ONCE per unique predictor
+            # state (the E prompt rows) and reused across that question's
+            # choices; rank mode never computes it
+            lse = _cuda_out.streaming_lse(hidden, weight, bias, sc) \
+                if mode == "candidate_exact" else None
+            off = 0
             for e in range(E):
-                tg = torch.as_tensor(targets_per_q[e], dtype=torch.long, device=device)
-                # one fused launch per question: exact streams the shared LSE
-                # in-kernel; rank never touches the full vocab
-                nll_rows.append(fused_candidate_nll_cuda(
-                    adapter, hidden[e:e + 1], tg, exact=(mode == "candidate_exact")).reshape(-1))
+                c = counts[e]
+                cand = cand_all[off:off + c]
+                nll_rows.append((lse[e] - cand) if lse is not None else (-cand))
+                off += c
             be_used = "cuda"
             kind = "nll" if mode == "candidate_exact" else "ranking_proxy"
         else:

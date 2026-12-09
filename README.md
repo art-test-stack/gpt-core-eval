@@ -101,19 +101,28 @@ fingerprint is derived from the vocab + special tokens when possible and an
 ## Layout
 
 ```
-src/core_eval/
-├── __init__.py     # public API
-├── data.py         # bundle download/verify, stock-order render/tokenize/crop, fingerprinted cache
-├── dataset.py      # versioned HF dataset of tokenizer-independent preprocessing (cap16/cap500/full)
-├── model.py        # HFAdapter / HFTokenizerAdapter, inference-mode context
-├── strategies.py   # reference, multi-question batching, selected-position head, single-token
-├── evaluator.py    # CoreEvaluator entry point (stock-shaped results)
-├── hopper.py       # shared-prefix layout + attention backends (torch oracle, fa3_varlen, fa4_varlen) + prefill/batched-suffix comparator
-├── scoring.py      # output-scoring modes: PyTorch reference + optional forward-only CUDA kernel
-├── rust_loader.py  # guarded loader for the optional Rust loader (CEPB prepared cache + CETX dataset blobs)
-├── kernel_loader.py # guarded loader for the optional precompiled Hopper kernel (pinned revision)
-└── kernels/        # CUDA sources + build/packaging (shared-prefix FA3 SM90a; forward-only output scorer)
-benchmarks/         # runnable benchmark entry points (see below)
+Three independent workflows:
+
+- `src/core_eval/`  — the evaluation package (runtime only; install via pyproject.toml):
+    ├── __init__.py     # public API
+    ├── data.py         # bundle download/verify, stock-order render/tokenize/crop, fingerprinted cache
+    ├── dataset.py      # runtime loading of the versioned dataset (manifest, CETX blobs, Rust loader, integrity)
+    ├── model.py        # HFAdapter / HFTokenizerAdapter, inference-mode context
+    ├── strategies.py   # reference, multi-question batching, selected-position head, single-token
+    ├── evaluator.py    # CoreEvaluator entry point (stock-shaped results)
+    ├── hopper.py       # shared-prefix layout + attention backends (torch oracle, fa3_varlen, fa4_varlen)
+    ├── scoring.py      # output-scoring: PyTorch reference + optional forward-only CUDA kernel
+    ├── rust_loader.py  # guarded loader for the optional Rust loader (CEPB prepared cache + CETX blobs)
+    └── kernel_loader.py # guarded loader for the optional precompiled Hopper kernel (pinned revision)
+- `kernels/`        — independent HF Kernels projects, built once per target on GPU hosts
+                    (never during evaluation or package install):
+    ├── output_scoring/ # forward-only output-scoring kernel: output_scoring.cu + build.toml + build.py
+    └── shared_fa3/     # shared-K/V FA3 SM90a kernel: shared_fa3.cu + build.toml + build.py + package.py
+- `dataset/`        — standalone renderer for the tokenizer-independent CORE preprocessing
+                      (cap16/cap500/full), run once per dataset revision; published to HF
+                      Datasets only when redistribution rights are established.
+
+benchmarks/         # runnable benchmark entry points (stock + experimental comparators)
 tests/              # dependency-free unit tests (python -m pytest tests/)
 results/            # measured JSON reports + README with the numbers
 ```
@@ -144,7 +153,7 @@ $PY benchmarks/step4_strict.py   --model hf-nano --device mps --cap 16 --clamp-c
 $PY benchmarks/step5_verify.py   --model hf-nano --device mps --cap 16 --clamp-crop
 $PY benchmarks/parity_stock.py   --model hf-nano --device mps --cap 16 --clamp-crop --skip-full
 # Hopper only (needs nvcc + CUDA torch): build the forward-only output-scoring kernel
-$PY -m core_eval.kernels.build_output --install    # then step3_scoring_kernel.py --backend cuda
+$PY kernels/output_scoring/build.py --install    # then step3_scoring_kernel.py --backend cuda
 # no --out: local runs write to .tmp/codex/benchmarks/m2/ (never committed); on Hopper
 # (CUDA device) the default is results/ for committed verified summaries
 ```
@@ -180,7 +189,7 @@ $PY benchmarks/step2_dataloading_audit.py --model smollm2 --device cuda --cap 16
 $PY benchmarks/step2_batching.py --model gptlab-tiny --device cuda --cap 16
 $PY benchmarks/step2_batching.py --model smollm2 --device cuda --cap 16
 # 3) output scoring: build the forward-only CUDA kernel first, then all modes
-$PY -m core_eval.kernels.build_output --install
+$PY kernels/output_scoring/build.py --install
 $PY benchmarks/step3_head.py --model gptlab-tiny --device cuda --cap 16
 $PY benchmarks/step3_head.py --model smollm2 --device cuda --cap 16
 $PY benchmarks/step3_scoring_kernel.py --model smollm2 --device cuda --cap 16 --backend cuda
@@ -277,16 +286,17 @@ Branch-local positions keep RoPE identical to the stock per-option rows; prompt 
 stays causal, siblings and unrelated questions stay isolated, and sliding windows follow
 branch-local positions. RoPE scaling is checked before sharing states across differently
 sized forwards. On non-Hopper hardware every kernel path reports a fallback reason and the
-MPS path stays usable. The custom Hopper kernel source lives **in this package** at `src/core_eval/kernels/`
-(`shared_fa3.cu` reuses FlashAttention's Hopper tile-loading logic via the pinned FA3
-port + CUTLASS, with the shared-K/V page tile-table dispatch adapted from GPT-Lab PR
-#63; `build_fa3.py` compiles for SM90a; `package_fa3.py` stages the precompiled,
+MPS path stays usable. The custom Hopper kernel sources live outside the package at `kernels/` (independent HF Kernels projects: `kernels/output_scoring/`, `kernels/shared_fa3/`)
+(`kernels/shared_fa3/shared_fa3.cu` reuses FlashAttention's Hopper tile-loading logic via
+the pinned FA3 port + CUTLASS, with the shared-K/V page tile-table dispatch adapted from
+GPT-Lab PR #63; `kernels/shared_fa3/build.py` compiles for SM90a; `kernels/shared_fa3/package.py`
+stages the precompiled,
 revision-pinned Hugging Face Kernels artifact `core-eval-shared-fa3`, variant
 `torch211-cxx11-cu128-x86_64-linux`, with LICENSE/NOTICE/provenance bundled).
 `core_eval/kernel_loader.py` loads it at runtime on Hopper only (guarded; MPS/CPU never
 import it) and falls back to flash-attn's FA3 varlen / FA4 or the torch oracle. (The
-loader module is named `kernel_loader` because a `kernels.py` module would collide with
-the `kernels/` source package — the package shadows the module.) The Rust data-loading
+loader module is named `kernel_loader` because the top-level `kernels/` directory would
+shadow the HF `kernels` library on sys.path.) The Rust data-loading
 path lives in `rust/core_eval_dataloader/` (build: `benchmarks/build_dataloader.sh`);
 `core_eval/rust_loader.py` loads it when built and `core_eval.data.PreparedCache`
 falls back to the Python `torch.load` baseline otherwise — both are benchmarked in

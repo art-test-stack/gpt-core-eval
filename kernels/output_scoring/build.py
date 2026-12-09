@@ -1,6 +1,6 @@
 """Build/install the forward-only CUDA output-scoring extension.
 
-  python -m core_eval.kernels.build_output --install
+  python kernels/output_scoring/build.py --install
 
 Requires nvcc and a CUDA-enabled torch build (this is GPU-toolchain work; on
 CPU/MPS hosts the build is skipped and core_eval.scoring reports the PyTorch
@@ -33,7 +33,7 @@ def build(build_dir, verbose=False):
         print("[build_output] no CUDA toolchain (torch built without CUDA and/or no "
               "CUDA_HOME/nvcc); skipping compile. The PyTorch reference path in "
               "core_eval.scoring stays active. On a Hopper host with a cu12x torch: "
-              "python -m core_eval.kernels.build_output --install",
+              "python kernels/output_scoring/build.py --install",
               file=sys.stderr)
         return None
     arch_list = os.environ.get("TORCH_CUDA_ARCH_LIST", "9.0a")
@@ -86,7 +86,7 @@ def main():
     if mod is None:
         print("[build_output] skipped (no CUDA toolchain/device); scoring stays on the "
               "PyTorch reference path. On a Hopper host: "
-              "python -m core_eval.kernels.build_output --install")
+              "python kernels/output_scoring/build.py --install")
         return 1
     print(f"[build_output] built {EXT_NAME}: {mod.__file__}")
     if args.install:

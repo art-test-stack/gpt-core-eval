@@ -94,6 +94,10 @@ def render_prompts_lm(item, continuation_delimiter, fewshot_examples=None):
     return [prompt_without, prompt_with]
 
 
+def sha256_bytes(b):
+    return hashlib.sha256(b).hexdigest()
+
+
 def sha256_file(path, chunk_size=1 << 20):
     h = hashlib.sha256()
     with open(path, "rb") as f:

@@ -1,0 +1,25 @@
+# HF Kernels / kernel-builder project for the forward-only output-scoring kernel.
+# This is an independent kernel project: it is compiled ONCE per supported target
+# on a GPU host with the CUDA toolchain, never during evaluation or package
+# installation of core_eval. Build/install (GPU host, nvcc + CUDA torch):
+#   python kernels/output_scoring/build.py --install
+# The built module `_core_eval_output_scoring` is then importable by name and
+# core_eval.scoring dispatches to it (see tests/test_scoring_gpu.py for the
+# prepared GPU checks).
+
+[general]
+name = "core-eval-output-scoring"
+version = "0.1.0"
+description = "Forward-only output scoring (candidate logits, streamed LSE, fused candidate NLL) for CORE evaluation"
+
+[build]
+python-depends = ["torch>=2.6"]
+
+[torch]
+src = ["output_scoring.cu"]
+# public tensor-only interface exported by the extension
+functions = ["candidate_logits", "streaming_lse", "fused_candidate_nll"]
+
+[cuda]
+# Hopper target; arch flags also come from TORCH_CUDA_ARCH_LIST in build.py
+cuda-version = "12.8"

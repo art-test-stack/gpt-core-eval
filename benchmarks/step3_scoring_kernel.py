@@ -42,7 +42,7 @@ def main():
     p.add_argument("--near-tie-tol", type=float, default=1e-6)
     p.add_argument("--backend", default="auto", choices=["auto", "torch", "cuda"],
                    help="cuda = strict forward-only CUDA output kernel (kernels/output_scoring.cu); "
-                        "requires python -m core_eval.kernels.build_output --install on a GPU host")
+                        "requires python kernels/output_scoring/build.py --install on a GPU host")
     args = p.parse_args()
 
     device = resolve_device(args.device)
@@ -65,7 +65,7 @@ def main():
     if args.backend == "cuda" and not scoring.cuda_output_kernel_available():
         report["pending"] = ("forward-only CUDA output kernel not built on this host "
                              "(needs nvcc + CUDA torch; run "
-                             "`python -m core_eval.kernels.build_output --install` on Hopper)")
+                             "`python kernels/output_scoring/build.py --install` on Hopper)")
 
     single_qs = []   # (label, prepared, prompt, targets)
     multi_qs = []    # (label, prepared)
@@ -104,16 +104,31 @@ def main():
             elapsed = time.perf_counter() - t0
             flips = sum(1 for (label, ex, _, _), w in zip(single_qs, winners)
                         if w != ref[(label, ex.idx)][1])
-            drift = max((abs(a - b) for (label, ex, _, _), ns in zip(single_qs, nlls_all)
-                         for a, b in zip(ns, ref[(label, ex.idx)][0])), default=0.0)
             near = sum(1 for (label, ex, _, _), ns in zip(single_qs, nlls_all)
                        if scoring.near_ties(ns, args.near_tie_tol) and len(ns) > 1
                        and min(m for _, m in scoring.near_ties(ns, args.near_tie_tol)) <= args.near_tie_tol
                        and len(scoring.near_ties(ns, args.near_tie_tol)) > 1)
-            report["single_token"][mode] = {"s": elapsed, "winner_flips_vs_reference": flips,
-                                            "max_abs_nll_drift_vs_reference": drift,
-                                            "questions_with_near_ties": near,
-                                            "backend_used": sorted(be_used)}
+            if mode == "candidate_rank":
+                # ranking proxy (-logit), NOT an NLL: no absolute NLL drift vs
+                # the reference — judge by winner agreement and the relative
+                # margin between best and runner-up proxy score
+                margins = []
+                for ns in nlls_all:
+                    srt = sorted(ns)
+                    if len(srt) > 1:
+                        margins.append((srt[1] - srt[0]) / max(abs(srt[0]), 1e-9))
+                report["single_token"][mode] = {
+                    "s": elapsed, "winner_flips_vs_reference": flips,
+                    "min_rank_margin_rel": min(margins) if margins else None,
+                    "questions_with_near_ties": near, "backend_used": sorted(be_used),
+                    "note": "ranking proxy (-logit), not an NLL: no NLL drift reported"}
+            else:
+                drift = max((abs(a - b) for (label, ex, _, _), ns in zip(single_qs, nlls_all)
+                             for a, b in zip(ns, ref[(label, ex.idx)][0])), default=0.0)
+                report["single_token"][mode] = {"s": elapsed, "winner_flips_vs_reference": flips,
+                                                "max_abs_nll_drift_vs_reference": drift,
+                                                "questions_with_near_ties": near,
+                                                "backend_used": sorted(be_used)}
 
         # ---- multi-token / schema: selected CE vs fused proj+loss vs streamed LSE
         #      vs the ACTUAL fused CUDA NLL kernel (one launch, LSE in-kernel) ----
@@ -187,16 +202,24 @@ def main():
                 elapsed = time.perf_counter() - t0
                 flips = sum(1 for (label, ex, _, _), w in zip(single_qs, winners)
                             if w != ref[(label, ex.idx)][1])
-                drift = max((abs(a - b) for (label, ex, _, _), ns in zip(single_qs, nlls_all)
-                             for a, b in zip(ns, ref[(label, ex.idx)][0])), default=0.0)
-                report["single_token"][f"batched_{mode}"] = {
-                    "s": elapsed, "winner_flips_vs_reference": flips,
-                    "max_abs_nll_drift_vs_reference": drift, "kinds": sorted(kinds),
-                    "forwards": len(groups),
-                    "note": "one prompt row and ONE head row per question per group "
-                            f"(<= {chunk} questions per forward)" if mode != "candidate_rank"
-                            else "ranking proxy (-logit), NOT an NLL" if mode == "candidate_rank"
-                            else ""}
+                entry = {"s": elapsed, "winner_flips_vs_reference": flips,
+                         "kinds": sorted(kinds), "forwards": len(groups),
+                         "note": "one prompt row and ONE head row per question per group "
+                                 f"(<= {chunk} questions per forward)"}
+                if mode == "candidate_rank":
+                    # ranking proxy: winner agreement + relative margin, no NLL drift
+                    margins = []
+                    for ns in nlls_all:
+                        srt = sorted(ns)
+                        if len(srt) > 1:
+                            margins.append((srt[1] - srt[0]) / max(abs(srt[0]), 1e-9))
+                    entry["min_rank_margin_rel"] = min(margins) if margins else None
+                    entry["note"] = "ranking proxy (-logit), not an NLL: no NLL drift reported"
+                else:
+                    entry["max_abs_nll_drift_vs_reference"] = max(
+                        (abs(a - b) for (label, ex, _, _), ns in zip(single_qs, nlls_all)
+                         for a, b in zip(ns, ref[(label, ex.idx)][0])), default=0.0)
+                report["single_token"][f"batched_{mode}"] = entry
 
         # ---- batched readback vs per-item, and overlap with the next forward ----
         qs = [e for _, e, _, _ in single_qs]

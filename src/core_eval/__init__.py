@@ -24,9 +24,8 @@ from .evaluator import CoreEvaluator, STRATEGIES, SCORE_MODES
 from .strategies import (LayoutStats, discover_rank_world, reduce_correct_total,
                          shard_indices)
 from . import dataset, hopper, scoring
-from .dataset import (build_hf_dataset, config_cap, load_dataset_rows,
-                      load_hf_dataset_rows, manifest_tasks, stock_parity_check,
-                      verify_dataset_integrity)
+from .dataset import (config_cap, load_dataset_rows, load_hf_dataset_rows,
+                      manifest_tasks, verify_dataset_integrity)
 from .kernel_loader import capability_report as kernel_capability_report
 from .kernel_loader import hopper_ready, load_fa3_varlen, load_fa4_varlen
 
@@ -39,9 +38,9 @@ __all__ = [
     "ensure_bundle", "EVAL_BUNDLE_URL", "EVAL_BUNDLE_SHA256",
     "BundleHashes", "derive_tokenizer_fingerprint",
     "LayoutStats", "discover_rank_world", "shard_indices", "reduce_correct_total",
-    "hopper", "scoring", "dataset", "build_hf_dataset",
+    "hopper", "scoring", "dataset",
     "load_dataset_rows", "load_hf_dataset_rows", "manifest_tasks", "config_cap",
-    "verify_dataset_integrity", "stock_parity_check",
+    "verify_dataset_integrity",
     "hopper_ready", "load_fa3_varlen", "load_fa4_varlen",
     "kernel_capability_report", "__version__",
 ]

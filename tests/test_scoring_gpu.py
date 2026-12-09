@@ -2,7 +2,7 @@
 
 These are collected but SKIPPED unless a CUDA device is present AND the
 forward-only output kernel (_core_eval_output_scoring, built via
-`python -m core_eval.kernels.build_output --install`) is importable. They are
+`python kernels/output_scoring/build.py --install`) is importable. They are
 NOT executed on CPU/MPS hosts — no GPU work happens here.
 
 What they check on a GPU host:
@@ -43,7 +43,10 @@ pytestmark = pytest.mark.skipif(
 
 def _adapter(dtype=torch.bfloat16, vocab=64, d=32, padded_to=None):
     torch.manual_seed(0)
-    model = DummyLM(vocab=padded_to or vocab, d=d).to(dtype).eval()
+    # the model itself must live on the CUDA device: hidden_at runs the trunk
+    # on the model's device, and _cuda_head_args requires weight and hidden on
+    # the same CUDA device
+    model = DummyLM(vocab=padded_to or vocab, d=d).to(device="cuda", dtype=dtype).eval()
     if padded_to is not None:
         with torch.no_grad():
             model.lm_head.weight.data[vocab:] = 1e4  # padded rows

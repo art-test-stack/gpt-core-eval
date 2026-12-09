@@ -14,6 +14,7 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))  # repo root (dataset/)
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "benchmarks"))
 
 from gptlab_glue import GPTLabAdapter  # repo-specific glue lives under benchmarks/
@@ -481,19 +482,20 @@ def _make_bundle(d):
 
 def test_dataset_build_parity_and_rust_loader():
     import core_eval.dataset as DS
+    import dataset.build as DB
     from core_eval import rust_loader
     with tempfile.TemporaryDirectory() as d:
         bundle = _make_bundle(os.path.join(d, "bundle"))
         out = os.path.join(d, "ds")
-        man = DS.build_hf_dataset(bundle, out, configs={"cap4": 4, "full": -1})
+        man = DB.build_hf_dataset(bundle, out, configs={"cap4": 4, "full": -1})
         assert man["configs"]["cap4"]["num_rows"] == 8  # 2 tasks x 4
         assert man["configs"]["full"]["num_rows"] == 24
         assert man["revision"] and DS.dataset_revision(out) == man["revision"]
         # reproducible: rebuild -> identical revision
-        man2 = DS.build_hf_dataset(bundle, out, configs={"cap4": 4, "full": -1})
+        man2 = DB.build_hf_dataset(bundle, out, configs={"cap4": 4, "full": -1})
         assert man2["revision"] == man["revision"]
         # stock parity (exact strings incl. whitespace/delimiters)
-        rep = DS.stock_parity_check(bundle, out, "cap4")
+        rep = DB.stock_parity_check(bundle, out, "cap4")
         assert rep["parity"] and rep["rows_checked"] == 8, rep["mismatches"]
         # LM rows keep prompt-only AND full text
         rows = DS.load_dataset_rows(out, "cap4", task_label="lm_task", prefer_rust=False)
@@ -527,7 +529,7 @@ def test_dataset_build_parity_and_rust_loader():
                           dataset_config="cap4")
         assert len({fp1, fp2, fp3}) == 3
         # redistribution: no license in the synthetic bundle -> staged
-        st = DS.redistribution_status(bundle, out)
+        st = DB.redistribution_status(bundle, out)
         assert st["redistribution_permitted"] is False
         assert "blocked" in st["action"] or "staged" in st["action"]
 

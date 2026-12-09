@@ -11,6 +11,7 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))  # repo root (dataset/)
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "benchmarks"))
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -314,10 +315,11 @@ def test_warm_run_never_reads_raw_jsonl_or_rows(bundle_dir, adapter, tmp_path):
 
 def test_dataset_path_warm_run_needs_no_bundle_and_checks_cap(bundle_dir, adapter, tmp_path):
     import core_eval.dataset as DS
+    import dataset.build as DB
     from core_eval import CoreEvaluator
     bundle = os.path.join(bundle_dir, "eval_bundle")
     ds_dir = str(tmp_path / "ds")
-    DS.build_hf_dataset(bundle, ds_dir, configs={"cap4": 4})
+    DB.build_hf_dataset(bundle, ds_dir, configs={"cap4": 4})
     ev = CoreEvaluator(bundle_dir, cache_dir=str(tmp_path / "c"), strategy="reference",
                        dataset_dir=ds_dir, dataset_config="cap4",
                        task_labels={"mc_task"})
@@ -343,10 +345,11 @@ def test_dataset_path_warm_run_needs_no_bundle_and_checks_cap(bundle_dir, adapte
 
 def test_manifest_metadata_and_integrity():
     import core_eval.dataset as DS
+    import dataset.build as DB
     with tempfile.TemporaryDirectory() as d:
         bundle = _make_bundle(os.path.join(d, "eval_bundle"))
         out = os.path.join(d, "ds")
-        DS.build_hf_dataset(bundle, out, configs={"cap4": 4})
+        DB.build_hf_dataset(bundle, out, configs={"cap4": 4})
         labels, metas = DS.manifest_tasks(out, "cap4")
         assert labels == ["mc_task", "lm_task"]
         assert metas[0]["task_type"] == "multiple_choice" and metas[0]["label"] == "mc_task"
@@ -377,10 +380,11 @@ def test_manifest_metadata_and_integrity():
 
 def test_pinned_revision_loading():
     import core_eval.dataset as DS
+    import dataset.build as DB
     with tempfile.TemporaryDirectory() as d:
         bundle = _make_bundle(os.path.join(d, "eval_bundle"))
         out = os.path.join(d, "ds")
-        man = DS.build_hf_dataset(bundle, out, configs={"cap4": 4})
+        man = DB.build_hf_dataset(bundle, out, configs={"cap4": 4})
         rows = DS.load_hf_dataset_rows(out, "cap4")  # local: manifest pin default
         assert len(rows) == man["configs"]["cap4"]["num_rows"]
         # wrong explicit revision is rejected

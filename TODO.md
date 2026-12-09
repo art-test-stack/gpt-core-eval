@@ -133,8 +133,8 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | E1 | D3, L1, A1, S1 | src/core_eval/evaluator.py, tests/test_evaluator.py | in_progress (worker e1, rewrite/e1) |
 | E2 | E1 | evaluator.py, tests/test_evaluator.py; other module edits only via approved ownership handoff | pending |
 | K1 | L1, K0-FA4 | FA4-specific mask implementation/isolated tests in shared attention project | merged (PR #11, squash c266005; GPU parity prepared-not-run) |
-| K2a | L1, K0-FA4 | FA4-specific sparse tile metadata and same test family (K1 merged, paths released) | in_progress (worker k2a, rewrite/k2a) |
-| K2b | K1, K2a | FA4-specific sparse execution and same tests | pending |
+| K2a | L1, K0-FA4 | FA4-specific sparse tile metadata and same test family | merged (PR #13, squash 2ef3792) |
+| K2b | K1, K2a | FA4-specific sparse execution and same tests | in_progress (worker k2b, rewrite/k2b) |
 | K3a | L1, K0-FA3 | Read-only FA3 design checkpoint | done (design record below; K3b awaits user approval) |
 | K3b | K3a approved | FA3-specific source and isolated tests | pending |
 | K4a | L1, K0-METAL | Metal-specific source and isolated tests in kernels/shared_prefix_attn | merged (PR #9, squash c8df5cb; experimental, MPS correctness verified, AOT export pending K5) |

@@ -498,12 +498,14 @@ def common_prefix_length(prepared):
 # -----------------------------------------------------------------------------
 
 def fingerprint(bundle_dir, task_meta, cap, tokenizer_fp, max_seq_len, clamp_crop=False,
-                dataset_revision=None, dataset_config=None, bundle_hash=None, data_hash=None):
+                dataset_revision=None, dataset_config=None, bundle_hash=None, data_hash=None,
+                sampling=None):
     """Cache key over (bundle, task data, task meta, cap, tokenizer, context,
     clamp, prepare version) and — on the dataset path — the pinned dataset
     revision + config. bundle_hash/data_hash let callers supply precomputed
     hashes (e.g. from the dataset manifest) so no raw file is read just to
-    compute the key."""
+    compute the key. sampling (default None) is only set by the opt-in
+    stratified protocol so its prepared caches never mix with stock keys."""
     parts = {
         "bundle": bundle_hash if bundle_hash is not None else bundle_sha256(bundle_dir),
         "data_sha256": data_hash if data_hash is not None else data_file_sha256(bundle_dir, task_meta),
@@ -517,6 +519,8 @@ def fingerprint(bundle_dir, task_meta, cap, tokenizer_fp, max_seq_len, clamp_cro
         "fewshot_seed_offset": FEWSHOT_SEED_OFFSET,
         "prepare_version": PREPARE_VERSION,
     }
+    if sampling is not None:
+        parts["sampling"] = sampling
     # Pin the versioned HF dataset (revision + config) when the task data is
     # sourced from it, so prepared caches never mix dataset revisions.
     if dataset_revision is not None:

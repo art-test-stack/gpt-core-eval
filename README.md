@@ -299,3 +299,52 @@ path lives in `rust/core_eval_dataloader/` (build: `benchmarks/build_dataloader.
 `core_eval/rust_loader.py` loads it when built and `core_eval.data.PreparedCache`
 falls back to the Python `torch.load` baseline otherwise — both are benchmarked in
 `benchmarks/step2_dataloading.py`.
+
+## Stratified CORE sampling (opt-in; stock CORE unchanged)
+
+`core_eval/stratified.py` adds an opt-in embedding-based stratified protocol on top of the
+`full` (cap=-1) dataset config. Stock configs, caps and aggregation are untouched
+(`sampling="stock"` is the default everywhere).
+
+Protocol (per task, over the FULL population N_t, reusing the full rendered dataset — no
+re-rendering per cap; few-shot demos stay the frozen full-population ones):
+
+1. Embed the question/context text only (MC `query`, schema `context_options`, LM trimmed
+   `context`; normalized lowercase/whitespace-collapsed; NO choices/continuation/gold/demos).
+2. Cluster L2-normalized embeddings into K=8 semantic strata (seeded k-means, k-means++,
+   cosine, torch CPU; seed 424242).
+3. Shuffle within strata (seeded RNG), then proportionally interleave into ONE nested rank
+   per question (exact rational key j/N_s). Cap n selects the first min(n, N_t) ranks; the
+   first K ranks hold one item per stratum, so small strata are covered whenever n >= K.
+
+Ranks are generated ONCE in the dataset workflow and stored as one JSON sidecar keyed by
+stable IDs (`<task_label>::<question_idx>`) at `<out>/ranks/<name>.json`, with provenance
+(model/revision, preprocessing, clustering params, seed, content hash, bundle/dataset
+revisions). Default pinned model: `sentence-transformers/all-MiniLM-L12-v2` (lazy, optional
+`transformers` bench extra, rank-generation time only); any supplied embedding matrix
+aligned by question ID works without an encoder and without re-rendering/retokenizing:
+
+```
+python dataset/build.py --bundle .tmp/codex/data/eval_bundle --out .tmp/codex/data/core_eval_dataset \
+    --ranks default                                  # default pinned HF model
+python dataset/build.py ... --ranks alt --embeddings my_embeddings.json --num-strata 8 --seed 424242
+```
+
+Runtime (minimal selection + aggregation):
+
+```
+ev = CoreEvaluator(data_dir, dataset_dir=OUT, dataset_config="full",
+                   sampling="stratified", ranks_path=f"{OUT}/ranks/default.json", alpha=0.0)
+res = ev.evaluate(adapter, tokenizer, device, max_per_task=16)   # nested rank cap 16
+```
+
+`res["core/sampling_protocol"]` is `"stratified"` (vs `"stock"`), with `core/ranks_sha256`,
+`core/alpha`, `core/weighting`, per-task stratum sample/population counts and
+finite-population (SRSWOR) uncertainty when estimable. Per task, accuracy is estimated from
+stratum means weighted by FULL-population stratum proportions; centering uses the original
+random baseline; `C_alpha = sum_t w_t c_t` with `w_t = N_t^alpha / sum_j N_j^alpha` over full
+populations (never sampled counts). alpha=0 (default) is equal-task CORE and matches stock
+full CORE at full coverage; alpha=1 is population-weighted; changing alpha needs no new
+inference. Caps too small for coverage report `accuracy=None`, `coverage_complete=False`
+and no uncertainty — no imputation, no invalid CIs. No dataset artifacts are published
+until redistribution rights are clear. Tests: `python -m pytest tests/test_stratified.py`.

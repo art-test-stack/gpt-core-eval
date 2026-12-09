@@ -15,6 +15,8 @@ live under benchmarks/).
   hopper.py      packed shared-prefix layout + attention backends + KV-cache comparator
   kernel_loader.py  guarded loader for the optional precompiled Hopper kernel
   rust_loader.py guarded loader for the optional Rust prepared-cache reader
+  stratified.py  opt-in embedding-based stratified CORE sampling (rank sidecar +
+                 runtime selection + stratified aggregation); stock CORE unchanged
 """
 
 from .data import (EVAL_BUNDLE_SHA256, EVAL_BUNDLE_URL, BundleHashes, PreparedExample,
@@ -23,7 +25,12 @@ from .model import HFAdapter, HFTokenizerAdapter, inference_eval_mode
 from .evaluator import CoreEvaluator, STRATEGIES, SCORE_MODES
 from .strategies import (LayoutStats, discover_rank_world, reduce_correct_total,
                          shard_indices)
-from . import dataset, hopper, scoring
+from . import dataset, hopper, scoring, stratified
+from .stratified import (RankIndex, aggregate_stratified, assign_ranks, build_ranks,
+                         cluster_embeddings, estimate_task, load_ranks, normalize_text,
+                         question_id, question_text, save_ranks, select_rows,
+                         DEFAULT_EMBEDDING_MODEL, DEFAULT_NUM_STRATA, RANKS_SCHEMA,
+                         STRATIFIED_SEED)
 from .dataset import (config_cap, load_dataset_rows, load_hf_dataset_rows,
                       manifest_tasks, verify_dataset_integrity)
 from .kernel_loader import capability_report as kernel_capability_report
@@ -38,7 +45,11 @@ __all__ = [
     "ensure_bundle", "EVAL_BUNDLE_URL", "EVAL_BUNDLE_SHA256",
     "BundleHashes", "derive_tokenizer_fingerprint",
     "LayoutStats", "discover_rank_world", "shard_indices", "reduce_correct_total",
-    "hopper", "scoring", "dataset",
+    "hopper", "scoring", "dataset", "stratified",
+    "RankIndex", "aggregate_stratified", "assign_ranks", "build_ranks",
+    "cluster_embeddings", "estimate_task", "load_ranks", "normalize_text",
+    "question_id", "question_text", "save_ranks", "select_rows",
+    "DEFAULT_EMBEDDING_MODEL", "DEFAULT_NUM_STRATA", "RANKS_SCHEMA", "STRATIFIED_SEED",
     "load_dataset_rows", "load_hf_dataset_rows", "manifest_tasks", "config_cap",
     "verify_dataset_integrity",
     "hopper_ready", "load_fa3_varlen", "load_fa4_varlen",

@@ -21,6 +21,7 @@ from .strategies import (LayoutStats, TaskTimer, aggregate, centered_result,
                          discover_rank_world, plan_batches_for, reduce_correct_total,
                          score_batch_batched, score_batch_selected,
                          score_batch_single_token, shard_indices)
+from . import stratified
 
 STRATEGIES = ("reference", "batched", "selected", "single_token", "packed")
 SCORE_MODES = ("native", "candidate_exact", "candidate_rank")
@@ -32,7 +33,13 @@ class CoreEvaluator:
                  max_example_len=None, clamp_crop=False, max_rows=None,
                  bundle_url=None, dataset_dir=None, dataset_config=None,
                  backend="torch", strict=False, task_labels=None,
-                 score_mode="native", score_backend="auto"):
+                 score_mode="native", score_backend="auto",
+                 sampling="stock", ranks_path=None, alpha=0.0):
+        # sampling: "stock" (default, unchanged) or "stratified" — the opt-in
+        # embedding-based stratified protocol (core_eval.stratified). Stratified
+        # requires dataset_dir on a FULL (cap=-1) config plus ranks_path to a
+        # rank sidecar; max_per_task then acts as the nested rank cap n and
+        # aggregation is C_alpha (core_eval.stratified.aggregate_stratified).
         self.data_dir = os.fspath(data_dir)
         self.bundle_url = bundle_url
         self.bundle_dir = None  # resolved lazily: the dataset path never needs the raw bundle
@@ -60,6 +67,13 @@ class CoreEvaluator:
             raise ValueError(f"strategy must be one of {STRATEGIES}")
         if score_mode not in SCORE_MODES:
             raise ValueError(f"score_mode must be one of {SCORE_MODES}")
+        if sampling not in ("stock", "stratified"):
+            raise ValueError("sampling must be 'stock' or 'stratified'")
+        if sampling == "stratified" and (not dataset_dir or not ranks_path):
+            raise ValueError("sampling='stratified' requires dataset_dir and ranks_path")
+        self.sampling = sampling
+        self.ranks_path = os.fspath(ranks_path) if ranks_path else None
+        self.alpha = float(alpha)
         self.strategy = strategy
         self.score_mode = score_mode
         self.score_backend = score_backend
@@ -90,7 +104,14 @@ class CoreEvaluator:
             labels, metas = manifest_tasks(self.dataset_dir, self.dataset_config)
             cap = config_cap(self.dataset_dir, self.dataset_config)
             requested = max_per_task if (max_per_task and max_per_task > 0) else -1
-            if cap != requested:
+            if self.sampling == "stratified":
+                # stratified protocol: always the FULL config; max_per_task is the
+                # nested rank cap applied via the rank sidecar, not a config cap
+                if cap != -1:
+                    raise ValueError(
+                        f"sampling='stratified' requires a full (cap=-1) dataset config; "
+                        f"{self.dataset_config!r} was built with cap={cap}")
+            elif cap != requested:
                 raise ValueError(
                     f"dataset config {self.dataset_config!r} was built with cap={cap} but "
                     f"max_per_task={max_per_task}; rebuild the dataset for this cap or pass a "
@@ -140,6 +161,17 @@ class CoreEvaluator:
 
         labels, metas, baselines = self._task_metas(max_per_task)
 
+        # opt-in stratified protocol: load the rank sidecar once
+        ranks = None
+        ranks_sha = None
+        if self.sampling == "stratified":
+            ranks = stratified.RankIndex.from_file(self.ranks_path)
+            ranks_sha = stratified.sha256_file(self.ranks_path)
+            missing = [l for l in labels if l not in ranks.tasks]
+            if missing:
+                raise ValueError(f"rank sidecar {self.ranks_path} has no entries for "
+                                 f"tasks {missing}")
+
         prep_cold_s = 0.0
         prep_warm_s = 0.0
         task_results = {}
@@ -161,7 +193,9 @@ class CoreEvaluator:
                                          self.clamp_crop, dataset_revision=self.dataset_revision,
                                          dataset_config=self.dataset_config,
                                          bundle_hash=self._manifest["bundle_sha256"],
-                                         data_hash=cfg["revision"])
+                                         data_hash=cfg["revision"],
+                                         sampling=(("stratified", ranks_sha, max_per_task)
+                                                   if self.sampling == "stratified" else None))
                     else:
                         bundle_dir = self._ensure_bundle()
                         fp = fingerprint(bundle_dir, meta, max_per_task, tokenizer_fp, max_seq_len,
@@ -178,6 +212,11 @@ class CoreEvaluator:
                         ds_rows = load_dataset_rows(self.dataset_dir, self.dataset_config,
                                                     task_label=label)
                         full_len = len(ds_rows)
+                        if self.sampling == "stratified":
+                            # nested rank cap over the FULL rendered rows (no re-render)
+                            ds_rows = stratified.select_rows(
+                                ds_rows, ranks, label,
+                                max_per_task if (max_per_task and max_per_task > 0) else None)
                         prepared = prepare_from_rows(tokenizer, ds_rows, max_seq_len,
                                                      clamp_crop=self.clamp_crop, track_crop=True)
                     else:
@@ -190,6 +229,8 @@ class CoreEvaluator:
                         self.cache.save(fp, meta["task_type"], prepared)
                 if full_len is None:
                     full_len = len(prepared)
+                if self.sampling == "stratified":
+                    full_len = ranks.population(label)  # full task population N_t
                 crop_rec = {"rows_cropped": 0, "spans_shifted": 0, "spans_clamped": 0}
                 for p in prepared:
                     if p.info:
@@ -217,25 +258,57 @@ class CoreEvaluator:
                 for pos, d in zip(shard_pos, details):
                     correct[pos] = float(d["correct"])
                 correct, total = reduce_correct_total(correct, device)
-                accuracy = (correct.sum() / total).item() if total else 0.0
 
                 rb = baselines[label]
-                task_results[label] = {
-                    "accuracy": accuracy,
-                    "num_examples": len(prepared),
-                    "num_examples_total": full_len,
-                    "examples_skipped_long": skipped,
-                    "cropping": crop_rec,
-                    "random_baseline": rb,
-                    "centered_result": centered_result(accuracy, rb),
-                    "elapsed_time": timer.elapsed(),
-                }
+                if self.sampling == "stratified":
+                    correct_by_id = {int(p.idx): float(correct[pos])
+                                     for pos, p in enumerate(prepared)}
+                    est = stratified.estimate_task(
+                        correct_by_id, label, ranks,
+                        max_per_task if (max_per_task and max_per_task > 0) else None)
+                    est["num_examples"] = len(prepared)
+                    accuracy = est["accuracy"]  # None when cap < coverage
+                    task_results[label] = {
+                        "accuracy": accuracy,
+                        "num_examples": len(prepared),
+                        "num_examples_total": full_len,
+                        "examples_skipped_long": skipped,
+                        "cropping": crop_rec,
+                        "random_baseline": rb,
+                        "centered_result": (centered_result(accuracy, rb)
+                                            if accuracy is not None else None),
+                        "elapsed_time": timer.elapsed(),
+                        "stratified": est,
+                    }
+                else:
+                    accuracy = (correct.sum() / total).item() if total else 0.0
+                    task_results[label] = {
+                        "accuracy": accuracy,
+                        "num_examples": len(prepared),
+                        "num_examples_total": full_len,
+                        "examples_skipped_long": skipped,
+                        "cropping": crop_rec,
+                        "random_baseline": rb,
+                        "centered_result": centered_result(accuracy, rb),
+                        "elapsed_time": timer.elapsed(),
+                    }
                 if rank == 0:
                     for d in details:
                         d["task"] = label
                     task_results[label]["details"] = details
 
-        results = aggregate(task_results)
+        if self.sampling == "stratified":
+            # C_alpha over full-population weights; changing alpha needs no new inference
+            results = stratified.aggregate_stratified(
+                {l: task_results[l]["stratified"] for l in task_results},
+                {l: task_results[l]["num_examples_total"] for l in task_results},
+                baselines, alpha=self.alpha)
+            results["core/ranks_sha256"] = ranks_sha
+            results["core/ranks_model"] = ranks.provenance.get("model")
+            results["core/ranks_seed"] = ranks.provenance.get("seed")
+        else:
+            results = aggregate(task_results)
+        results["core/sampling_protocol"] = self.sampling
         results["core/max_per_task"] = max_per_task
         results["core/strategy"] = self.strategy
         results["core/score_mode"] = self.score_mode

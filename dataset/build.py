@@ -352,6 +352,8 @@ def main():
                    help="also run stock_parity_check per config")
     p.add_argument("--redistribution", action="store_true",
                    help="also report redistribution_status")
+    from dataset.ranks import add_rank_args, run_rank_args  # opt-in stratified ranks
+    add_rank_args(p)
     args = p.parse_args()
     configs = {}
     for c in args.configs.split(","):
@@ -375,6 +377,7 @@ def main():
     if args.redistribution:
         st = redistribution_status(args.bundle, args.out)
         print(f"redistribution: {st['action']}")
+    run_rank_args(args)  # no-op unless --ranks given
 
 
 if __name__ == "__main__":

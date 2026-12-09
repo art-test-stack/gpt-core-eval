@@ -20,14 +20,17 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import (DEFAULT_DATA_DIR, M2_RESULTS_DIR, add_common_args, default_out,
-                    env_report, resolve_device, save_result)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root (dataset/)
+from common import (M2_RESULTS_DIR, add_common_args, env_report, resolve_device,
+                    save_result)
 
 import torch  # noqa: F401  (env parity with the other benchmarks)
 
 import core_eval.data as D
 import core_eval.dataset as DS
 from core_eval import rust_loader
+from dataset.build import (CONFIGS, build_hf_dataset, rows_for_task,
+                           stock_parity_check, redistribution_status)
 
 
 def main():
@@ -47,14 +50,14 @@ def main():
     device = resolve_device(args.device)
     bundle_dir = D.ensure_bundle(args.data_dir)
     out_dir = args.dataset_dir or os.path.join(args.data_dir, "core_eval_dataset")
-    configs = {c: DS.CONFIGS[c] for c in args.configs.split(",") if c in DS.CONFIGS}
+    configs = {c: CONFIGS[c] for c in args.configs.split(",") if c in CONFIGS}
 
     report = {"env": env_report(device), "dataset_dir": out_dir, "rust_available": rust_loader.available(),
               "configs": {}, "redistribution": None}
 
     if not args.skip_build:
         t0 = time.perf_counter()
-        man = DS.build_hf_dataset(bundle_dir, out_dir, configs=configs)
+        man = build_hf_dataset(bundle_dir, out_dir, configs=configs)
         report["build_s"] = time.perf_counter() - t0
         report["manifest_revision"] = man["revision"]
         for name, info in man["configs"].items():
@@ -72,7 +75,7 @@ def main():
     # stock rendering parity (exact string equality incl. whitespace)
     for name in configs:
         t0 = time.perf_counter()
-        rep = DS.stock_parity_check(bundle_dir, out_dir, name,
+        rep = stock_parity_check(bundle_dir, out_dir, name,
                                     per_task_limit=args.parity_per_task or None)
         report["configs"][name]["stock_parity"] = rep
         report["configs"][name]["parity_s"] = time.perf_counter() - t0
@@ -101,7 +104,7 @@ def main():
 
         def stock():
             data, _ = D.load_task_data(bundle_dir, meta, configs[cfg])
-            rows = DS.rows_for_task(bundle_dir, task, configs[cfg])
+            rows = rows_for_task(bundle_dir, task, configs[cfg])
             return data, rows
         warm[label]["stock_jsonl_render_s"] = timeit(stock, max(3, args.repeats // 4))
     report["warm_load_s_per_task"] = warm
@@ -140,7 +143,7 @@ def main():
                           dataset_revision=report["manifest_revision"], dataset_config=cfg)
     report["cache_key_pins_dataset"] = fp_plain != fp_ds
 
-    report["redistribution"] = DS.redistribution_status(bundle_dir, out_dir)
+    report["redistribution"] = redistribution_status(bundle_dir, out_dir)
 
     out_path = args.out or os.path.join(M2_RESULTS_DIR, f"{args.name}.json")
     save_result(out_path, report)

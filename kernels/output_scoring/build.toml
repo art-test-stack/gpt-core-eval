@@ -1,0 +1,27 @@
+# kernel-builder project (build.toml edition 6) for the core-eval output-scoring
+# kernel. Built ONCE per supported target on a GPU host with the official
+# kernel-builder (`kernel-builder build`, see flake.nix) and published with
+# `kernel-builder upload`. Never compiled during evaluation or package install.
+
+[general]
+name = "output_scoring"
+version = 1
+edition = 6
+license = "MIT"
+backends = ["cuda"]
+
+[general.hub]
+repo-id = "core-eval/output-scoring"
+
+[torch]
+src = [
+  "torch-ext/torch_binding.cpp",
+  "torch-ext/torch_binding.h",
+]
+
+[kernel.output_scoring]
+language = "cpp-cuda"
+depends = ["torch"]
+src = ["output_scoring_cuda/output_scoring.cu"]
+# Hopper (sm90) target for the packed-varlen/output-scoring use case
+cuda-capabilities = ["9.0"]

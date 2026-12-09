@@ -19,18 +19,20 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from compare import compare_details as _compare_details_guard, token_savings
-from common import (default_out, apply_max_seq_len, RESULTS_DIR, Timer, add_common_args, env_report, load_model,
-                    model_kwargs_from_args, peak_memory, resolve_device, save_result, tokenizer_fp)
+from common import (default_out, apply_max_seq_len, Timer, add_common_args, env_report, load_model,
+                    model_kwargs_from_args, peak_memory, resolve_device, save_result)
 
 import torch
 
 from core_eval import data as bundle_mod
 from core_eval.data import PreparedExample, prepare_task
-from core_eval.hopper import (build_layout, hopper_capabilities, prefix_prefill_score_hf,
-                              score_packed_hf, check_rope_scaling)
+from core_eval import hopper as hopper_mod
+from core_eval.hopper import (build_layout, hopper_capabilities,
+                              score_packed, check_rope_scaling, resolve_backend,
+                              classify_fallback)
+from prefix_prefill import prefix_prefill_score_hf  # benchmark-only comparator
 from gptlab_packed import score_packed_gptlab
-from core_eval.strategies import score_question_reference
+from core_eval.strategies import score_batch_batched
 from step2_batching import compare_details
 
 
@@ -51,22 +53,34 @@ def plan_packed_batches(prepared_list, token_budget):
 
 
 def run_packed(model_kind, adapter, prepared_list, pad, device, token_budget, backend="torch"):
+    """Run the packed strategy with the REQUESTED backend. Returns
+    (details, forwarded_tokens, stock_tokens, n_batches, dispatch_record)."""
     batches = plan_packed_batches(prepared_list, token_budget)
     details = []
     forwarded_tokens = 0
+    rec = None
+    if backend != "torch":
+        _fn, rec = resolve_backend(backend, device)
+        if rec["status"] == "fallback":
+            return None, 0, sum(len(r) for p in prepared_list for r in p.tokens), 0, rec
     with torch.inference_mode():
         for idxs in batches:
             batch = [prepared_list[i] for i in idxs]
             layout = build_layout(batch)
             forwarded_tokens += layout.width
-            if model_kind == "hf":
-                results = score_packed_hf(adapter, batch, layout, pad, device, backend=backend)
-            else:
-                results = score_packed_gptlab(adapter, batch, layout, pad, device, backend=backend)
+            try:
+                if model_kind == "hf":
+                    results = score_packed(adapter, batch, layout, pad, device, backend=backend)
+                else:
+                    results = score_packed_gptlab(adapter, batch, layout, pad, device,
+                                                   backend=backend)
+            except RuntimeError as e:
+                rec = {"backend": backend, "status": "runtime_fallback", "reason": str(e)}
+                return None, forwarded_tokens, 0, len(batches), rec
             for qi, res in zip(idxs, results):
                 details.append({"idx": prepared_list[qi].idx, **res})
     stock_tokens = sum(len(r) for p in prepared_list for r in p.tokens)
-    return details, forwarded_tokens, stock_tokens, len(batches)
+    return details, forwarded_tokens, stock_tokens, len(batches), rec
 
 
 def main():
@@ -76,6 +90,10 @@ def main():
     p.add_argument("--tasks", type=int, default=6)
     p.add_argument("--per-task", type=int, default=8)
     p.add_argument("--budget", type=int, default=2048, help="max packed tokens per forward")
+    p.add_argument("--backends", default="torch",
+                   help="comma-separated attention backends to actually run (torch is always "
+                        "run); others run when they dispatch on this device and otherwise "
+                        "record the fallback reason + classification")
     args = p.parse_args()
 
     device = resolve_device(args.device)
@@ -90,7 +108,6 @@ def main():
             args.budget = max_packed
         laptop_limits["max_packed_tokens"] = max_packed
     model_kind = "hf" if args.model in ("smollm2", "hf-nano") else "gptlab"
-    fp = tokenizer_fp(args.model)
     pad = tok.get_bos_token_id()
     cap = args.cap
 
@@ -113,31 +130,56 @@ def main():
             prepared = [p for p in prepared if max(p.row_lengths()) <= args.max_example_len]
         with torch.inference_mode():
             for ex in prepared:
-                correct, mean_nll, winner = score_question_reference(adapter, ex, pad, device)
-                ref_details.append({"task": meta["label"], "idx": ex.idx, "correct": correct,
-                                    "mean_nll": mean_nll, "winner": winner, "gold": ex.gold})
+                r = score_batch_batched(adapter, [ex], pad, device)[0]
+                ref_details.append({"task": meta["label"], "idx": ex.idx, "correct": r["correct"],
+                                    "mean_nll": r["mean_nll"], "winner": r["winner"],
+                                    "gold": ex.gold, "token_nlls": r["token_nlls"]})
         ref_by_task[meta["label"]] = prepared
 
-    # torch varlen packed
-    fwd_tokens = stock_tokens = 0
-    cand_details = []
-    with Timer(device) as t:
-        for label, prepared in ref_by_task.items():
-            d, fwd, stock, nb = run_packed(model_kind, adapter, prepared, pad, device, args.budget)
-            fwd_tokens += fwd
-            stock_tokens += stock
-            for x in d:
-                x["task"] = label
-            cand_details.extend(d)
-    packed_time = t.elapsed
-    out["strategies"]["packed_varlen_torch"] = {
-        "warm_e2e_s": packed_time,
-        "vs_reference": compare_details(ref_details, cand_details),
-        "forwarded_tokens": fwd_tokens,
-        "stock_tokens": stock_tokens,
-        "duplicate_prompt_tokens_eliminated": stock_tokens - fwd_tokens,
-        "peak_mem_bytes": peak_memory(device),
-    }
+    # packed varlen with each REQUESTED backend (torch always runs; the others
+    # run when they dispatch on this device, else record fallback+classification)
+    requested = ["torch"] + [b.strip() for b in args.backends.split(",")
+                             if b.strip() and b.strip() != "torch"]
+    for backend in requested:
+        hopper_mod.DISPATCH_LOG.clear()
+        fwd_tokens = stock_tokens = 0
+        cand_details = []
+        dispatch_rec = None
+        with Timer(device) as t:
+            for label, prepared in ref_by_task.items():
+                d, fwd, stock, nb, rec = run_packed(model_kind, adapter, prepared, pad, device,
+                                                    args.budget, backend=backend)
+                dispatch_rec = rec or dispatch_rec
+                if d is None:
+                    break
+                fwd_tokens += fwd
+                stock_tokens += stock
+                for x in d:
+                    x["task"] = label
+                cand_details.extend(d)
+        packed_time = t.elapsed
+        entry = {
+            "backend": backend,
+            "warm_e2e_s": packed_time,
+            "forwarded_tokens": fwd_tokens,
+            "stock_tokens": stock_tokens,
+            "peak_mem_bytes": peak_memory(device),
+            "dispatch_record": dispatch_rec,
+            "dispatch_log": [e for e in hopper_mod.DISPATCH_LOG if e["backend"] == backend],
+        }
+        if cand_details:
+            entry["duplicate_prompt_tokens_eliminated"] = stock_tokens - fwd_tokens
+            entry["vs_reference"] = compare_details(ref_details, cand_details)
+            out["strategies"][f"packed_varlen_{backend}"] = entry
+        else:
+            entry["ran"] = False
+            entry["fallback"] = (dispatch_rec or {}).get("reason", "not run")
+            entry["classification"] = (dispatch_rec or {}).get(
+                "classification",
+                classify_fallback(device, entry["fallback"]))
+            out["strategies"][f"packed_varlen_{backend}"] = entry
+        print(f"packed_varlen_{backend}: " +
+              ("ran" if cand_details else f"fallback ({entry['classification']})"), flush=True)
 
     # sibling isolation: score one MC question alone vs packed with unrelated questions
     iso = {"alone": None, "mixed": None}
@@ -149,8 +191,8 @@ def main():
     mixed = build_layout([target] + others)
     with torch.inference_mode():
         if model_kind == "hf":
-            r_alone = score_packed_hf(adapter, [target], alone, pad, device)[0]
-            r_mixed = score_packed_hf(adapter, [target] + others, mixed, pad, device)[0]
+            r_alone = score_packed(adapter, [target], alone, pad, device)[0]
+            r_mixed = score_packed(adapter, [target] + others, mixed, pad, device)[0]
         else:
             r_alone = score_packed_gptlab(adapter, [target], alone, pad, device)[0]
             r_mixed = score_packed_gptlab(adapter, [target] + others, mixed, pad, device)[0]
@@ -199,9 +241,13 @@ def main():
 
     # Hopper-only strategies: probe and record pending status
     out["pending_hopper"] = {
-        "fa3_varlen": "pending Hopper (sm90) hardware + flash-attn 3; bf16, head dims 64/128, MHA/GQA, varlen batch sizes",
-        "paged_fa3_pr63": "pending Hopper; shares complete prompt K/V pages at the native FA3 call (still per-choice prompt Q/proj/MLP)",
-        "branch_masked_fa4": "pending Hopper; FA4 branch-masked where supported",
+        "fa3_varlen": "pending Hopper (sm90) hardware + flash-attn 3 (or the pinned artifact); "
+                      "bf16, head dims 64/128, MHA/GQA, varlen batch sizes",
+        "paged_fa3_pr63": "not a src/ backend: the pinned artifact's ABI is the 6-arg square "
+                          "paged d=64 kernel, which does not fit the packed varlen layout; the "
+                          "true per-question paged wiring (PR #63) is benchmark-side only: benchmarks/shared_fa3_prototype/, Hopper-only, unqualified",
+        "fa4_varlen": "pending Hopper + flash-attn>=4; gathered-K/V varlen (FA4 varlen has no "
+                      "branch-mask argument, so there is no branch-masked FA4 arm)",
     }
 
     out_path = args.out or default_out(args, device, f"{args.name}_{args.model}_cap{cap}.json")

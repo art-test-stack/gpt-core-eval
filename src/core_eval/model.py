@@ -8,6 +8,8 @@ Adapters for other model families (e.g. a specific training repo's
 DenseTransformer) live in the benchmark runners under benchmarks/.
 """
 
+import math
+import sys
 from contextlib import contextmanager
 
 import torch
@@ -47,85 +49,165 @@ class HFAdapter:
         predictions = logits.argmax(dim=-1)
         return losses, predictions
 
-    def forward_selected(self, input_ids, flat_positions):
-        hf = self.model
-        lm_head = getattr(hf, "lm_head", None)
+    def _head_at(self, input_ids, flat_positions, position_ids=None, capture=False):
+        """One lm_head pre-hook mechanism for all selected-position head ops.
+
+        capture=False: the head input is replaced by the gathered rows, so
+        only those rows are projected -> (N, V) logits. capture=True: the
+        selected hidden rows are captured and the head input is swapped for an
+        empty tensor, so the full-vocab projection is genuinely skipped ->
+        (N, d) hidden states.
+        """
+        lm_head = getattr(self.model, "lm_head", None)
         if lm_head is None:
-            raise AttributeError("HFAdapter.forward_selected requires hf_model.lm_head")
-        b, t = input_ids.shape
-        flat = flat_positions.to(torch.long)
-        targets = input_ids.view(-1)[flat + 1].contiguous()
-
-        def pre_hook(module, args):
-            x = args[0]
-            gathered = x.reshape(-1, x.size(-1))[flat].unsqueeze(0)  # (1, N, d)
-            return (gathered,)
-
-        handle = lm_head.register_forward_pre_hook(pre_hook)
-        try:
-            logits = hf(input_ids=input_ids, use_cache=False).logits  # (1, N, V)
-        finally:
-            handle.remove()
-        losses = self._loss_from_logits(logits, targets.view(1, -1), "none").view(-1)
-        predictions = logits.argmax(dim=-1).view(-1)
-        return losses, predictions
-
-    def project_logits(self, input_ids, flat_positions):
-        hf = self.model
-        lm_head = hf.lm_head
-        flat = flat_positions.to(torch.long)
-
-        def pre_hook(module, args):
-            x = args[0]
-            gathered = x.reshape(-1, x.size(-1))[flat].unsqueeze(0)
-            return (gathered,)
-
-        handle = lm_head.register_forward_pre_hook(pre_hook)
-        try:
-            logits = hf(input_ids=input_ids, use_cache=False).logits
-        finally:
-            handle.remove()
-        return logits.view(-1, logits.size(-1))
-
-    def loss_from_logits(self, logits, targets):
-        return self._loss_from_logits(logits, targets, "none").view(-1)
-
-    def hidden_at(self, input_ids, flat_positions):
-        """Hidden states (N, d) at flat positions, via a capture hook on lm_head."""
-        hf = self.model
-        lm_head = hf.lm_head
+            raise AttributeError("HFAdapter selected-position head ops require hf_model.lm_head")
         flat = flat_positions.to(torch.long)
         captured = {}
 
         def pre_hook(module, args):
             x = args[0]
-            captured["h"] = x.reshape(-1, x.size(-1))[flat].contiguous()
-            return args
+            rows = x.reshape(-1, x.size(-1))[flat]
+            if capture:
+                captured["h"] = rows.contiguous()
+                return (x.new_empty((0, x.size(-1))),)
+            return (rows.unsqueeze(0),)  # (1, N, d)
 
         handle = lm_head.register_forward_pre_hook(pre_hook)
         try:
-            hf(input_ids=input_ids, use_cache=False)
+            kwargs = {"use_cache": False}
+            if position_ids is not None:
+                kwargs["position_ids"] = position_ids
+            out = self.model(input_ids=input_ids, **kwargs)
         finally:
             handle.remove()
-        return captured["h"]
+        if capture:
+            return captured["h"]
+        return out.logits.view(-1, out.logits.size(-1))
+
+    def forward_selected(self, input_ids, flat_positions):
+        """Selected-position losses + argmax predictions via the native head."""
+        flat = flat_positions.to(torch.long)
+        targets = input_ids.view(-1)[flat + 1].contiguous()
+        logits = self._head_at(input_ids, flat)
+        losses = self._loss_from_logits(logits, targets.view(1, -1), "none").view(-1)
+        return losses, logits.argmax(dim=-1).view(-1)
+
+    def project_logits(self, input_ids, flat_positions):
+        """Selected-position logits (N, V) through the native head."""
+        return self._head_at(input_ids, flat_positions)
 
     def project_logits_with_positions(self, input_ids, position_ids, flat_positions):
         """Selected-position logits (N, V) with explicit position_ids (shared-prefix)."""
-        hf = self.model
-        lm_head = hf.lm_head
-        flat = flat_positions.to(torch.long)
+        return self._head_at(input_ids, flat_positions, position_ids=position_ids)
 
-        def pre_hook(module, args):
-            x = args[0]
-            gathered = x.reshape(-1, x.size(-1))[flat].unsqueeze(0)
-            return (gathered,)
+    # Adapter capability: hidden_at captures the selected hidden rows AND
+    # skips the full-vocab projection (the head input is emptied).
+    hidden_at_skips_projection = True
 
-        handle = lm_head.register_forward_pre_hook(pre_hook)
+    def hidden_at(self, input_ids, flat_positions):
+        """Hidden states (N, d) at flat positions WITHOUT projecting the vocab."""
+        return self._head_at(input_ids, flat_positions, capture=True)
+
+    def loss_from_logits(self, logits, targets):
+        return self._loss_from_logits(logits, targets, "none").view(-1)
+
+    def head_metadata(self):
+        """Explicit output-head metadata for core_eval.scoring — never guessed
+        from attribute names: the native lm_head weight/bias, the TRIMMED vocab
+        size the model actually scores over (HF trims logits[..., :vocab_size];
+        the head weight may have more padded rows), and the logits softcap.
+
+        Returns {"weight": (V_pad, d) tensor, "bias": (V_pad,) | None,
+                 "vocab_size": int | None, "softcap": float | None}.
+        """
+        lm_head = getattr(self.model, "lm_head", None)
+        if lm_head is None:
+            raise AttributeError("HFAdapter.head_metadata requires hf_model.lm_head")
+        cfg = getattr(self.model, "config", None)
+        vocab = getattr(cfg, "vocab_size", None)
+        softcap = getattr(cfg, "logits_softcap", None)
+        return {"weight": lm_head.weight, "bias": getattr(lm_head, "bias", None),
+                "vocab_size": int(vocab) if vocab is not None else None,
+                "softcap": float(softcap) if softcap else None}
+
+    # ------------------------------------------------------------------
+    # Packed shared-prefix capabilities (used by core_eval.hopper.score_packed)
+    # ------------------------------------------------------------------
+
+    def layer_attention_params(self):
+        """Per-layer attention params for the packed forward, from the HF
+        config (duck-typed): [{"window": (left, right) | None, "softcap": float
+        | None, "scale": float}]. window None or (-1, -1) = full causal."""
+        cfg = self.model.config
+        n = getattr(cfg, "num_hidden_layers", 0)
+        d_head = getattr(cfg, "head_dim", None)
+        if d_head is None:
+            d_head = cfg.hidden_size // cfg.num_attention_heads
+        scale = 1.0 / math.sqrt(d_head)
+        sw = getattr(cfg, "sliding_window", None)
+        layer_types = getattr(cfg, "layer_types", None)
+        softcap = getattr(cfg, "attn_logit_softcapping", None)
+        params = []
+        for i in range(n):
+            window = None
+            sliding = bool(layer_types) and i < len(layer_types) and \
+                layer_types[i] == "sliding_attention"
+            if sw and (sliding or not layer_types):
+                window = (sw - 1, 0)
+            params.append({"window": window, "softcap": softcap, "scale": scale})
+        return params
+
+    @contextmanager
+    def attention_override(self, layer_params, attention_fn):
+        """Swap every decoder layer's attention math for ``attention_fn`` (a
+        callable q,k,v in (1, T, H, D) -> (1, T, H, D), receiving per-layer
+        window_size/softcap/softmax_scale) for the duration of the packed
+        forward; restores the original implementation afterwards.
+
+        Uses the attention-function registry of the already-loaded
+        transformers package (looked up in sys.modules, never imported here),
+        so this module stays importable without transformers installed. The
+        HF-provided attention_mask is ignored on purpose: the packed layout
+        applies its own per-segment causal/window masks in branch-local
+        positions, which a packed-sequence mask cannot express.
+        """
+        modeling_utils = sys.modules.get("transformers.modeling_utils")
+        if modeling_utils is None:
+            raise RuntimeError(
+                "HFAdapter.attention_override needs the transformers package that provided "
+                "the wrapped model to be loaded (looked up in sys.modules; core_eval never "
+                "imports it). For non-HF models, implement attention_override in a "
+                "benchmark-side adapter")
+        registry = modeling_utils.ALL_ATTENTION_FUNCTIONS
+        name = f"core_eval_packed_{id(self):x}_{id(attention_fn):x}"
+
+        def packed_attn(module, q, k, v, attention_mask, *, scaling, dropout, **kwargs):
+            if q.size(0) != 1:
+                raise RuntimeError("packed attention expects batch size 1")
+            # q,k,v arrive as (B, H, S, D); the packed layout wants (1, S, H, D)
+            q_ = q.transpose(1, 2)
+            k_ = k.transpose(1, 2)
+            v_ = v.transpose(1, 2)
+            layer_idx = getattr(module, "layer_idx", None)
+            params = layer_params[layer_idx] if layer_params and layer_idx is not None \
+                and layer_idx < len(layer_params) else {}
+            out = attention_fn(
+                q_, k_, v_,
+                window_size=params.get("window"),
+                softcap=params.get("softcap"),
+                softmax_scale=params.get("scale") or scaling,
+                n_kv_heads=k_.size(2),
+            )  # (1, S, H, D)
+            return out, None  # interface returns (B, S, H, D); the layer reshapes
+
+        old = self.model.config._attn_implementation
+        registry[name] = packed_attn
+        self.model.config._attn_implementation = name
         try:
-            logits = hf(input_ids=input_ids, position_ids=position_ids, use_cache=False).logits
+            yield
         finally:
-            handle.remove()
-        return logits.view(-1, logits.size(-1))
+            self.model.config._attn_implementation = old
+            registry.pop(name, None)
 
 
 class HFTokenizerAdapter:

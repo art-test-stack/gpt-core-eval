@@ -9,7 +9,7 @@ The package is small and independently installable: it needs only `torch`, `jinj
 Eval-Lab, or transformers installed). It evaluates a live model object through a thin
 adapter (`GPTLabAdapter` for GPT-Lab's `DenseTransformer`, `HFAdapter` for HuggingFace
 causal LMs such as SmolLM2), runs locally on Apple MPS, and has a guarded optimized
-inference path for Hopper GPUs (FA3 varlen / FA4 / paged FA3).
+inference path for Hopper GPUs (FA3 varlen / FA4 varlen).
 
 ## Compatibility target
 
@@ -74,28 +74,54 @@ model's previous training state afterwards. Strategies (`core_eval/evaluator.py`
 | `reference` | stock: one forward per question, options batched, full `(B,T,V)` projection |
 | `batched` | multiple questions per forward under a token budget (`max_questions` / `token_budget` / `padded_width`), question/choice identity preserved |
 | `selected` | `batched` + project only the predictor positions through the model's native `lm_head` (vocab trim, softcap, float32 loss and tie handling stay in the model's own code) |
-| `single_token` | PR #62's shortcut batched across questions: eligible questions (shared cropped prompt, one scored token per option) forward one prompt row; the last prompt state scores every option |
+| `single_token` | PR #62's shortcut batched across questions: eligible questions (shared cropped prompt, one scored token per option) forward ONE prompt row and project ONE head row per question (last REAL prompt position); per-option NLLs come from one shared logsumexp over that row |
+| `packed` | shared-prefix packed layout (`core_eval.hopper`) scored through the adapter's attention-override capability with the requested backend |
+
+All non-reference strategies take `score_mode` (`native` | `candidate_exact` |
+`candidate_rank`) and `score_backend` (`auto` | `torch` | `cuda`): `native` projects
+the selected rows through the model's own head; the `candidate_*` modes skip the
+full-vocab projection entirely via the adapter's `hidden_at` capability (the head
+input is swapped for an empty tensor) and use `core_eval.scoring` — candidate-target
+logits only (ranking proxy, NOT an NLL), or exact NLL with ONE shared full-vocab
+LSE per row (streamed on torch; the actual fused CUDA NLL kernel on `cuda`, one
+launch with the LSE streamed in-kernel). Trimmed vocab, bias, softcap and the
+float32 loss upcast are preserved in every mode; unsupported heads/dtypes are
+rejected. Per-question details report token NLLs, decisions and winners.
 
 Prepared token IDs, offsets, score spans and labels are cached per
 `(bundle, dataset, task meta, cap, tokenizer, max_seq_len, prepare-version)` fingerprint
-(`core_eval.data.PreparedCache`); cold preparation and warm loading are timed separately.
+(`core_eval.data.PreparedCache`). The cache is checked FIRST — its key is computed
+from manifest metadata / memoized hashes without reading raw JSONL or rendered
+rows — and raw data is loaded only on a miss; cold preparation and warm loading are
+timed separately (`core/prep_cold_s`, `core/prep_warm_s`). The tokenizer
+fingerprint is derived from the vocab + special tokens when possible and an
+`unknown` fingerprint is rejected when caching. Cache writes are atomic
+(unique temp + `os.replace`), so concurrent creation in multiple processes is safe.
 
 ## Layout
 
 ```
-src/core_eval/
-├── __init__.py     # public API
-├── data.py         # bundle download/verify, stock-order render/tokenize/crop, fingerprinted cache
-├── dataset.py      # versioned HF dataset of tokenizer-independent preprocessing (cap16/cap500/full)
-├── model.py        # HFAdapter / HFTokenizerAdapter, inference-mode context
-├── strategies.py   # reference, multi-question batching, selected-position head, single-token
-├── evaluator.py    # CoreEvaluator entry point (stock-shaped results) + step-1 workload measure
-├── hopper.py       # shared-prefix layout + attention backends (torch oracle, fa3_varlen, paged_fa3, fa4_masked, prefill + batched suffix)
-├── scoring.py      # output-scoring modes: PyTorch reference + optional forward-only CUDA kernel
-├── rust_loader.py  # guarded loader for the optional Rust loader (CEPB prepared cache + CETX dataset blobs)
-├── kernel_loader.py # guarded loader for the optional precompiled Hopper kernel (pinned revision)
-└── kernels/        # CUDA sources + build/packaging (shared-prefix FA3 SM90a; forward-only output scorer)
-benchmarks/         # runnable benchmark entry points (see below)
+Three independent workflows:
+
+- `src/core_eval/`  — the evaluation package (runtime only; install via pyproject.toml):
+    ├── __init__.py     # public API
+    ├── data.py         # bundle download/verify, stock-order render/tokenize/crop, fingerprinted cache
+    ├── dataset.py      # runtime loading of the versioned dataset (manifest, CETX blobs, Rust loader, integrity)
+    ├── model.py        # HFAdapter / HFTokenizerAdapter, inference-mode context
+    ├── strategies.py   # reference, multi-question batching, selected-position head, single-token
+    ├── evaluator.py    # CoreEvaluator entry point (stock-shaped results)
+    ├── hopper.py       # shared-prefix layout + attention backends (torch oracle, fa3_varlen, fa4_varlen)
+    ├── scoring.py      # output-scoring: PyTorch reference + optional forward-only CUDA kernel
+    ├── rust_loader.py  # guarded loader for the optional Rust loader (CEPB prepared cache + CETX blobs)
+    └── kernel_loader.py # guarded loader for the optional precompiled Hopper kernel (pinned revision)
+- `kernels/`        — independent HF Kernels projects, built once per target on GPU hosts
+                    (never during evaluation or package install):
+    └── output_scoring/ # HF Kernels project (kernel-builder): output_scoring_cuda/ + torch-ext/ + build.toml + flake.nix
+- `dataset/`        — standalone renderer for the tokenizer-independent CORE preprocessing
+                      (cap16/cap500/full), run once per dataset revision; published to HF
+                      Datasets only when redistribution rights are established.
+
+benchmarks/         # runnable benchmark entry points (stock + experimental comparators)
 tests/              # dependency-free unit tests (python -m pytest tests/)
 results/            # measured JSON reports + README with the numbers
 ```
@@ -126,7 +152,7 @@ $PY benchmarks/step4_strict.py   --model hf-nano --device mps --cap 16 --clamp-c
 $PY benchmarks/step5_verify.py   --model hf-nano --device mps --cap 16 --clamp-crop
 $PY benchmarks/parity_stock.py   --model hf-nano --device mps --cap 16 --clamp-crop --skip-full
 # Hopper only (needs nvcc + CUDA torch): build the forward-only output-scoring kernel
-$PY -m core_eval.kernels.build_output --install    # then step3_scoring_kernel.py --backend cuda
+kernel-builder build && kernel-builder upload   # in kernels/output_scoring/ (GPU host, once per target); then step3 --backend cuda
 # no --out: local runs write to .tmp/codex/benchmarks/m2/ (never committed); on Hopper
 # (CUDA device) the default is results/ for committed verified summaries
 ```
@@ -141,6 +167,55 @@ a native GPT-Lab model there.
 
 See `results/README.md` for the measured numbers on Apple M2 Pro (MPS) and the list of
 Hopper measurements still pending.
+
+## Hopper qualification commands (run on the H100 machine; NOT executed here)
+
+Real 2048 context, no `--clamp-crop`, CUDA device. `cap16` = the 352-question slice,
+`cap500` / `full` (`--cap -1`) use the same code path; the versioned dataset configs
+`cap16`/`cap500`/`full` are built by step1_dataset and must match `--cap` when
+`--dataset-dir` is used.
+
+```bash
+PY=/path/to/benchmark-venv/bin/python   # python 3.12 + torch 2.11.0+cu128 + flash-attn
+cd /path/to/gpt-core-eval
+# 0) versioned dataset (cap16/cap500/full) + integrity verification
+$PY benchmarks/step1_dataset.py --device cuda --configs cap16,cap500,full
+# 1) workload + data path (Rust loader after `bash benchmarks/build_dataloader.sh`)
+$PY benchmarks/step1_workload.py --model smollm2 --device cuda --cap 16
+$PY benchmarks/step2_dataloading.py --model smollm2 --device cuda --cap 16
+$PY benchmarks/step2_dataloading_audit.py --model smollm2 --device cuda --cap 16
+# 2) batching arms
+$PY benchmarks/step2_batching.py --model gptlab-tiny --device cuda --cap 16
+$PY benchmarks/step2_batching.py --model smollm2 --device cuda --cap 16
+# 3) output scoring: build the forward-only CUDA kernel first, then all modes
+kernel-builder build+upload in kernels/output_scoring/ (one-time GPU-side)
+$PY benchmarks/step3_head.py --model gptlab-tiny --device cuda --cap 16
+$PY benchmarks/step3_head.py --model smollm2 --device cuda --cap 16
+$PY benchmarks/step3_scoring_kernel.py --model smollm2 --device cuda --cap 16 --backend cuda
+# 4) packed shared-prefix on the REQUESTED backends + strict dispatch through the
+#    public evaluator (paged FA3 is not a src/ backend: the pinned artifact's ABI
+#    is the 6-arg square paged d=64 kernel; PR #63 per-question paged wiring is
+#    benchmark-side, Hopper-only)
+$PY benchmarks/step4_hopper.py --model gptlab-tiny --device cuda --cap 16 --backends torch,fa3_varlen,fa4_varlen
+$PY benchmarks/step4_strict.py --model smollm2 --device cuda --cap 16 --tasks 3
+# 5) verify sweep (batched/selected/single_token/fused/packed arms, matched warm
+#    medians, per-arm executed-layout FLOPs and forward MFU vs measured peak)
+$PY benchmarks/step5_verify.py --model gptlab-tiny --device cuda --cap 16
+$PY benchmarks/step5_verify.py --model smollm2 --device cuda --cap 16
+# stock parity replay against the pinned evaluator
+$PY benchmarks/parity_stock.py --model gptlab-tiny --device cuda --cap 16
+$PY benchmarks/parity_stock.py --model smollm2 --device cuda --cap 16
+# full qualification: cap500 and full CORE on the trained native model and SmolLM2
+$PY benchmarks/step5_verify.py --model gptlab-tiny --device cuda --cap 500
+$PY benchmarks/step5_verify.py --model gptlab-tiny --device cuda --cap -1
+$PY benchmarks/step5_verify.py --model smollm2 --device cuda --cap 500
+$PY benchmarks/step5_verify.py --model smollm2 --device cuda --cap -1
+$PY benchmarks/step4_hopper.py --model smollm2 --device cuda --cap 500 --backends torch,fa3_varlen,fa4_varlen
+$PY benchmarks/parity_stock.py --model smollm2 --device cuda --cap 500
+```
+
+On Hopper, results default to `results/` (committed verified summaries); on M2/CPU
+they go to `.tmp/codex/benchmarks/m2/` and never enter Git.
 
 ## Versioned HF dataset (`core_eval.dataset`)
 
@@ -201,23 +276,75 @@ Reproduction commands are below and in `benchmarks/`.
 forwarded once; each segment gathers its root-to-branch K/V, TRL PR #7328 style) and can
 score it with a portable torch SDPA oracle (exact, runs on MPS/CPU — validated bitwise
 against stock on GPT-Lab models), with one `flash_attn_varlen_func` call on Hopper
-(bf16, head dims 64/128, MHA/GQA, variable lengths/batch sizes), branch-masked FA4 where
-supported, PR #63's paged FA3, or prefix-prefill + batched suffix scoring via a KV cache.
+(bf16, head dims 64/128, MHA/GQA, variable lengths/batch sizes), FA4 varlen (flash-attn 4;
+FA4's varlen entry takes cu_seqlens, not a branch mask, so there is no branch-masked FA4
+arm), or prefix-prefill + batched suffix scoring via a KV cache. (Paged shared-K/V FA3
+via the pinned artifact — PR #63 style — is not a src/ backend: its 6-arg square paged
+d=64 ABI does not fit the packed varlen layout; that wiring is benchmark-side, Hopper-only.)
 Branch-local positions keep RoPE identical to the stock per-option rows; prompt attention
 stays causal, siblings and unrelated questions stay isolated, and sliding windows follow
 branch-local positions. RoPE scaling is checked before sharing states across differently
 sized forwards. On non-Hopper hardware every kernel path reports a fallback reason and the
-MPS path stays usable. The custom Hopper kernel source lives **in this package** at `src/core_eval/kernels/`
-(`shared_fa3.cu` reuses FlashAttention's Hopper tile-loading logic via the pinned FA3
-port + CUTLASS, with the shared-K/V page tile-table dispatch adapted from GPT-Lab PR
-#63; `build_fa3.py` compiles for SM90a; `package_fa3.py` stages the precompiled,
-revision-pinned Hugging Face Kernels artifact `core-eval-shared-fa3`, variant
-`torch211-cxx11-cu128-x86_64-linux`, with LICENSE/NOTICE/provenance bundled).
-`core_eval/kernel_loader.py` loads it at runtime on Hopper only (guarded; MPS/CPU never
-import it) and falls back to flash-attn's FA3 varlen / FA4 or the torch oracle. (The
-loader module is named `kernel_loader` because a `kernels.py` module would collide with
-the `kernels/` source package — the package shadows the module.) The Rust data-loading
+MPS path stays usable. The custom output-scoring kernel lives outside the package at
+`kernels/output_scoring/` (an official kernel-builder project, built once per target with
+`kernel-builder build` and published with `kernel-builder upload`; the evaluator loads it
+at a pinned revision via `kernels.get_kernel("core-eval/output-scoring", revision=...)`).
+The experimental shared-K/V FA3 prototype (GPT-Lab PR #63 port) is an UNQUALIFIED benchmark
+reference under `benchmarks/shared_fa3_prototype/` — not a supported packed-varlen backend.
+`core_eval/kernel_loader.py` loads the STOCK flash-attn FA3/FA4 varlen APIs at runtime on
+Hopper only (guarded; MPS/CPU never import them) and falls back to the torch oracle. (The
+loader module is named `kernel_loader` because the top-level `kernels/` directory would
+shadow the HF `kernels` library on sys.path.) The Rust data-loading
 path lives in `rust/core_eval_dataloader/` (build: `benchmarks/build_dataloader.sh`);
 `core_eval/rust_loader.py` loads it when built and `core_eval.data.PreparedCache`
 falls back to the Python `torch.load` baseline otherwise — both are benchmarked in
 `benchmarks/step2_dataloading.py`.
+
+## Stratified CORE sampling (opt-in; stock CORE unchanged)
+
+`core_eval/stratified.py` adds an opt-in embedding-based stratified protocol on top of the
+`full` (cap=-1) dataset config. Stock configs, caps and aggregation are untouched
+(`sampling="stock"` is the default everywhere).
+
+Protocol (per task, over the FULL population N_t, reusing the full rendered dataset — no
+re-rendering per cap; few-shot demos stay the frozen full-population ones):
+
+1. Embed the question/context text only (MC `query`, schema `context_options`, LM trimmed
+   `context`; normalized lowercase/whitespace-collapsed; NO choices/continuation/gold/demos).
+2. Cluster L2-normalized embeddings into K=8 semantic strata (seeded k-means, k-means++,
+   cosine, torch CPU; seed 424242).
+3. Shuffle within strata (seeded RNG), then proportionally interleave into ONE nested rank
+   per question (exact rational key j/N_s). Cap n selects the first min(n, N_t) ranks; the
+   first K ranks hold one item per stratum, so small strata are covered whenever n >= K.
+
+Ranks are generated ONCE in the dataset workflow and stored as one JSON sidecar keyed by
+stable IDs (`<task_label>::<question_idx>`) at `<out>/ranks/<name>.json`, with provenance
+(model/revision, preprocessing, clustering params, seed, content hash, bundle/dataset
+revisions). Default pinned model: `sentence-transformers/all-MiniLM-L12-v2` (lazy, optional
+`transformers` bench extra, rank-generation time only); any supplied embedding matrix
+aligned by question ID works without an encoder and without re-rendering/retokenizing:
+
+```
+python dataset/build.py --bundle .tmp/codex/data/eval_bundle --out .tmp/codex/data/core_eval_dataset \
+    --ranks default                                  # default pinned HF model
+python dataset/build.py ... --ranks alt --embeddings my_embeddings.json --num-strata 8 --seed 424242
+```
+
+Runtime (minimal selection + aggregation):
+
+```
+ev = CoreEvaluator(data_dir, dataset_dir=OUT, dataset_config="full",
+                   sampling="stratified", ranks_path=f"{OUT}/ranks/default.json", alpha=0.0)
+res = ev.evaluate(adapter, tokenizer, device, max_per_task=16)   # nested rank cap 16
+```
+
+`res["core/sampling_protocol"]` is `"stratified"` (vs `"stock"`), with `core/ranks_sha256`,
+`core/alpha`, `core/weighting`, per-task stratum sample/population counts and
+finite-population (SRSWOR) uncertainty when estimable. Per task, accuracy is estimated from
+stratum means weighted by FULL-population stratum proportions; centering uses the original
+random baseline; `C_alpha = sum_t w_t c_t` with `w_t = N_t^alpha / sum_j N_j^alpha` over full
+populations (never sampled counts). alpha=0 (default) is equal-task CORE and matches stock
+full CORE at full coverage; alpha=1 is population-weighted; changing alpha needs no new
+inference. Caps too small for coverage report `accuracy=None`, `coverage_complete=False`
+and no uncertainty — no imputation, no invalid CIs. No dataset artifacts are published
+until redistribution rights are clear. Tests: `python -m pytest tests/test_stratified.py`.

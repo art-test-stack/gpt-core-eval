@@ -1,51 +1,23 @@
-"""Step 4: shared-prefix attention strategies.
+"""Shared-prefix attention strategies (packed layout + backends + KV comparator).
 
-CORE needs no autoregressive generation: every scored token is teacher-forced.
-For a multiple-choice question whose cropped option rows share a prompt, the
-prompt's K/V at every layer can be computed once and gathered into each
-branch's attention, instead of recomputed per option.
-
-Layout (``build_layout``): unique prompt and branch tokens are packed into one
-flat sequence and forwarded through the whole model once. Each segment
-(prompt, branch, or standalone row) carries:
-  - its packed token span and branch-local positions (branches start at the
-    original prompt length, so RoPE positions match the stock per-option rows)
-  - its root-to-branch K/V path (list of segment indices); the packed K/V of
-    the path is gathered at attention time (gathered varlen "tree" attention)
-  - its predictor/target map for scoring
-
-Attention backends for the packed forward (public API via ``BACKENDS`` and
-``resolve_backend``, which records the actual dispatch or the fallback reason):
-  - ``torch``  : per-segment causal SDPA over the gathered path. Portable
-                 oracle, exact on CPU/MPS, used to validate the layout, gathers,
-                 masks, sibling isolation and window locality against stock.
-  - ``fa3_varlen``: one flash_attn_varlen_func call over the packed sequence
-                 with per-segment cu_seqlens_q and per-segment cumulative
-                 cu_seqlens_k (gathered varlen FA3). Requires CUDA + Hopper
-                 (sm90) + flash-attn 3; bf16, head dims 64/128, MHA/GQA.
-  - ``fa4_masked``: branch-masked FA4 where supported (Dao-AILab FA4, sm90+).
-  - ``paged_fa3``: paged-K/V sharing at the native FA3 call — complete prompt
-                 K/V pages are shared while prompt queries, projections and
-                 MLPs are still computed per choice (external reference pins
-                 are recorded under benchmarks/).
-
-Prefix prefill (``prefix_prefill_score_hf``) is the second comparator: forward
-the prompt once, then each branch with a KV cache (temporary prefix K/V
-reuse as an execution choice).
-
-Everything degrades to a recorded fallback reason on unsupported
-configurations; the MPS path stays usable through the torch backend and the
-ordinary evaluator.
+For questions whose cropped option rows share a prompt, the prompt K/V is
+computed once and gathered into each branch's attention (branch-local RoPE
+positions, per-segment causal/window masks). Backends (BACKENDS): torch
+(portable exact oracle), fa3_varlen (gathered varlen FA3, Hopper), fa4_varlen
+(FA4 varlen, Hopper). The KV-cache prefix-prefill comparator lives under
+benchmarks/ (benchmarks/prefix_prefill.py), not here.
+Every backend entry is recorded in DISPATCH_LOG; resolve_backend probes kernel
+entries without claiming a model dispatch.
 """
 
 import math
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
 
-from .data import common_prefix_length, stack_sequences
+from .data import common_prefix_length
 
 # Entry log for every attention-backend call: each backend records that its own
 # kernel entry was reached (before its precondition checks raise), so benchmarks
@@ -183,7 +155,7 @@ def varlen_attention_torch(q, k, v, layout, window_size=None, n_kv_heads=None, s
     the caller's `softmax_scale`); window in branch-local positions.
     """
     _record_entry("torch")
-    T, H, D = q.shape[1], q.shape[2], q.shape[3]
+    H, D = q.shape[2], q.shape[3]
     Hk = n_kv_heads or v.shape[2]
     left, right = _window_tuple(window_size)
     scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(D)
@@ -197,7 +169,7 @@ def varlen_attention_torch(q, k, v, layout, window_size=None, n_kv_heads=None, s
             rep = H // Hk
             ks = ks.repeat_interleave(rep, dim=1)
             vs = vs.repeat_interleave(rep, dim=1)
-        L, Lk = seg.length, ks.size(0)
+        L = seg.length
         # branch-local positions: query j of this segment has global position
         # seg.prompt_len - (branch tail?) -- use layout.positions directly
         qpos = torch.tensor(layout.positions[seg.start : seg.start + L], device=q.device)
@@ -241,10 +213,9 @@ def varlen_attention_fa3(q, k, v, layout, window_size=None, n_kv_heads=None, sof
         raise RuntimeError("fa3_varlen backend requires a Hopper (sm90) GPU")
     if q.dtype != torch.bfloat16:
         raise RuntimeError("fa3_varlen backend requires bf16")
-    T, H, D = q.shape[1], q.shape[2], q.shape[3]
+    D = q.shape[3]
     if D not in (64, 128):
         raise RuntimeError(f"fa3_varlen backend supports head dims 64/128, got {D}")
-    Hk = n_kv_heads or v.shape[2]
     device = q.device
     k_all, v_all = k[0], v[0]
     kv_idx = torch.tensor([i for seg in layout.segments for i in layout.kv_index[seg.seg_id]],
@@ -266,58 +237,23 @@ def varlen_attention_fa3(q, k, v, layout, window_size=None, n_kv_heads=None, sof
     return out.unsqueeze(0)
 
 
-def varlen_attention_paged_fa3(q, k, v, layout, window_size=None, n_kv_heads=None, softcap=None,
-                               softmax_scale=None):
-    """Paged-K/V sharing at the native FA3 call (external reference approach).
-
-    Complete prompt K/V pages are shared across the branches that hang off
-    them (shared-page tile-table dispatch), while prompt queries,
-    projections and MLPs are still computed per choice. Dispatches the
-    precompiled revision-pinned shared-K/V FA3 kernel artifact when present;
-    raises RuntimeError with the fallback reason on unsupported
-    configurations (non-sm90, non-bf16, head dim not 64/128, artifact absent).
-    """
-    _record_entry("paged_fa3")
-    from .kernel_loader import load_fa3_varlen
-    if q.device.type != "cuda" or torch.cuda.get_device_capability(q.device)[0] < 9:
-        raise RuntimeError("paged_fa3 backend requires a Hopper (sm90) GPU")
-    if q.dtype != torch.bfloat16:
-        raise RuntimeError("paged_fa3 backend requires bf16")
-    T, H, D = q.shape[1], q.shape[2], q.shape[3]
-    if D not in (64, 128):
-        raise RuntimeError(f"paged_fa3 backend supports head dims 64/128, got {D}")
-    kernel = load_fa3_varlen(q.device)  # precompiled shared-K/V FA3 artifact or flash-attn
-    Hk = n_kv_heads or v.shape[2]
-    device = q.device
-    kv_idx = torch.tensor([i for seg in layout.segments for i in layout.kv_index[seg.seg_id]],
-                          dtype=torch.long, device=device)
-    cu_q = torch.tensor(layout.cu_seqlens_q, dtype=torch.int32, device=device)
-    cu_k = torch.tensor(layout.cu_seqlens_k, dtype=torch.int32, device=device)
-    max_q = max(s.length for s in layout.segments)
-    max_k = max(len(x) for x in layout.kv_index)
-    left, _ = _window_tuple(window_size)
-    window = (left, 0) if left != -1 else (-1, -1)
-    out = kernel(
-        q[0], k[0][kv_idx], v[0][kv_idx], cu_q, cu_k, max_q, max_k,
-        softmax_scale=softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(D),
-        causal=True, window_size=window, softcap=softcap or 0.0,
-    )
-    return out.unsqueeze(0)
-
-
-def varlen_attention_fa4_masked(q, k, v, layout, window_size=None, n_kv_heads=None, softcap=None,
+def varlen_attention_fa4_varlen(q, k, v, layout, window_size=None, n_kv_heads=None, softcap=None,
                                 softmax_scale=None):
-    """Branch-masked FA4 where supported (sm90+, flash-attn 4). Raises
-    RuntimeError with the fallback reason on unsupported configurations."""
-    _record_entry("fa4_masked")
-    from .kernel_loader import load_fa4_masked
-    fa4 = load_fa4_masked(q.device)
+    """FA4 varlen (flash-attn 4) over the gathered root-to-branch K/V — honest
+    name: FA4's varlen entry takes cu_seqlens, NOT a branch mask, so this is
+    gathered-K/V varlen attention (FA3-varlen semantics on the FA4 kernel), not
+    a branch-masked call. Requires sm90+ and flash-attn>=4; raises RuntimeError
+    with the fallback reason otherwise."""
+    _record_entry("fa4_varlen")
+    from .kernel_loader import load_fa4_varlen
+    if q.device.type != "cuda" or torch.cuda.get_device_capability(q.device)[0] < 9:
+        raise RuntimeError("fa4_varlen backend requires a Hopper (sm90) GPU")
+    fa4 = load_fa4_varlen(q.device)
     if q.dtype != torch.bfloat16:
-        raise RuntimeError("fa4_masked backend requires bf16")
-    T, H, D = q.shape[1], q.shape[2], q.shape[3]
+        raise RuntimeError("fa4_varlen backend requires bf16")
+    D = q.shape[3]
     if D not in (64, 128):
-        raise RuntimeError(f"fa4_masked backend supports head dims 64/128, got {D}")
-    Hk = n_kv_heads or v.shape[2]
+        raise RuntimeError(f"fa4_varlen backend supports head dims 64/128, got {D}")
     device = q.device
     kv_idx = torch.tensor([i for seg in layout.segments for i in layout.kv_index[seg.seg_id]],
                           dtype=torch.long, device=device)
@@ -338,40 +274,57 @@ def varlen_attention_fa4_masked(q, k, v, layout, window_size=None, n_kv_heads=No
 BACKENDS = {
     "torch": varlen_attention_torch,
     "fa3_varlen": varlen_attention_fa3,
-    "paged_fa3": varlen_attention_paged_fa3,
-    "fa4_masked": varlen_attention_fa4_masked,
+    "fa4_varlen": varlen_attention_fa4_varlen,
 }
 
 
+def classify_fallback(device, reason):
+    """Distinguish an EXPECTED off-Hopper rejection (no CUDA device: the kernel
+    preconditions reject before any launch) from a HOPPER FAILURE (on a Hopper
+    device the kernel entry was reached and still failed). A reason containing
+    'unsupported' on CUDA is a known-unsupported ABI/capability, not a hardware
+    failure."""
+    if device is None or getattr(device, "type", None) != "cuda":
+        return "expected_off_hopper_rejection"
+    if "unsupported" in reason:
+        return "unsupported_on_hopper"
+    return "hopper_failure"
+
+
 def resolve_backend(name, device=None, strict=False, **check_kwargs):
-    """Resolve a backend by name, returning (fn, record). The record states the
-    actual dispatch ('dispatched') or the fallback reason (RuntimeError). With
-    strict=True a fallback raises instead of returning a record — strict-dispatch
-    benchmarks use this to reject unexpected fallbacks."""
+    """Resolve a backend by name, returning (fn, record).
+
+    The record states 'kernel_entry_ok' when the backend's own kernel entry was
+    reached by a probe tensor (NOT a successful model dispatch — that is only
+    proven by DISPATCH_LOG 'entered' entries during a real packed forward), or
+    'fallback' with the reason plus its classification (expected off-Hopper
+    rejection vs Hopper failure). With strict=True a fallback raises."""
     fn = BACKENDS.get(name)
     if fn is None:
         rec = {"backend": name, "status": "fallback",
-               "reason": f"unknown backend {name!r}; available: {sorted(BACKENDS)}"}
+               "reason": f"unknown backend {name!r}; available: {sorted(BACKENDS)}",
+               "classification": "wrong_backend"}
         if strict:
             raise RuntimeError(rec["reason"])
         return None, rec
     if name == "torch":
         return fn, {"backend": name, "status": "dispatched"}
-    # probe the backend's preconditions without running a forward
+    # probe the backend's kernel entry without running a model forward
     try:
-        probe = torch.zeros(1, 1, 1, check_kwargs.get("head_dim", 64),
-                            dtype=torch.bfloat16,
-                            device=device if (device is not None and device.type == "cuda")
-                            else torch.device("cpu"))
         if device is not None and device.type != "cuda":
             raise RuntimeError(f"{name} backend requires a CUDA device, got {device}")
+        probe = torch.zeros(1, 1, 1, check_kwargs.get("head_dim", 64),
+                            dtype=torch.bfloat16,
+                            device=device if device is not None else torch.device("cuda"))
         fn(probe, probe, probe, _ProbeLayout(), n_kv_heads=1)
-        return fn, {"backend": name, "status": "dispatched"}
+        return fn, {"backend": name, "status": "kernel_entry_ok"}
     except RuntimeError as e:
         _record_entry(name, "fallback", str(e))
+        rec = {"backend": name, "status": "fallback", "reason": str(e),
+               "classification": classify_fallback(device, str(e))}
         if strict:
             raise
-        return fn, {"backend": name, "status": "fallback", "reason": str(e)}
+        return fn, rec
 
 
 class _ProbeLayout:
@@ -398,85 +351,54 @@ def hopper_capabilities(device):
         caps["flash_attn"] = None
     caps["backend_dispatch"] = {name: resolve_backend(name, device)[1] for name in BACKENDS}
     caps["backends"] = ["torch"] + [n for n in BACKENDS
-                                     if caps["backend_dispatch"][n]["status"] == "dispatched"]
-    caps["supported_dtypes"] = ["bfloat16 (fa3_varlen/paged_fa3/fa4_masked)", "any (torch oracle)"]
+                                     if caps["backend_dispatch"][n]["status"] == "kernel_entry_ok"]
+    caps["note"] = ("kernel_entry_ok means the backend's kernel entry was reached by a probe; "
+                    "a successful model dispatch is only proven by DISPATCH_LOG 'entered' "
+                    "entries during a real packed forward")
+    caps["supported_dtypes"] = ["bfloat16 (fa3_varlen/fa4_varlen)", "any (torch oracle)"]
     caps["supported_head_dims"] = [64, 128]
     caps["attention"] = ["MHA", "GQA"]
     return caps
 
 
 # ---------------------------------------------------------------------------
-# HF integration: custom attention function over the packed forward
+# Generic adapter capabilities for the packed forward (no transformers import)
 # ---------------------------------------------------------------------------
 
-def check_rope_scaling(hf_config):
+def check_rope_scaling(model_config):
     """Length-dependent RoPE scaling must not be active before sharing states
-    across differently sized forwards."""
-    rope = getattr(hf_config, "rope_scaling", None)
-    if rope:
-        return f"WARNING: rope_scaling={rope} is set; shared-prefix states across " \
-               f"differently sized forwards may not match stock"
-    return None
+    across differently sized forwards. Dynamic/length-scaling RoPE types are
+    unsupported for the packed path (positions are branch-local, so any
+    length-dependent scaling would diverge from stock)."""
+    rope = getattr(model_config, "rope_scaling", None)
+    if not rope:
+        return None
+    rtype = rope.get("type") if isinstance(rope, dict) else getattr(rope, "type", None)
+    if rtype in ("dynamic", "longrope", "llama3", "yarn"):
+        return (f"unsupported rope_scaling type {rtype!r} for the packed shared-prefix path: "
+                "length-dependent RoPE scaling is rejected (fallback required); positions are "
+                "branch-local and must match stock per-option rows")
+    return f"WARNING: rope_scaling={rope} is set; shared-prefix states across differently " \
+           f"sized forwards may not match stock"
 
 
-def install_hf_varlen(hf_model, layout, backend="torch", window_sizes=None, softcaps=None,
-                      scales=None):
-    """Register a custom HF attention function that runs the packed varlen layout.
+def score_packed(adapter, prepared_batch, layout, pad_token_id, device, backend="torch",
+                 strict=False, layer_params=None, notes=None):
+    """Forward the packed unique tokens once through the model, score all options.
 
-    Returns a restore() callable. q/k/v arrive as (B, H, S, D); the packed
-    forward has B=1. window_sizes/softcaps/scales: per-layer (left, right) /
-    logits softcap / softmax scale, preserved per layer (None entries = model
-    default). Dynamic RoPE is checked before sharing (check_rope_scaling).
+    Model-agnostic: the packed attention is installed through the adapter's
+    ``attention_override(layer_params, attention_fn)`` context-manager
+    capability (HFAdapter implements it; repo-specific adapters live under
+    benchmarks/), and per-layer window/softcap/scale come from the adapter's
+    ``layer_attention_params()``. Uses the adapter's selected-position head
+    projection on the packed forward: one trunk forward + one selected
+    projection. With strict=True a backend that cannot dispatch raises
+    RuntimeError before the forward (no silent fallback); every backend entry
+    is recorded in DISPATCH_LOG so callers can verify the requested backend's
+    kernel was actually reached end-to-end. Returns per-question dicts
+    {correct, mean_nll, winner, gold, token_nlls}.
     """
-    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-
-    fn = BACKENDS[backend]
-
-    def varlen_attn(module, q, k, v, attention_mask, *, scaling, dropout, **kwargs):
-        assert q.size(0) == 1 and attention_mask is None
-        # transformers passes (B, H, S, D) and expects the function to return
-        # (B, S, H, D) (the decoder layer reshapes (*input_shape, -1)).
-        q_ = q.transpose(1, 2)  # (1, S, H, D)
-        k_ = k.transpose(1, 2)
-        v_ = v.transpose(1, 2)
-        layer_idx = getattr(module, "layer_idx", None)
-        ws = window_sizes[layer_idx] if window_sizes and layer_idx is not None else None
-        sc = softcaps[layer_idx] if softcaps and layer_idx is not None else None
-        sm = scales[layer_idx] if scales and layer_idx is not None else scaling
-        n_kv = k_.size(2)
-        out = fn(q_, k_, v_, layout, window_size=ws, n_kv_heads=n_kv, softcap=sc,
-                 softmax_scale=sm)  # (1, S, H, D)
-        return out, None
-
-    name = f"core_eval_varlen_{backend}_{id(layout):x}"
-    old = hf_model.config._attn_implementation
-    ALL_ATTENTION_FUNCTIONS[name] = varlen_attn
-    hf_model.config._attn_implementation = name
-
-    def restore():
-        hf_model.config._attn_implementation = old
-        ALL_ATTENTION_FUNCTIONS.pop(name, None)
-
-    return restore
-
-
-# ---------------------------------------------------------------------------
-# Scoring the packed layout end to end
-# ---------------------------------------------------------------------------
-
-@torch.no_grad()
-def score_packed_hf(adapter, prepared_batch, layout, pad_token_id, device, backend="torch",
-                    window_sizes=None, softcaps=None, scales=None, strict=False):
-    """Forward the packed unique tokens once through the HF model, score all options.
-
-    Uses the adapter's selected-position head projection on the packed forward,
-    so the whole pipeline is: one trunk forward + one selected projection.
-    With strict=True, a backend that cannot dispatch raises RuntimeError before
-    the forward (no silent fallback); every backend entry is recorded in
-    DISPATCH_LOG, so callers can verify the requested backend's kernel was
-    actually reached. Returns per-question dicts {correct, mean_nll, winner, gold}.
-    """
-    from .strategies import first_argmin
+    from .strategies import first_argmin, _with_token_nlls
 
     if strict and backend != "torch":
         # strict dispatch: call the backend's kernel entry directly (it records
@@ -493,23 +415,38 @@ def score_packed_hf(adapter, prepared_batch, layout, pad_token_id, device, backe
                 f"strict dispatch: backend {backend!r} kernel entry raised: {e}") from e
     _record_entry(backend, "requested")
 
-    hf = adapter.model
+    rope_warn = check_rope_scaling(getattr(adapter.model, "config", None))
+    if rope_warn:
+        if rope_warn.startswith("unsupported") and strict:
+            raise RuntimeError(f"strict dispatch: {rope_warn}")
+        if notes is not None:
+            notes.append(rope_warn)
+
+    if layer_params is None:
+        lap = getattr(adapter, "layer_attention_params", None)
+        layer_params = lap() if callable(lap) else None
+
+    varlen_fn = make_varlen_attention_fn(layout, backend=backend)
+    override = getattr(adapter, "attention_override", None)
+    if not callable(override):
+        raise NotImplementedError(
+            "adapter must implement the attention_override(layer_params, attention_fn) "
+            "context-manager capability for the packed strategy (see HFAdapter; "
+            "repo-specific adapters live under benchmarks/)")
+
     width = layout.width
     ids = torch.tensor([layout.tokens], dtype=torch.long, device=device)
     if ids.size(1) < width:
         ids = F.pad(ids, (0, width - ids.size(1)), value=pad_token_id)
     position_ids = torch.tensor([layout.positions], dtype=torch.long, device=device)
 
-    restore = install_hf_varlen(hf, layout, backend=backend, window_sizes=window_sizes,
-                                softcaps=softcaps, scales=scales)
     try:
-        with torch.inference_mode():
+        with adapter.attention_override(layer_params, varlen_fn), torch.inference_mode():
             # selected positions: all predictors in the score map
-            flat, spans, span_of = [], [], {}
+            flat, span_of = [], {}
             for qi, opts in layout.score_map:
                 for oi, preds, tgts in opts:
                     span_of[(qi, oi)] = (len(flat), len(flat) + len(preds))
-                    spans.append((qi, oi, len(flat), len(flat) + len(preds)))
                     flat.extend(preds)
             flat_t = torch.tensor(flat, dtype=torch.long, device=device)
             logits = adapter.project_logits_with_positions(ids, position_ids, flat_t)
@@ -517,8 +454,9 @@ def score_packed_hf(adapter, prepared_batch, layout, pad_token_id, device, backe
                                  for _, _, ts in opts for t in ts],
                                 dtype=torch.long, device=device)
             nll = adapter.loss_from_logits(logits, tgts)
-    finally:
-        restore()
+    except RuntimeError as e:
+        _record_entry(backend, "runtime_error", str(e))
+        raise
 
     results = [None] * len(prepared_batch)
     for qi, opts in layout.score_map:
@@ -528,13 +466,18 @@ def score_packed_hf(adapter, prepared_batch, layout, pad_token_id, device, backe
             tgt = tgts[b:e]
             preds = logits[b:e].argmax(-1)
             correct = bool(torch.all(preds == tgt).item())
-            results[qi] = {"correct": correct, "mean_nll": [float(nll[b:e].mean())],
-                           "winner": 0, "gold": p.gold}
+            results[qi] = _with_token_nlls(
+                {"correct": correct, "mean_nll": [float(nll[b:e].mean())],
+                 "winner": 0, "gold": p.gold}, [nll[b:e].tolist()])
         else:
-            means = torch.stack([nll[b:e].mean() for (b, e) in (span_of[(qi, oi)] for oi, _, _ in opts)])
+            means = torch.stack([nll[b:e].mean() for (b, e) in
+                                 (span_of[(qi, oi)] for oi, _, _ in opts)])
+            tok = [nll[b:e].tolist() for (b, e) in
+                   (span_of[(qi, oi)] for oi, _, _ in opts)]
             winner = first_argmin(means)
-            results[qi] = {"correct": winner == p.gold, "mean_nll": [float(m) for m in means],
-                           "winner": winner, "gold": p.gold}
+            results[qi] = _with_token_nlls(
+                {"correct": winner == p.gold, "mean_nll": [float(m) for m in means],
+                 "winner": winner, "gold": p.gold}, tok)
     return results
 
 
@@ -554,120 +497,3 @@ def make_varlen_attention_fn(layout, backend="torch"):
                   softcap=softcap, softmax_scale=softmax_scale)
 
     return varlen
-
-
-# ---------------------------------------------------------------------------
-# Prefix prefill + genuinely batched suffix scoring (KV-cache comparator)
-# ---------------------------------------------------------------------------
-
-def _cache_kv_layers(cache):
-    """[(keys, values)] per layer for transformers v4 (key_cache/value_cache)
-    and v5 (cache.layers[i].keys/.values) DynamicCache alike."""
-    if hasattr(cache, "layers"):
-        return [(l.keys, l.values) for l in cache.layers]
-    return list(zip(cache.key_cache, cache.value_cache))
-
-
-def _replicate_prefix_cache(cache, batch_size):
-    """Fresh DynamicCache with the prefix K/V replicated across the batch dim.
-
-    `.repeat` allocates new tensors, so the pristine prefix cache is never
-    mutated (transformers v5 mutates a passed cache in place even with
-    use_cache=False) and each suffix chunk gets its own temporary cache —
-    no per-answer deepcopy, no persistent generation cache.
-    """
-    from transformers.cache_utils import DynamicCache
-    kvs = _cache_kv_layers(cache)
-    out = DynamicCache()
-    for i, (k, v) in enumerate(kvs):
-        out.update(k.repeat(batch_size, 1, 1, 1), v.repeat(batch_size, 1, 1, 1), i)
-    return out
-
-
-@torch.no_grad()
-def prefix_prefill_score_hf(adapter, prepared_batch, pad_token_id, device, max_rows=None,
-                            stats=None):
-    """Prefix prefill + genuinely batched teacher-forced suffix scoring.
-
-    For each MC question whose cropped option rows share a prompt prefix:
-      1. ONE prefill forward of the prompt (use_cache=True) -> temporary prefix K/V.
-      2. ONE batched forward of ALL branch tails (stacked, right-padded to the
-         longest tail) against a batch-replicated copy of the prefix K/V, with
-         logical RoPE positions continuing at the prefix length and an attention
-         mask for unequal tail lengths. Causality keeps real positions immune to
-         right padding; rows are batch-independent, so siblings are isolated and
-         share the prefix K/V without seeing each other's suffix tokens.
-    The prefix cache is discarded after the question (no persistent cache).
-    With max_rows, branches are scored in chunks of at most max_rows rows per
-    suffix forward, each chunk reusing the same pristine prefix K/V.
-    Non-shared questions (schema/LM/non-shared MC) fall back to
-    score_batch_selected. Works on any device.
-    """
-    from .data import common_prefix_length
-    from .strategies import first_argmin, score_batch_selected
-
-    hf = adapter.model
-    results = [None] * len(prepared_batch)
-    for qi, p in enumerate(prepared_batch):
-        if p.task_type != "multiple_choice":
-            results[qi] = score_batch_selected(adapter, [p], pad_token_id, device,
-                                               stats=stats, max_rows=max_rows)[0]
-            continue
-        prefix = common_prefix_length(p)
-        if prefix <= 0 or set(p.starts) != {prefix}:
-            results[qi] = score_batch_selected(adapter, [p], pad_token_id, device,
-                                               stats=stats, max_rows=max_rows)[0]
-            continue
-
-        with torch.inference_mode():
-            # 1) prefill: one forward of the shared prompt
-            prompt = torch.tensor([p.tokens[0][:prefix]], dtype=torch.long, device=device)
-            pos0 = torch.arange(prefix, device=device).unsqueeze(0)
-            out = hf(input_ids=prompt, position_ids=pos0, use_cache=True)
-            prefix_cache = out.past_key_values          # temporary; dropped after this question
-            last_logits = out.logits[0, -1]             # (V,) predicts the first tail token of every branch
-            if stats is not None:
-                stats.add(1, prefix, prefix)
-
-            # 2) batched suffix scoring: all branch tails in one forward per chunk
-            tails = [row[prefix:] for row in p.tokens]
-            max_tail = max(len(t) for t in tails)
-            chunk_size = max_rows if max_rows else p.num_options
-            branch_nll = [None] * p.num_options
-            for c0 in range(0, p.num_options, chunk_size):
-                chunk = list(range(c0, min(c0 + chunk_size, p.num_options)))
-                B = len(chunk)
-                tail_ids = torch.full((B, max_tail), pad_token_id, dtype=torch.long, device=device)
-                for j, oi in enumerate(chunk):
-                    t = tails[oi]
-                    tail_ids[j, : len(t)] = torch.tensor(t, dtype=torch.long, device=device)
-                mask = torch.zeros(B, prefix + max_tail, dtype=torch.long, device=device)
-                mask[:, :prefix] = 1
-                for j, oi in enumerate(chunk):
-                    mask[j, prefix: prefix + len(tails[oi])] = 1
-                pos = torch.arange(prefix, prefix + max_tail, device=device).unsqueeze(0).repeat(B, 1)
-                batched_cache = _replicate_prefix_cache(prefix_cache, B)
-                if stats is not None:
-                    stats.add(B, max_tail, sum(len(tails[oi]) for oi in chunk))
-                o = hf(input_ids=tail_ids, attention_mask=mask, position_ids=pos,
-                       past_key_values=batched_cache, use_cache=False)
-                tail_logits = o.logits                      # (B, max_tail, V)
-                del batched_cache                           # temporary; no persistent cache
-
-                for j, oi in enumerate(chunk):
-                    s, e = p.starts[oi], p.ends[oi]
-                    n_ans = e - s
-                    # predictors: shared last prompt logit, then tail rows 0..n_ans-2
-                    rows = [last_logits.unsqueeze(0)]
-                    if n_ans > 1:
-                        rows.append(tail_logits[j, : n_ans - 1])
-                    logits = torch.cat(rows, dim=0)         # (n_ans, V)
-                    tgts = torch.tensor(p.tokens[oi][s:e], dtype=torch.long, device=device)
-                    nll = adapter.loss_from_logits(logits, tgts)
-                    branch_nll[oi] = nll.mean()
-
-        mean_t = torch.stack(branch_nll)
-        winner = first_argmin(mean_t)
-        results[qi] = {"correct": winner == p.gold, "mean_nll": [float(m) for m in mean_t],
-                       "winner": winner, "gold": p.gold}
-    return results

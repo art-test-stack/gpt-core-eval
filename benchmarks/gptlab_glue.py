@@ -39,71 +39,83 @@ class GPTLabAdapter:
         predictions = outputs.logits.argmax(dim=-1)
         return losses, predictions
 
-    def forward_selected(self, input_ids, flat_positions):
-        """Project only selected positions through model.lm_head (native head)."""
+    def _head_at(self, input_ids, flat_positions, capture=False, labels=None):
+        """One lm_head pre-hook for all selected-position head ops: gather the
+        selected rows as the head input (logits), or capture them as hidden
+        states and empty the head input (projection skipped). Labels must
+        match the gathered logits shape (1, N) — or (1, 0) when capturing."""
         model = self.model
         lm_head = getattr(model, "lm_head", None)
         if lm_head is None:
-            raise AttributeError("GPTLabAdapter.forward_selected requires model.lm_head")
+            raise AttributeError("GPTLabAdapter head ops require model.lm_head")
         b, t = input_ids.shape
         flat = flat_positions.to(torch.long)
-        targets = input_ids.view(-1)[flat + 1].contiguous()
+        captured = {}
+        if labels is None:
+            labels = torch.zeros(1, 0 if capture else flat.numel(), dtype=torch.long,
+                                 device=input_ids.device)
 
         def pre_hook(module, args):
             x = args[0]
-            gathered = x.reshape(b * t, -1)[flat].unsqueeze(0)  # (1, N, d)
-            return (gathered,)
+            rows = x.reshape(b * t, -1)[flat]
+            if capture:
+                captured["h"] = rows.contiguous()
+                return (x.new_empty((0, x.size(-1))),)
+            return (rows.unsqueeze(0),)
 
         handle = lm_head.register_forward_pre_hook(pre_hook)
         try:
-            outputs = model(input_ids, targets.view(1, -1), reduction="none")
+            outputs = model(input_ids, labels, reduction="none")
         finally:
             handle.remove()
-        losses = outputs.loss.view(-1)
-        predictions = outputs.logits.argmax(dim=-1).view(-1)
-        return losses, predictions
+        if capture:
+            return captured["h"]
+        return outputs.logits.view(-1, outputs.logits.size(-1))
+
+    def forward_selected(self, input_ids, flat_positions):
+        """Project only selected positions through model.lm_head (native head)."""
+        flat = flat_positions.to(torch.long)
+        targets = input_ids.view(-1)[flat + 1].contiguous()
+        logits = self._head_at(input_ids, flat, labels=targets.view(1, -1))
+        # native loss at float32 over the gathered logits, per position
+        losses = self.model.loss_fn(logits.float(), targets, reduction="none").view(-1)
+        return losses, logits.argmax(dim=-1).view(-1)
 
     def project_logits(self, input_ids, flat_positions):
         """Selected positions -> logits (N, V) through the native head."""
-        model = self.model
-        lm_head = model.lm_head
-        b, t = input_ids.shape
-        flat = flat_positions.to(torch.long)
-        dummy = torch.zeros(1, flat.numel(), dtype=torch.long, device=input_ids.device)
+        return self._head_at(input_ids, flat_positions)
 
-        def pre_hook(module, args):
-            x = args[0]
-            gathered = x.reshape(b * t, -1)[flat].unsqueeze(0)
-            return (gathered,)
+    # Adapter capability: hidden_at skips the full-vocab projection.
+    hidden_at_skips_projection = True
 
-        handle = lm_head.register_forward_pre_hook(pre_hook)
-        try:
-            outputs = model(input_ids, dummy, reduction="none")
-        finally:
-            handle.remove()
-        return outputs.logits.view(-1, outputs.logits.size(-1))
+    def hidden_at(self, input_ids, flat_positions):
+        """Hidden states (N, d) at flat positions WITHOUT projecting the vocab."""
+        return self._head_at(input_ids, flat_positions, capture=True)
 
     def loss_from_logits(self, logits, targets):
         """The model's own loss function at float32 precision, per-position."""
         return self.model.loss_fn(logits.float(), targets, reduction="none").view(-1)
 
-    def hidden_at(self, input_ids, flat_positions):
-        """Hidden states (N, d) at flat positions, via a capture hook on lm_head."""
+    def head_metadata(self):
+        """Explicit output-head metadata for core_eval.scoring, matching the
+        pinned GPT-Lab native forward (gpt_lab @ 3a2b132, model/gpt.py):
+        logits = lm_head(x) in the head dtype -> trimmed to config.vocab_size
+        -> softcap * tanh(logits / softcap) with softcap = config.softcap (NOT
+        logits_softcap) applied IN the head dtype (before the conditional fp32
+        upcast) -> loss_fn(logits.float(), ...) in fp32. core_eval.scoring's
+        contract (round to head dtype, softcap per-op in head dtype, then fp32
+        loss) reproduces exactly this."""
         model = self.model
-        lm_head = model.lm_head
-        b, t = input_ids.shape
-        flat = flat_positions.to(torch.long)
-        captured = {}
-        dummy = torch.zeros_like(input_ids)  # hook captures; loss shape stays valid
-
-        def pre_hook(module, args):
-            x = args[0]
-            captured["h"] = x.reshape(b * t, -1)[flat].contiguous()
-            return args
-
-        handle = lm_head.register_forward_pre_hook(pre_hook)
-        try:
-            model(input_ids, dummy, reduction="none")
-        finally:
-            handle.remove()
-        return captured["h"]
+        lm_head = getattr(model, "lm_head", None)
+        if lm_head is None:
+            raise AttributeError("GPTLabAdapter.head_metadata requires model.lm_head")
+        cfg = getattr(model, "config", None)
+        vocab = getattr(cfg, "vocab_size", None)
+        if vocab is None:
+            vocab = getattr(model, "vocab_size", None)
+        softcap = getattr(cfg, "softcap", None)
+        if softcap is None:
+            softcap = getattr(model, "softcap", None)
+        return {"weight": lm_head.weight, "bias": getattr(lm_head, "bias", None),
+                "vocab_size": int(vocab) if vocab is not None else None,
+                "softcap": float(softcap) if softcap is not None else None}

@@ -140,7 +140,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | K4a | L1, K0-METAL | Metal-specific source and isolated tests in kernels/shared_prefix_attn | merged (PR #9, squash c8df5cb; experimental, MPS correctness verified, AOT export pending K5) |
 | K4b | K4a, applicable local kernel build | Same Metal paths; isolated parity/benchmark evidence, serialized MPS time | pending |
 | S2a | S1 | CUDA output kernel candidate operation source/tests in kernels/output_scoring | merged (PR #10, squash 8e96bf1; GPU checks pending) |
-| S2b | S2a | Same output kernel files; exact/streaming operations | in_progress (worker s2b, rewrite/s2b) |
+| S2b | S2a (merged) | Same output kernel files; exact/streaming operations | in_progress (worker s2b, rewrite/s2b) |
 | K5 | P1, relevant source task | Coordinator: shared bindings/build/lock/exports/loaders, per-backend small PRs | pending |
 | I1 | E2, relevant K5 | Coordinator: attention.py/model.py/evaluator.py integration, scoped tests | pending |
 | I2 | E1, S2a/S2b + relevant K5 | Coordinator: scoring/model/evaluator integration, scoped tests | pending |

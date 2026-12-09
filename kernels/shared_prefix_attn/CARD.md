@@ -37,12 +37,15 @@ Hopper (SM90a, BF16, head dims 64/128, MHA/GQA): each shared prompt is computed
 once through the transformer and its K/V pages are reused by every answer
 branch through a per-branch page table — no gathered duplicate prompt tensors.
 
-`forward(q, k, v, page_table, cu_seqlens_q, cu_seqlens_k, max_seqlen_q,
+`forward(q, k, v, page_table, cache_seqlens, cu_seqlens_q, max_seqlen_q,
 max_seqlen_k, softmax_scale, causal, window_size_left, softcap)` runs the stock
 FlashAttention-3 SM90a paged-TMA forward (pinned
 `kernels-community/flash-attn3` @ `71242fd3e91e5b51a70b75d7b8f418e25d881336`,
 see PROVENANCE.md) over unique packed queries `q (total_q, h, d)` and unique
 paged K/V `k/v (num_pages, page_size, h_k, d)`. Branch-layout metadata
-(`page_table`, `cu_seqlens_q/k`) is constructed once per batch by
-`core_eval.hopper.build_page_layout`; partial last pages are masked via
-`cu_seqlens_k`. See `example.py`.
+(`page_table`, `cache_seqlens`, `cu_seqlens_q`) is constructed once per batch
+by `core_eval.hopper.build_page_layout`; per-branch logical KV lengths go
+through `cache_seqlens` (seqused_k — the pinned FA3 rejects `cu_seqlens_k`
+together with `page_table`) and mask the partial last pages. Complete prompt
+pages are shared by all branches; only the partial boundary is copied into
+branch-private pages. See `example.py`.

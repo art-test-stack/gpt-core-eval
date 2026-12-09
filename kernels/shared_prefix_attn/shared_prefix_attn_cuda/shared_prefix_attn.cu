@@ -10,10 +10,15 @@
 //                 gather, no duplicated prompt K/V)
 //   page_table:   (b, max_pages_per_branch) int32 — branch layout metadata,
 //                 built ONCE per batch by core_eval.hopper.build_page_layout
-//   cu_seqlens_q: (b+1,) int32 — per-branch query lengths
-//   cu_seqlens_k: (b+1,) int32 — per-branch LOGICAL kv length (prompt + own
-//                 suffix); the stock kernel masks the tail of the last partial
-//                 page explicitly via these lengths
+//   cache_seqlens: (b,) int32 — per-branch LOGICAL kv length (prompt + own
+//                 suffix); passed as seqused_k (the pinned FA3 REJECTS
+//                 cu_seqlens_k together with page_table — flash_api_stable.cpp
+//                 "If cu_seqlens_k is passed in, then page table is not
+//                 supported"), and the stock kernel masks the tail of the
+//                 last partial page explicitly via these lengths
+//   cu_seqlens_q: (b+1,) int32 — per-branch query lengths (varlen Q IS allowed
+//                 with page_table — this is exactly flash_attn_with_kvcache's
+//                 internal setup)
 // The kernel code itself is the STOCK FA3 SM90a paged-TMA forward
 // (run_mha_fwd_ performs the causal/local/varlen/softcap switches internally);
 // nothing in FA3 is patched. Head dims 64 and 128 are dispatched; MHA/GQA via
@@ -30,8 +35,8 @@
 template <int kHeadDim>
 at::Tensor shared_prefix_launch(
     const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
-    const at::Tensor& page_table, const at::Tensor& cu_seqlens_q,
-    const at::Tensor& cu_seqlens_k, int max_seqlen_q, int max_seqlen_k,
+    const at::Tensor& page_table, const at::Tensor& cache_seqlens,
+    const at::Tensor& cu_seqlens_q, int max_seqlen_q, int max_seqlen_k,
     float softmax_scale, bool causal, int window_size_left, float softcap,
     cudaStream_t stream) {
 
@@ -52,9 +57,11 @@ at::Tensor shared_prefix_launch(
     p.o_ptr = out.data_ptr();
     p.softmax_lse_ptr = lse.data_ptr();
     p.tile_count_semaphore = semaphore.data_ptr<int>();
-    // varlen Q + varlen logical KV lengths (partial last page masked via these)
+    // varlen Q (allowed with page_table) + per-branch logical KV length via
+    // seqused_k == cache_seqlens (cu_seqlens_k + page_table is REJECTED by the
+    // pinned FA3); the tail of the last partial page is masked via seqused_k
     p.cu_seqlens_q = cu_seqlens_q.data_ptr<int>();
-    p.cu_seqlens_k = cu_seqlens_k.data_ptr<int>();
+    p.seqused_k = cache_seqlens.data_ptr<int>();
     p.total_q = total_q;
     // paged K/V — shared prompt pages addressed through the per-branch page table
     p.page_table = page_table.data_ptr<int>();
@@ -125,8 +132,8 @@ at::Tensor shared_prefix_attn_forward(
     at::Tensor k,               // (num_pages, page_size, h_k, d) bf16 contiguous
     at::Tensor v,               // (num_pages, page_size, h_k, d) bf16 contiguous
     at::Tensor page_table,      // (b, max_pages) int32
+    at::Tensor cache_seqlens,   // (b,) int32 — per-branch logical KV length
     at::Tensor cu_seqlens_q,    // (b+1,) int32
-    at::Tensor cu_seqlens_k,    // (b+1,) int32
     int64_t max_seqlen_q,
     int64_t max_seqlen_k,
     double softmax_scale,
@@ -148,13 +155,13 @@ at::Tensor shared_prefix_attn_forward(
                 page_table.scalar_type() == at::kInt && page_table.size(0) > 0,
                 "page_table must be (b, max_pages) int32 CUDA");
     const int b = page_table.size(0);
+    TORCH_CHECK(cache_seqlens.is_cuda() && cache_seqlens.dim() == 1 &&
+                cache_seqlens.size(0) == b && cache_seqlens.scalar_type() == at::kInt,
+                "cache_seqlens must be (b,) int32 CUDA");
     TORCH_CHECK(cu_seqlens_q.is_cuda() && cu_seqlens_q.dim() == 1 &&
                 cu_seqlens_q.size(0) == b + 1 && cu_seqlens_q.scalar_type() == at::kInt,
                 "cu_seqlens_q must be (b+1,) int32 CUDA");
-    TORCH_CHECK(cu_seqlens_k.is_cuda() && cu_seqlens_k.dim() == 1 &&
-                cu_seqlens_k.size(0) == b + 1 && cu_seqlens_k.scalar_type() == at::kInt,
-                "cu_seqlens_k must be (b+1,) int32 CUDA");
-    for (const auto& t : {q, k, v, page_table, cu_seqlens_q, cu_seqlens_k}) {
+    for (const auto& t : {q, k, v, page_table, cache_seqlens, cu_seqlens_q}) {
         TORCH_CHECK(t.is_contiguous() && t.device() == q.device());
     }
     TORCH_CHECK(max_seqlen_q > 0 && max_seqlen_k > 0 &&
@@ -169,12 +176,12 @@ at::Tensor shared_prefix_attn_forward(
 
     const auto stream = at::cuda::getCurrentCUDAStream().stream();
     if (d == 64) {
-        return shared_prefix_launch<64>(q, k, v, page_table, cu_seqlens_q, cu_seqlens_k,
+        return shared_prefix_launch<64>(q, k, v, page_table, cache_seqlens, cu_seqlens_q,
                                         (int)max_seqlen_q, (int)max_seqlen_k,
                                         (float)softmax_scale, causal, (int)window_size_left,
                                         (float)softcap, stream);
     }
-    return shared_prefix_launch<128>(q, k, v, page_table, cu_seqlens_q, cu_seqlens_k,
+    return shared_prefix_launch<128>(q, k, v, page_table, cache_seqlens, cu_seqlens_q,
                                      (int)max_seqlen_q, (int)max_seqlen_k,
                                      (float)softmax_scale, causal, (int)window_size_left,
                                      (float)softcap, stream);

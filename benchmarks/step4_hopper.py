@@ -1,17 +1,22 @@
-"""Step 4: shared-prefix attention strategies (five experimental arms).
+"""Step 4: shared-prefix attention strategies (six experimental arms).
 
   1. batched_fa3 / batched_fa4      — ordinary batched stock FA3/FA4 over each
-     question's padded option rows (<= max_rows rows per forward)
+     question's option rows (<= max_rows rows per forward). batched_fa3 calls
+     flash_attn's OWN varlen API directly and records flash_attn.__version__ as
+     the dispatch evidence (HF flash_attention_2 is NOT evidence of FA3).
   2. gathered_varlen_{torch,fa3_varlen,fa4_varlen} — packed layout, K/V gathered
      per branch, stock varlen kernels (torch oracle always runs)
-  3. paged_fa3_pr63                 — original PR #63 paged shared-K/V approach,
+  3. stock_paged_paged_fa3_stock    — STOCK paged shared-prefix comparator:
+     flash_attn_with_kvcache with page_table + cache_seqlens + cu_seqlens_q
+     (K/V populated temporarily per layer; no persistent generation cache)
+  4. paged_fa3_pr63                 — original PR #63 paged shared-K/V approach,
      benchmark-side prototype only (benchmarks/shared_fa3_prototype/), pending
      Hopper qualification
-  4. packed_shared_prefix_fa3       — dedicated packed shared-prefix kernel
+  5. packed_shared_prefix_fa3       — dedicated packed shared-prefix kernel
      (kernels/shared_prefix_attn/): unique paged K/V + per-branch page table
      built once per batch; runs when it dispatches, else records the fallback
      classification
-  5. prefix_prefill_batched_suffix  — one KV-cache prefill + batched
+  6. prefix_prefill_batched_suffix  — one KV-cache prefill + batched
      teacher-forced suffix scoring per question (benchmarks/prefix_prefill.py)
 
 On this machine (Apple MPS, no CUDA) the torch arms run and validate against
@@ -47,28 +52,69 @@ from core_eval.strategies import score_batch_batched
 from step2_batching import compare_details
 
 
+def _fa3_varlen_rows_fn(fa3_varlen):
+    """An HF attention function that calls FA3's OWN flash_attn_varlen_func over
+    the batch's valid (unpadded) rows — the ordinary batched FA3 path. The
+    dispatch evidence is the directly-imported flash_attn package + version,
+    NOT HF's _attn_implementation name."""
+    def fa3_rows(module, q, k, v, attention_mask, *, scaling, dropout, **kwargs):
+        B, H, S, D = q.shape
+        if attention_mask is not None and attention_mask.dim() == 4:
+            key_ok = (attention_mask == 0) if attention_mask.dtype.is_floating_point \
+                else attention_mask.bool()
+            key_ok = key_ok[:, 0, 0, :]                      # (B, S) key padding
+        else:
+            key_ok = torch.ones(B, S, dtype=torch.bool, device=q.device)
+        lens = key_ok.sum(-1).clamp(min=1)
+        cu = torch.zeros(B + 1, dtype=torch.int32, device=q.device)
+        cu[1:] = torch.cumsum(lens, 0)
+        max_len = int(lens.max())
+        q_flat = q.transpose(1, 2)[key_ok]                   # (total, H, D)
+        k_flat = k.transpose(1, 2)[key_ok]
+        v_flat = v.transpose(1, 2)[key_ok]
+        out = fa3_varlen(q_flat, k_flat, v_flat, cu, cu, max_len, max_len,
+                         softmax_scale=scaling, causal=True)
+        out_full = torch.zeros(B, S, H, D, dtype=out.dtype, device=q.device)
+        out_full.transpose(1, 2)[key_ok] = out
+        return out_full, None
+    return fa3_rows
+
+
 @contextmanager
-def batched_attn_impl(adapter, backend, device):
+def batched_attn_impl(adapter, backend, device, evidence=None):
     """Install the stock BATCHED attention kernel for the ordinary-batched arm
-    (benchmark-side; transformers is allowed here). fa3: HF flash_attention_2
-    (routes to flash_attn_func on sm90 + flash-attn). fa4: a registered
-    attention function calling FA4 flash_attn_func with mask_mod (FA4's
-    masking mechanism) implementing causal-within-row + key padding."""
+    (benchmark-side; transformers is allowed here). fa3: a registered
+    attention function calling flash_attn.flash_attn_varlen_func directly
+    (records flash_attn.__version__ into `evidence` as dispatch evidence).
+    fa4: a registered attention function calling FA4 flash_attn_func with
+    mask_mod (FA4's masking mechanism) implementing causal-within-row + key
+    padding."""
     import transformers.modeling_utils as mu
     model = adapter.model
     old = model.config._attn_implementation
     if backend == "fa3":
         try:
-            import flash_attn  # noqa: F401
+            import flash_attn
         except ImportError as e:
             raise RuntimeError(f"batched_fa3 needs the flash-attn package: {e}") from e
+        major = int(getattr(flash_attn, "__version__", "0").split(".")[0])
+        if major < 3:
+            raise RuntimeError(
+                f"batched_fa3 needs flash-attn>=3 (FA3), got flash_attn {flash_attn.__version__}")
         if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] < 9:
             raise RuntimeError("batched_fa3 requires a Hopper (sm90+) GPU")
-        model.config._attn_implementation = "flash_attention_2"
+        if evidence is not None:
+            evidence["flash_attn_version"] = flash_attn.__version__
+            evidence["dispatch"] = "direct call to flash_attn.flash_attn_varlen_func (FA3)"
+        fn = _fa3_varlen_rows_fn(flash_attn.flash_attn_varlen_func)
+        name = f"core_eval_batched_fa3_{id(fn):x}"
+        mu.ALL_ATTENTION_FUNCTIONS[name] = fn
+        model.config._attn_implementation = name
         try:
             yield
         finally:
             model.config._attn_implementation = old
+            mu.ALL_ATTENTION_FUNCTIONS.pop(name, None)
         return
     # fa4: dense batched call with FA4's native mask_mod (block-causal + padding)
     if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] < 9:
@@ -118,8 +164,9 @@ def run_batched_fa(adapter, prepared_list, pad, device, backend, max_rows):
     (<= max_rows rows) through the stock batched FA3/FA4 kernel."""
     details = []
     fwd_rows = padded_tokens = 0
+    evidence = {}
     try:
-        with batched_attn_impl(adapter, backend, device), torch.inference_mode():
+        with batched_attn_impl(adapter, backend, device, evidence), torch.inference_mode():
             for ex in prepared_list:
                 rows = ex.tokens
                 width = max(len(r) for r in rows)
@@ -132,7 +179,7 @@ def run_batched_fa(adapter, prepared_list, pad, device, backend, max_rows):
         rec = {"backend": f"batched_{backend}", "status": "fallback", "reason": str(e),
                "classification": classify_fallback(device, str(e))}
         return None, 0, 0, rec
-    return details, fwd_rows, padded_tokens, None
+    return details, fwd_rows, padded_tokens, evidence or None
 
 
 def plan_packed_batches(prepared_list, token_budget):
@@ -189,7 +236,7 @@ def main():
     p.add_argument("--tasks", type=int, default=6)
     p.add_argument("--per-task", type=int, default=8)
     p.add_argument("--budget", type=int, default=2048, help="max packed tokens per forward")
-    p.add_argument("--backends", default="torch,fa3_varlen,fa4_varlen,shared_prefix_fa3",
+    p.add_argument("--backends", default="torch,fa3_varlen,fa4_varlen,paged_fa3_stock,shared_prefix_fa3",
                    help="comma-separated packed attention backends to attempt (torch is always "
                         "run); others run when they dispatch on this device and otherwise "
                         "record the fallback reason + classification")
@@ -235,10 +282,13 @@ def main():
                                     "gold": ex.gold, "token_nlls": r["token_nlls"]})
         ref_by_task[meta["label"]] = prepared
 
-    # ARM 2: gathered varlen over the packed layout with each REQUESTED backend
-    # (torch always runs; the others run when they dispatch on this device,
-    # else record fallback+classification). shared_prefix_fa3 is the dedicated
-    # packed shared-prefix arm (ARM 4) — unique paged K/V, no gather.
+    # ARM 2/3/5: packed layout with each REQUESTED backend (torch always runs;
+    # the others run when they dispatch on this device, else record
+    # fallback+classification). gathered varlen (fa3_varlen/fa4_varlen) gathers
+    # per-branch K/V; paged_fa3_stock is the STOCK paged comparator
+    # (flash_attn_with_kvcache, K/V populated temporarily per layer);
+    # shared_prefix_fa3 is the dedicated packed shared-prefix kernel (ARM 5) —
+    # unique paged K/V, no gather.
     requested = ["torch"] + [b.strip() for b in args.backends.split(",")
                              if b.strip() and b.strip() != "torch"]
     for backend in requested:
@@ -259,7 +309,8 @@ def main():
                     x["task"] = label
                 cand_details.extend(d)
         packed_time = t.elapsed
-        arm = "packed_shared_prefix" if backend == "shared_prefix_fa3" else "gathered_varlen"
+        arm = {"shared_prefix_fa3": "packed_shared_prefix",
+               "paged_fa3_stock": "stock_paged"}.get(backend, "gathered_varlen")
         entry = {
             "backend": backend,
             "warm_e2e_s": packed_time,
@@ -303,8 +354,11 @@ def main():
         entry = {"backend": f"batched_{backend}", "warm_e2e_s": t.elapsed,
                  "forwarded_rows": fwd_rows, "padded_tokens": padded_tokens,
                  "dispatch_record": rec,
-                 "note": "one padded batched forward per question (<= max_rows rows), "
-                         "stock batched FA3 (HF flash_attention_2) / FA4 (flash_attn_func + mask_mod)"}
+                 "dispatch_evidence": rec if cand_details else None,
+                 "note": "one padded batched forward per question (<= max_rows rows); "
+                         "batched_fa3 calls flash_attn.flash_attn_varlen_func DIRECTLY "
+                         "(dispatch evidence = flash_attn.__version__, not HF's "
+                         "_attn_implementation); batched_fa4 uses FA4 flash_attn_func + mask_mod"}
         if cand_details:
             entry["vs_reference"] = compare_details(ref_details, cand_details)
             out["strategies"][f"batched_{backend}"] = entry
@@ -375,21 +429,27 @@ def main():
             "mean_nll_before": r0["mean_nll"], "mean_nll_after": r1["mean_nll"],
         }
 
-    # ARM 3: original PR #63 paged shared-K/V approach — benchmark-side
-    # prototype only, plus the restored dedicated kernel project.
+    # ARM 4: original PR #63 paged shared-K/V approach — benchmark-side
+    # prototype only, plus the dedicated kernel project.
     out["pending_hopper"] = {
-        "fa3_varlen": "pending Hopper (sm90) hardware + flash-attn 3 (or the pinned artifact); "
+        "fa3_varlen": "pending Hopper (sm90) hardware + flash-attn 3; "
                       "bf16, head dims 64/128, MHA/GQA, varlen batch sizes",
+        "paged_fa3_stock": "pending Hopper + flash-attn>=3: stock flash_attn_with_kvcache with "
+                           "page_table + cache_seqlens + cu_seqlens_q (the pinned FA3 rejects "
+                           "cu_seqlens_k with page_table); K/V populated temporarily per layer",
         "paged_fa3_pr63": "original PR #63 paged shared-K/V approach kept as an UNQUALIFIED "
                           "benchmark reference: benchmarks/shared_fa3_prototype/ (custom FA3 "
                           "patch; its recorded ABI is the 6-arg square paged d=64 kernel), "
                           "Hopper-only, never a src/ backend",
-        "packed_shared_prefix_kernel": "dedicated packed shared-prefix kernel restored under "
+        "packed_shared_prefix_kernel": "dedicated packed shared-prefix kernel under "
                           "kernels/shared_prefix_attn/ (HF kernel-builder project, repo-id "
                           "core-eval/shared-prefix-attn): stock FA3 SM90a paged-TMA forward over "
-                          "unique paged K/V + per-branch page table built once per batch; loaded "
-                          "via kernels.get_kernel at a pinned revision once published — pending "
-                          "GPU-host build (kernel-builder) + Hopper qualification",
+                          "unique paged K/V + per-branch page-table rows built once per batch "
+                          "(cache_seqlens ABI); loaded via kernels.get_kernel at a pinned "
+                          "revision once published — pending GPU-host build (kernel-builder) + "
+                          "Hopper qualification. Custom-kernel requirement if pursued: "
+                          "eliminate the partial-boundary copy and exploit branch-specific "
+                          "scheduling (see PROVENANCE.md)",
         "fa4_varlen": "pending Hopper + flash-attn>=4; FA4 varlen natively supports page_table / "
                       "gather_kv_indices / mask_mod / seqused_k (kernels-community/flash-attn4), "
                       "used here as gathered-K/V varlen",

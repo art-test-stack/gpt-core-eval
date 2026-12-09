@@ -196,13 +196,13 @@ kernel-builder build+upload in kernels/output_scoring/ (one-time GPU-side)
 $PY benchmarks/step3_head.py --model gptlab-tiny --device cuda --cap 16
 $PY benchmarks/step3_head.py --model smollm2 --device cuda --cap 16
 $PY benchmarks/step3_scoring_kernel.py --model smollm2 --device cuda --cap 16 --backend cuda
-# 4) packed shared-prefix arms (batched FA3/FA4, gathered varlen, dedicated
-#    packed shared-prefix, prefix prefill) + strict dispatch through the public
-#    evaluator. The dedicated kernel builds once on a GPU host:
-#    kernel-builder build+upload in kernels/shared_prefix_attn/
-#    (PR #63's custom-patched paged FA3 stays a benchmark-side reference only:
-#    benchmarks/shared_fa3_prototype/, Hopper-only, unqualified)
-$PY benchmarks/step4_hopper.py --model gptlab-tiny --device cuda --cap 16 --backends torch,fa3_varlen,fa4_varlen,shared_prefix_fa3
+# 4) packed shared-prefix arms (batched FA3/FA4, gathered varlen, stock paged
+#    flash_attn_with_kvcache, dedicated packed shared-prefix, prefix prefill)
+#    + strict dispatch through the public evaluator. The dedicated kernel
+#    builds once on a GPU host: kernel-builder build+upload in
+#    kernels/shared_prefix_attn/ (PR #63's custom-patched paged FA3 stays a
+#    benchmark-side reference only: benchmarks/shared_fa3_prototype/, Hopper-only)
+$PY benchmarks/step4_hopper.py --model gptlab-tiny --device cuda --cap 16 --backends torch,fa3_varlen,fa4_varlen,paged_fa3_stock,shared_prefix_fa3
 $PY benchmarks/step4_strict.py --model smollm2 --device cuda --cap 16 --tasks 3
 # 5) verify sweep (batched/selected/single_token/fused/packed arms, matched warm
 #    medians, per-arm executed-layout FLOPs and forward MFU vs measured peak)
@@ -283,13 +283,17 @@ forwarded once) and scores it with a portable torch SDPA oracle (exact, runs on 
 validated bitwise against stock on GPT-Lab models), gathered varlen FA3/FA4 on Hopper
 (`flash_attn_varlen_func`; bf16, head dims 64/128, MHA/GQA, variable lengths; FA4's varlen
 entry natively supports page_table/gather_kv_indices/mask_mod but is used here as
-gathered-K/V varlen), the DEDICATED packed shared-prefix backend `shared_prefix_fa3`
-(kernel project `kernels/shared_prefix_attn/`: unique paged K/V + a per-branch page table
-built ONCE per batch by `build_page_layout`, stock pinned FA3 SM90a paged-TMA forward, no
-gather, partial pages masked via cu_seqlens_k; loaded via `kernels.get_kernel` at a pinned
-revision), or prefix-prefill + batched suffix scoring via a KV cache. (The original PR #63
-custom-patched paged FA3 — its 6-arg square paged d=64 ABI — is NOT a src/ backend; it stays
-an unqualified benchmark reference under `benchmarks/shared_fa3_prototype/`.)
+gathered-K/V varlen), the STOCK paged shared-prefix comparator `paged_fa3_stock`
+(`flash_attn_with_kvcache` with page_table + cache_seqlens + cu_seqlens_q — the pinned FA3
+rejects cu_seqlens_k with page_table; K/V populated temporarily per layer, no persistent
+cache), the DEDICATED packed shared-prefix backend `shared_prefix_fa3`
+(kernel project `kernels/shared_prefix_attn/`: unique paged K/V + per-branch page-table rows
+built from seg.path ONCE per batch by `build_page_layout` — complete prompt pages shared, only
+the partial boundary copied into branch-private pages, logical KV lengths via cache_seqlens —
+stock pinned FA3 SM90a paged-TMA forward, no gather; loaded via `kernels.get_kernel` at a
+pinned revision), or prefix-prefill + batched suffix scoring via a KV cache. (The original
+PR #63 custom-patched paged FA3 — its 6-arg square paged d=64 ABI — is NOT a src/ backend; it
+stays an unqualified benchmark reference under `benchmarks/shared_fa3_prototype/`.)
 Branch-local positions keep RoPE identical to the stock per-option rows; prompt attention
 stays causal, siblings and unrelated questions stay isolated, and sliding windows follow
 branch-local positions. RoPE scaling is checked before sharing states across differently

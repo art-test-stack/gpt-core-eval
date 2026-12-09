@@ -11,14 +11,16 @@
 //       pages reused across branches through the page table; no gather)
 // page_table: (b, max_pages) int32 — per-branch page rows (layout metadata,
 //       built once per batch by core_eval.hopper.build_page_layout)
-// cu_seqlens_q/k: (b+1,) int32 — per-branch query / logical kv lengths
-//       (partial last pages are masked explicitly via cu_seqlens_k)
+// cache_seqlens: (b,) int32 — per-branch LOGICAL kv length (passed as
+//       seqused_k; the pinned FA3 rejects cu_seqlens_k with page_table).
+//       Partial last pages are masked explicitly via these lengths.
+// cu_seqlens_q: (b+1,) int32 — per-branch query lengths (varlen Q)
 // max_seqlen_q/k: int — max logical lengths
 // softmax_scale, causal, window_size_left (-1 = none), softcap (0 = none)
 
 at::Tensor shared_prefix_attn_forward(at::Tensor q, at::Tensor k, at::Tensor v,
-                                      at::Tensor page_table, at::Tensor cu_seqlens_q,
-                                      at::Tensor cu_seqlens_k, int64_t max_seqlen_q,
+                                      at::Tensor page_table, at::Tensor cache_seqlens,
+                                      at::Tensor cu_seqlens_q, int64_t max_seqlen_q,
                                       int64_t max_seqlen_k, double softmax_scale,
                                       bool causal, int64_t window_size_left,
                                       double softcap);

@@ -3,6 +3,17 @@
 Run on a Hopper GPU host with the published kernel:
     python -m pytest kernels/shared_prefix_attn/tests/
 These are skipped without CUDA / the published kernel.
+
+Fixture layout (page_size=4): one shared prompt of 6 tokens + two branches of
+1 and 2 tokens. Prompt occupies pages 0-1 (page 1 partial: rows 0-1 valid).
+Only the COMPLETE prompt page (0) is shared; the partial boundary (prompt
+tokens 4,5) is copied into each branch's private page, followed immediately by
+the suffix: branch0 -> page 2 rows [p4, p5, s0], branch1 -> page 3 rows
+[p4, p5, s0, s1]. Page-table rows are built from the segment paths:
+prompt -> [0, 1]; branch0 -> [0, 2]; branch1 -> [0, 3] (padded to equal width).
+cache_seqlens (per-branch logical KV length) = [6, 7, 8]; cu_seqlens_q =
+[0, 6, 7, 9]. Causal is BOTTOM-RIGHT (FA semantics): a query at absolute
+position kv_len - q_len + m may attend to keys n <= kv_len - q_len + m.
 """
 
 import math
@@ -14,55 +25,52 @@ kernels = pytest.importorskip("kernels")
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA device")
 
+PAGE = 4
+PROMPT = 6
+BRANCHES = [1, 2]
+
 
 def _kernel():
     return kernels.get_kernel("core-eval/shared-prefix-attn", version=1)
 
 
-def _case(page_size, prompt_len, branch_lens, h, h_k, d, device):
-    """One shared prompt + answer branches. Segments (q rows in order):
-    prompt, branch0, branch1, ... Page 0 = prompt (partial page when
-    prompt_len < page_size), page 1+i = branch i (partial pages allowed)."""
-    seg_lens = [prompt_len] + list(branch_lens)
+def _fixture(h, h_k, d, device):
+    torch.manual_seed(0)
+    seg_lens = [PROMPT] + BRANCHES
     total_q = sum(seg_lens)
     q = torch.randn(total_q, h, d, device=device, dtype=torch.bfloat16)
-    num_pages = 1 + len(branch_lens)
-    k = torch.randn(num_pages, page_size, h_k, d, device=device, dtype=torch.bfloat16)
-    v = torch.randn(num_pages, page_size, h_k, d, device=device, dtype=torch.bfloat16)
-    rows = [[0]] + [[0, 1 + i] for i in range(len(branch_lens))]
-    page_table = torch.tensor(rows, device=device, dtype=torch.int32)
-    cu_q = [0]
-    for s in seg_lens:
-        cu_q.append(cu_q[-1] + s)
-    # cu_seqlens_k: prompt row -> prompt_len; branch i row -> prompt_len + branch_lens[i]
-    cu_k = [0, prompt_len]
-    for bl in branch_lens:
-        cu_k.append(prompt_len + bl)
-    return (q, k, v, page_table,
-            torch.tensor(cu_q, device=device, dtype=torch.int32),
-            torch.tensor(cu_k, device=device, dtype=torch.int32),
-            max(seg_lens), max(cu_k[1:]))
+    # pages: 0-1 prompt, 2 branch0-private, 3 branch1-private
+    k = torch.randn(4, PAGE, h_k, d, device=device, dtype=torch.bfloat16)
+    v = torch.randn(4, PAGE, h_k, d, device=device, dtype=torch.bfloat16)
+    # overwrite the deterministic content mapping: page rows hold logical KV
+    # rows of the owning segment as described in the module docstring; random
+    # content is fine because the oracle below reads the same pages.
+    page_table = torch.tensor([[0, 1, 0, 0],   # prompt: own pages (padded)
+                               [0, 2, 0, 0],   # branch0: complete prompt page + private
+                               [0, 3, 0, 0]],  # branch1
+                              device=device, dtype=torch.int32)
+    cache_seqlens = torch.tensor([6, 7, 8], device=device, dtype=torch.int32)
+    cu_seqlens_q = torch.tensor([0, 6, 7, 9], device=device, dtype=torch.int32)
+    return q, k, v, page_table, cache_seqlens, cu_seqlens_q, 6, 8
 
 
-def _torch_oracle(q, k, v, prompt_len, branch_lens, h, h_k, d, device):
+def _torch_oracle(q, k, v, h, h_k, d, device):
+    """Per-segment causal attention over the page-table rows, bottom-right
+    aligned (FA causal semantics), GQA via repeat_interleave."""
     scale = 1.0 / math.sqrt(d)
     kf, vf = k.float(), v.float()
-    outs = []
-    off = 0
-    # segments: prompt (attends to its own page), then each branch (prompt + own suffix)
-    segs = [(prompt_len, prompt_len)] + [(bl, prompt_len + bl) for bl in branch_lens]
-    for si, (ql, kv_len) in enumerate(segs):
+    segs = [(6, 6, [0, 1]), (1, 7, [0, 2]), (2, 8, [0, 3])]  # (q_len, kv_len, page row)
+    outs, off = [], 0
+    for ql, kv_len, row in segs:
         qb = q[off:off + ql].float()
-        if si == 0:
-            kb = kf[0, :prompt_len]
-            vb = vf[0, :prompt_len]
-        else:
-            kb = torch.cat([kf[0, :prompt_len], kf[si, :branch_lens[si - 1]]], dim=0)
-            vb = torch.cat([vf[0, :prompt_len], vf[si, :branch_lens[si - 1]]], dim=0)
+        kb = torch.cat([kf[p] for p in row], dim=0)[:kv_len]   # (kv_len, h_k, d)
+        vb = torch.cat([vf[p] for p in row], dim=0)[:kv_len]
         kb = kb.repeat_interleave(h // h_k, dim=1)
         vb = vb.repeat_interleave(h // h_k, dim=1)
         scores = torch.einsum("qhd,khd->hqk", qb, kb) * scale
-        mask = torch.triu(torch.ones(ql, kv_len, device=device, dtype=torch.bool), diagonal=1)
+        # bottom-right causal: query m is at absolute position kv_len - ql + m
+        pos = torch.arange(kv_len - ql, kv_len, device=device)
+        mask = torch.arange(kv_len, device=device).unsqueeze(0) > pos.unsqueeze(1)
         scores = scores.masked_fill(mask, float("-inf"))
         attn = scores.softmax(dim=-1)
         outs.append(torch.einsum("hqk,khd->qhd", attn, vb))
@@ -72,24 +80,21 @@ def _torch_oracle(q, k, v, prompt_len, branch_lens, h, h_k, d, device):
 
 def test_forward_matches_torch_oracle_partial_pages():
     kernel = _kernel()
-    torch.manual_seed(0)
     dev = torch.device("cuda")
-    page_size, prompt_len, branch_lens, h, h_k, d = 128, 100, [7, 5], 8, 4, 64
-    q, k, v, page_table, cu_q, cu_k, max_q, max_k = _case(
-        page_size, prompt_len, branch_lens, h, h_k, d, dev)
-    out = kernel.forward(q, k, v, page_table, cu_q, cu_k, max_q, max_k,
+    h, h_k, d = 8, 4, 64
+    q, k, v, page_table, cache_seqlens, cu_q, max_q, max_k = _fixture(h, h_k, d, dev)
+    out = kernel.forward(q, k, v, page_table, cache_seqlens, cu_q, max_q, max_k,
                          1.0 / (d ** 0.5), True, -1, 0.0)
     assert out.shape == q.shape and out.dtype == torch.bfloat16
-    ref = _torch_oracle(q, k, v, prompt_len, branch_lens, h, h_k, d, dev)
+    ref = _torch_oracle(q, k, v, h, h_k, d, dev)
     torch.testing.assert_close(out.float(), ref, rtol=0.05, atol=0.05)
 
 
-def test_forward_head_dim_128():
+def test_forward_head_dim_128_and_softcap():
     kernel = _kernel()
-    torch.manual_seed(1)
     dev = torch.device("cuda")
-    q, k, v, page_table, cu_q, cu_k, max_q, max_k = _case(
-        64, 40, [6], 4, 4, 128, dev)
-    out = kernel.forward(q, k, v, page_table, cu_q, cu_k, max_q, max_k,
+    h, h_k, d = 4, 4, 128
+    q, k, v, page_table, cache_seqlens, cu_q, max_q, max_k = _fixture(h, h_k, d, dev)
+    out = kernel.forward(q, k, v, page_table, cache_seqlens, cu_q, max_q, max_k,
                          1.0 / 128 ** 0.5, True, -1, 30.0)
     assert out.shape == q.shape

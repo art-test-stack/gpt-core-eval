@@ -3,15 +3,18 @@
 Public tensor-only interface, loaded from the Hub with:
     from kernels import get_kernel
     kernel = get_kernel("core-eval/shared-prefix-attn", revision="<pinned sha>")
-    out = kernel.forward(q, k, v, page_table, cu_seqlens_q, cu_seqlens_k,
+    out = kernel.forward(q, k, v, page_table, cache_seqlens, cu_seqlens_q,
                          max_seqlen_q, max_seqlen_k, softmax_scale, causal,
                          window_size_left, softcap)
 
 The op runs the STOCK FA3 SM90a paged-TMA forward over unique packed queries
-and unique paged K/V: each branch's page-table row shares the prompt pages and
-appends its own suffix pages, so the shared prompt K/V is stored and read once
-(no gather). Partial last pages are masked via cu_seqlens_k. BF16, MHA/GQA,
-head dims 64/128. Branch-layout metadata (page_table, cu_seqlens) is built once
+and unique paged K/V: each branch's page-table row shares the prompt's
+COMPLETE pages and appends its own private pages (only the partial prompt
+boundary is copied there), so the shared prompt K/V is stored and read once
+(no gather). The per-branch logical KV length goes through cache_seqlens
+(seqused_k — the pinned FA3 rejects cu_seqlens_k with page_table); partial
+last pages are masked via cache_seqlens. BF16, MHA/GQA, head dims 64/128.
+Branch-layout metadata (page_table, cache_seqlens, cu_seqlens_q) is built once
 per batch by core_eval.hopper.build_page_layout, never inside the kernel.
 """
 
@@ -23,11 +26,11 @@ __all__ = ["forward"]
 
 
 def forward(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
-            page_table: torch.Tensor, cu_seqlens_q: torch.Tensor,
-            cu_seqlens_k: torch.Tensor, max_seqlen_q: int, max_seqlen_k: int,
+            page_table: torch.Tensor, cache_seqlens: torch.Tensor,
+            cu_seqlens_q: torch.Tensor, max_seqlen_q: int, max_seqlen_k: int,
             softmax_scale: float, causal: bool, window_size_left: int,
             softcap: float) -> torch.Tensor:
     """Packed shared-prefix attention forward: (total_q, h, d) -> (total_q, h, d)."""
-    return ops.forward(q, k, v, page_table, cu_seqlens_q, cu_seqlens_k,
+    return ops.forward(q, k, v, page_table, cache_seqlens, cu_seqlens_q,
                        max_seqlen_q, max_seqlen_k, softmax_scale, causal,
                        window_size_left, softcap)

@@ -28,7 +28,7 @@ from .dataset import (config_cap, load_dataset_rows, load_hf_dataset_rows,
                       manifest_tasks, verify_dataset_integrity)
 from .kernel_loader import capability_report as kernel_capability_report
 from .kernel_loader import (hopper_ready, load_fa3_varlen, load_fa4_varlen,
-                            load_shared_prefix_attn)
+                            load_fa3_kvcache, load_shared_prefix_attn)
 
 __version__ = "0.4.0"
 
@@ -42,6 +42,6 @@ __all__ = [
     "hopper", "scoring", "dataset",
     "load_dataset_rows", "load_hf_dataset_rows", "manifest_tasks", "config_cap",
     "verify_dataset_integrity",
-    "hopper_ready", "load_fa3_varlen", "load_fa4_varlen", "load_shared_prefix_attn",
-    "kernel_capability_report", "__version__",
+    "hopper_ready", "load_fa3_varlen", "load_fa4_varlen", "load_fa3_kvcache",
+    "load_shared_prefix_attn", "kernel_capability_report", "__version__",
 ]

@@ -31,15 +31,20 @@ revision:
   `core-eval/shared-prefix-attn`. It reuses the stock FA3 SM90a paged-TMA
   forward from the pinned `kernels-community/flash-attn3` kernel dependency
   (see `build.toml` `kernel-depends` and `PROVENANCE.md`): the single exported
-  op `forward(q, k, v, page_table, cu_seqlens_q, cu_seqlens_k, ...)` consumes
-  unique packed queries and unique paged K/V plus branch-layout metadata
-  (page table + cu_seqlens) built ONCE per batch by
-  `core_eval.hopper.build_page_layout` — the shared prompt K/V lives in shared
-  pages read by every branch (no gather), and partial last pages are masked
-  via the per-branch logical KV lengths. Loaded at runtime by
+  op `forward(q, k, v, page_table, cache_seqlens, cu_seqlens_q, ...)` consumes
+  unique packed queries and unique paged K/V plus branch-layout metadata built
+  ONCE per batch by `core_eval.hopper.build_page_layout`. Page-table rows are
+  built from `seg.path`: complete prompt pages are shared by every branch; only
+  the partial boundary is copied into branch-private pages. The per-branch
+  logical KV length goes through `cache_seqlens` (seqused_k — the pinned FA3
+  rejects `cu_seqlens_k` with `page_table`), which masks partial last pages;
+  `reconstruct_kv_indices` (CPU-tested) verifies the rows reproduce
+  `layout.kv_index` exactly. Loaded at runtime by
   `core_eval.kernel_loader.load_shared_prefix_attn` via `kernels.get_kernel`
   at a pinned revision; unpinned/unpublished loads are rejected (strict
-  dispatch), never silently swapped for another backend.
+  dispatch), never silently swapped for another backend. The stock paged
+  comparator (`paged_fa3_stock`, public `flash_attn_with_kvcache`) is the
+  reference this kernel is compared against before any custom redesign.
 
 The original PR #63 custom-patched FA3 prototype (its own kernel patch, the
 recorded 6-arg square paged d=64 ABI) is NOT a supported backend: it remains

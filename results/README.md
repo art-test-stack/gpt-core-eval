@@ -155,11 +155,15 @@ Not runnable on the M2 laptop (no CUDA device); the entry points are ready and t
 commands are in the main README. Explicitly unrun cases:
 
 - Step 4 on Hopper: BF16, head dims 64/128, MHA/GQA, unequal branches, partial
-  batches, ordinary batched FA3/FA4 vs gathered varlen FA3/FA4 vs the DEDICATED
-  packed shared-prefix kernel vs prefix-prefill+parallel suffixes vs PR #63
-  paged FA3, with actual dispatch/fallback records
+  batches/pages, ordinary batched FA3 (direct flash_attn call, version-recorded)
+  /FA4 vs gathered varlen FA3/FA4 vs the STOCK paged comparator
+  (flash_attn_with_kvcache: page_table + cache_seqlens + cu_seqlens_q) vs the
+  DEDICATED packed shared-prefix kernel vs prefix-prefill+parallel suffixes vs
+  PR #63 paged FA3, with actual dispatch/fallback records
   (`hopper.resolve_backend`), inference-only + model-state restore, and the
-  change-one-answer/sibling-score verification at scale.
+  change-one-answer/sibling-score verification at scale. Page-layout metadata is
+  CPU-verified: reconstruct_kv_indices(page layout) == layout.kv_index for every
+  segment (multiple siblings, aligned/unaligned prompts, multiple questions).
 - Step 4: build + publish the dedicated shared-prefix kernel as the
   revision-pinned HF Kernels project `core-eval/shared-prefix-attn`
   (`kernels/shared_prefix_attn/`, kernel-builder edition 6, depending on the

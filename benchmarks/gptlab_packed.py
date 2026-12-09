@@ -34,13 +34,16 @@ def install_gptlab_varlen(model, layout, varlen_fn):
         return orig_apply_rope(x, rope_cache[pos], pairwise_split)
 
     def flash_attn_packed(q, k, v, **kwargs):
-        # gpt-lab calls flash_attn_func with (B, H, T, D) -> (B, T, H, D);
-        # the packed varlen fn works in (1, T, H, D). Forward the per-layer
-        # window (gpt-lab passes model-style window_size + causal=True).
-        out = varlen_fn(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
-                        window_size=kwargs.get("window_size"),
-                        n_kv_heads=k.size(1))
-        return out.transpose(1, 2)
+        # gpt-lab passes Q/K/V as (B, T, H, D) straight into flash_attn_func and
+        # expects (B, T, H, D) back — the packed varlen fn uses exactly that
+        # layout (with B=1), so NO transpose. Forward the native per-layer
+        # window (gpt-lab passes model-style window_size + causal=True) and
+        # softmax_scale; attention softcap does not exist in gpt-lab (only the
+        # logits softcap), so softcap stays None unless layer params say so.
+        return varlen_fn(q, k, v,
+                         window_size=kwargs.get("window_size"),
+                         softmax_scale=kwargs.get("softmax_scale"),
+                         n_kv_heads=k.size(-2))
 
     layers_mod.apply_rope = apply_rope_positions
     originals = []

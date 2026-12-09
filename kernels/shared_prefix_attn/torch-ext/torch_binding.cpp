@@ -4,7 +4,7 @@
 #include "torch_binding.h"
 
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
-  ops.def("forward(Tensor q, Tensor k, Tensor v, Tensor page_table, Tensor cu_seqlens_q, Tensor cu_seqlens_k, int max_seqlen_q, int max_seqlen_k, float softmax_scale, bool causal, int window_size_left, float softcap) -> Tensor");
+  ops.def("forward(Tensor q, Tensor k, Tensor v, Tensor page_table, Tensor cache_seqlens, Tensor cu_seqlens_q, int max_seqlen_q, int max_seqlen_k, float softmax_scale, bool causal, int window_size_left, float softcap) -> Tensor");
   ops.impl("forward", torch::kCUDA, &shared_prefix_attn_forward);
 }
 

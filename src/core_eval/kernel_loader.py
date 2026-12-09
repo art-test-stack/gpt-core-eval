@@ -1,8 +1,10 @@
 """Optional Hopper attention kernels (guarded; never imported on MPS/CPU).
 
 Production attention backends are the STOCK flash-attn APIs:
-  load_fa3_varlen -> flash_attn.flash_attn_varlen_func (FA3 varlen, sm90+)
-  load_fa4_varlen -> flash-attn>=4 varlen entry (FA4 varlen, sm90+)
+  load_fa3_varlen  -> flash_attn.flash_attn_varlen_func (FA3 varlen, sm90+)
+  load_fa3_kvcache -> flash_attn.flash_attn_with_kvcache (FA3 paged KV,
+                      page_table + cache_seqlens + cu_seqlens_q, sm90+)
+  load_fa4_varlen  -> flash-attn>=4 varlen entry (FA4 varlen, sm90+)
 
 The dedicated packed shared-prefix attention kernel is a separate HF Kernels
 project (kernels/shared_prefix_attn/) loaded via kernels.get_kernel at a
@@ -45,6 +47,26 @@ def load_fa3_varlen(device=None):
     except ImportError as e:
         raise RuntimeError(
             "no Hopper FA3 varlen kernel available: install flash-attn>=3 "
+            f"({e})") from e
+
+
+def load_fa3_kvcache(device=None):
+    """The stock pinned FA3 paged-KV API ``flash_attn_with_kvcache`` on Hopper
+    (page_table + cache_seqlens + cu_seqlens_q; the pinned FA3 rejects
+    cu_seqlens_k together with page_table), or raise RuntimeError with the
+    fallback reason. Used by the stock paged shared-prefix comparator — K/V is
+    populated temporarily per layer, no persistent generation cache."""
+    if not hopper_ready(device):
+        raise RuntimeError("fa3 kvcache (flash_attn_with_kvcache) requires a Hopper (sm90+) CUDA device")
+    try:
+        import flash_attn
+        major = int(getattr(flash_attn, "__version__", "0").split(".")[0])
+        if major < 3:
+            raise RuntimeError(f"flash_attn_with_kvcache needs flash-attn>=3, got {flash_attn.__version__}")
+        return flash_attn.flash_attn_with_kvcache
+    except ImportError as e:
+        raise RuntimeError(
+            "no Hopper FA3 kvcache kernel available: install flash-attn>=3 "
             f"({e})") from e
 
 
@@ -96,12 +118,13 @@ def load_shared_prefix_attn(device=None):
 def capability_report(device=None):
     """Structured report of which kernel paths are usable here (for benchmarks)."""
     rep = {"cuda": torch.cuda.is_available(), "hopper": hopper_ready(device),
-           "fa3_varlen": None, "fa4_varlen": None,
+           "fa3_varlen": None, "fa4_varlen": None, "fa3_kvcache": None,
            "output_scoring_kernel": "kernels.get_kernel('core-eval/output-scoring', revision=<pinned>) — see core_eval.scoring",
            "shared_prefix_attn": "kernels/shared_prefix_attn/ project; load via "
                                  "kernels.get_kernel('core-eval/shared-prefix-attn', revision=<pinned>) — see load_shared_prefix_attn",
            "shared_fa3_prototype": "benchmark reference only (PR #63 custom patch): benchmarks/shared_fa3_prototype/"}
     for key, loader in (("fa3_varlen", load_fa3_varlen), ("fa4_varlen", load_fa4_varlen),
+                        ("fa3_kvcache", load_fa3_kvcache),
                         ("shared_prefix_attn", load_shared_prefix_attn)):
         try:
             loader(device)

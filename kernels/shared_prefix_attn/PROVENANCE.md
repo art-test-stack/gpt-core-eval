@@ -34,3 +34,33 @@ kept unqualified as the PR #63 custom-patch reference):
 
 The PR #63 custom row-remap patch (`stock_patch.py`, `shared_load.cuh`) is NOT
 part of this project; it remains a benchmark-side experimental reference only.
+
+## ABI (matches the pinned FA3 restriction)
+
+`flash_api_stable.cpp` @71242fd rejects `cu_seqlens_k` together with
+`page_table` ("If cu_seqlens_k is passed in, then page table is not
+supported"). The launcher therefore uses the exact `flash_attn_with_kvcache`
+ABI: varlen Q (`cu_seqlens_q`, `total_q`) + `page_table` + per-branch logical
+KV length via `seqused_k` == `cache_seqlens` (NOT `cu_seqlens_k`), with
+`prepare_varlen_num_blocks` called before the launch so the varlen scheduler
+has its semaphore/metadata. `flash_attn_with_kvcache` is the stock comparator
+(`paged_fa3_stock` backend); this project preserves the custom-kernel research
+direction on top of the same page layout.
+
+## Exact requirement for a custom kernel (why stock paged is not enough)
+
+Stock paged attention cannot skip holes in a partial prompt page, so
+`core_eval.hopper.build_page_layout` shares only COMPLETE prompt pages and
+copies the partial boundary (<= page_size-1 rows) into each branch-private
+page. A custom kernel is justified ONLY to (a) eliminate that small
+boundary copy, or (b) exploit branch-specific tile scheduling (e.g. schedule
+prompt tiles once for all siblings instead of per branch). Minimal options,
+in increasing cost: (1) keep the stock kernel, accept the boundary copy
+(current state — smallest genuine implementation); (2) custom paged kernel
+that takes an extra per-row "logical row remap" table so branch rows address
+the prompt's partial page directly (no copy) — one extra params field + an
+index translation in the paged load path; (3) a PR #63-style fully custom
+kernel with per-answer metadata (the unqualified prototype in
+benchmarks/shared_fa3_prototype/) — most flexible, most code, never
+qualified. Option (1) is implemented; (2)/(3) are NOT implemented and remain
+pending Hopper measurements before any redesign.

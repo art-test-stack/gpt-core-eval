@@ -2,10 +2,14 @@
 
 Before any two arms' outputs are compared, the prepared inputs must be
 identical: same question IDs, same option rows (targets), same score spans.
-Token savings are derived from the executed layout after cropping
-(LayoutStats), not from a theoretical measure.
+compare_details REJECTS (raises) structural mismatches on EITHER side —
+missing or duplicate question IDs, different option/token counts, nonfinite
+losses, or different actual inputs/spans — and only then reports the numeric
+drift stats. Token savings are derived from the executed layout after
+cropping (LayoutStats), not from a theoretical measure.
 """
 
+import math
 import struct
 
 
@@ -24,25 +28,81 @@ def require_identical_examples(label, a, b):
     return True
 
 
-def compare_details(ref_details, cand_details):
-    """Compare per-question scoring details of two arms over identical inputs:
-    per-option mean-NLL drift (max abs + bitwise count), winner flips, decision
-    changes (MC/schema winner or LM exact-match)."""
-    by_idx_ref = {(d.get("task"), d["idx"]): d for d in ref_details}
+def _key_of(d):
+    """(task, idx) key of a detail dict or a PreparedExample-like input."""
+    if isinstance(d, dict):
+        return (d.get("task"), d["idx"])
+    task = getattr(d, "task", None) or getattr(d, "task_label", None)
+    return (task, d.idx)
+
+
+def _index_by_id(details, side):
+    """Index details by (task, idx); reject duplicate IDs on this side."""
+    out = {}
+    for d in details:
+        key = _key_of(d)
+        if key in out:
+            raise AssertionError(f"[{side}] duplicate question id {key}")
+        out[key] = d
+    return out
+
+
+def compare_details(ref_details, cand_details, ref_inputs=None, cand_inputs=None):
+    """Compare per-question scoring details of two arms. REJECTS (raises
+    AssertionError) on: missing question IDs on EITHER side, duplicate IDs on
+    EITHER side, different option counts, different per-option token counts,
+    nonfinite losses (nan/inf), and — when ref_inputs/cand_inputs (prepared
+    examples keyed the same way) are given — different actual inputs or score
+    spans. Otherwise reports per-option mean-NLL drift (max abs + bitwise
+    count), winner flips and decision changes (MC/schema winner or LM
+    exact-match)."""
+    R = _index_by_id(ref_details, "reference")
+    C = _index_by_id(cand_details, "candidate")
+    missing_in_cand = sorted(set(R) - set(C), key=str)
+    missing_in_ref = sorted(set(C) - set(R), key=str)
+    if missing_in_cand or missing_in_ref:
+        raise AssertionError(
+            f"question IDs missing on one side: {len(missing_in_cand)} missing in candidate "
+            f"{missing_in_cand[:5]}, {len(missing_in_ref)} missing in reference {missing_in_ref[:5]}")
+    if ref_inputs is not None and cand_inputs is not None:
+        RI = _index_by_id(list(ref_inputs), "reference inputs")
+        CI = _index_by_id(list(cand_inputs), "candidate inputs")
+        if set(RI) != set(CI):
+            raise AssertionError("input sets differ between arms")
+        for key in RI:
+            x, y = RI[key], CI[key]
+            if x.tokens != y.tokens or x.starts != y.starts or x.ends != y.ends:
+                raise AssertionError(f"actual inputs/spans differ for {key}")
     nll_abs_max = 0.0
     bitwise_equal = 0
     total_options = 0
+    total_tokens = 0
     winner_flips = 0
     decision_changes = 0
-    missing = 0
-    for d in cand_details:
-        r = by_idx_ref.get((d.get("task"), d["idx"]))
-        if r is None:
-            missing += 1
-            continue
-        assert len(r["mean_nll"]) == len(d["mean_nll"]), \
-            f"option count differs for {(d.get('task'), d['idx'])}"
+    for key in R:
+        r, d = R[key], C[key]
+        if len(r["mean_nll"]) != len(d["mean_nll"]):
+            raise AssertionError(f"option count differs for {key}: "
+                                 f"{len(r['mean_nll'])} vs {len(d['mean_nll'])}")
+        rt, ct = r.get("token_nlls"), d.get("token_nlls")
+        if rt is not None and ct is not None:
+            if len(rt) != len(ct):
+                raise AssertionError(f"token-count layout differs for {key}")
+            for a_row, b_row in zip(rt, ct):
+                if len(a_row) != len(b_row):
+                    raise AssertionError(f"token count differs for {key}: "
+                                         f"{len(a_row)} vs {len(b_row)}")
         total_options += len(d["mean_nll"])
+        vals = list(r["mean_nll"]) + list(d["mean_nll"])
+        if rt is not None:
+            vals += [x for row in rt for x in row]
+        if ct is not None:
+            vals += [x for row in ct for x in row]
+        for v in vals:
+            if not math.isfinite(v):
+                raise AssertionError(f"nonfinite loss for {key}: {v}")
+        if rt is not None and ct is not None:
+            total_tokens += sum(len(row) for row in rt)
         for a, b in zip(r["mean_nll"], d["mean_nll"]):
             if struct.pack("!d", a) == struct.pack("!d", b):
                 bitwise_equal += 1
@@ -52,12 +112,13 @@ def compare_details(ref_details, cand_details):
         if bool(d["correct"]) != bool(r["correct"]):
             decision_changes += 1
     return {
+        "questions_compared": len(R),
         "options_compared": total_options,
+        "tokens_compared": total_tokens,
         "bitwise_equal_options": bitwise_equal,
         "max_abs_mean_nll_drift": nll_abs_max,
         "winner_flips": winner_flips,
         "decision_changes": decision_changes,
-        "missing_ref": missing,
     }
 
 

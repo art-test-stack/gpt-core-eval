@@ -171,11 +171,17 @@ commands are in the main README. Explicitly unrun cases:
 
 ## Pending Hopper measurements (no CUDA on this machine)
 
+Runnable qualification commands for 352 (cap16) / cap500 / full CORE on the trained
+native checkpoint and SmolLM2-360M are in the main README ("Hopper qualification
+commands"); they are commands only — no local result summaries are committed.
+
 - FA3 varlen shared-prefix vs ordinary batched FA3 vs prefix-prefill vs PR #63 paged FA3
-  vs branch-masked FA4, on H100: BF16, head dims 64 and 128, MHA and GQA, full and
-  sliding-window layers, variable lengths and batch sizes, tile boundaries, mixed
-  layer windows, sibling isolation — end-to-end including layout construction, K/V
-  gathers and mask preparation.
+  vs FA4 varlen (flash-attn 4; FA4 varlen has no branch-mask argument, so there is no
+  branch-masked FA4 arm; `paged_fa3` honestly reports unsupported until the true
+  per-question paged ABI is wired), on H100: BF16, head dims 64 and 128, MHA and GQA,
+  full and sliding-window layers, variable lengths and batch sizes, tile boundaries,
+  mixed layer windows, sibling isolation — end-to-end including layout construction,
+  K/V gathers and mask preparation.
 - Which work each candidate removes (PR #63's native path shares complete prompt K/V
   pages but still computes prompt Q, projections and MLPs per choice; the packed
   layout removes those too — quantify both).

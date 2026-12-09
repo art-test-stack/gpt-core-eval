@@ -8,6 +8,8 @@ Adapters for other model families (e.g. a specific training repo's
 DenseTransformer) live in the benchmark runners under benchmarks/.
 """
 
+import math
+import sys
 from contextlib import contextmanager
 
 import torch
@@ -90,17 +92,29 @@ class HFAdapter:
     def loss_from_logits(self, logits, targets):
         return self._loss_from_logits(logits, targets, "none").view(-1)
 
+    # Adapter capability: hidden_at captures the selected hidden rows AND
+    # replaces the lm_head input with an empty tensor, so the full-vocab
+    # (B, T, V) projection is genuinely skipped (not just captured).
+    hidden_at_skips_projection = True
+
     def hidden_at(self, input_ids, flat_positions):
-        """Hidden states (N, d) at flat positions, via a capture hook on lm_head."""
+        """Hidden states (N, d) at flat positions WITHOUT projecting the vocab.
+
+        A capture hook on lm_head records the selected hidden rows and swaps
+        the head input for an empty (0, d) tensor, so lm_head never computes
+        the full-vocab projection — only the trunk forward runs.
+        """
         hf = self.model
-        lm_head = hf.lm_head
+        lm_head = getattr(hf, "lm_head", None)
+        if lm_head is None:
+            raise AttributeError("HFAdapter.hidden_at requires hf_model.lm_head")
         flat = flat_positions.to(torch.long)
         captured = {}
 
         def pre_hook(module, args):
             x = args[0]
             captured["h"] = x.reshape(-1, x.size(-1))[flat].contiguous()
-            return args
+            return (x.new_empty((0, x.size(-1))),)  # skip the full-vocab projection
 
         handle = lm_head.register_forward_pre_hook(pre_hook)
         try:
@@ -126,6 +140,85 @@ class HFAdapter:
         finally:
             handle.remove()
         return logits.view(-1, logits.size(-1))
+
+    # ------------------------------------------------------------------
+    # Packed shared-prefix capabilities (used by core_eval.hopper.score_packed)
+    # ------------------------------------------------------------------
+
+    def layer_attention_params(self):
+        """Per-layer attention params for the packed forward, from the HF
+        config (duck-typed): [{"window": (left, right) | None, "softcap": float
+        | None, "scale": float}]. window None or (-1, -1) = full causal."""
+        cfg = self.model.config
+        n = getattr(cfg, "num_hidden_layers", 0)
+        d_head = getattr(cfg, "head_dim", None)
+        if d_head is None:
+            d_head = cfg.hidden_size // cfg.num_attention_heads
+        scale = 1.0 / math.sqrt(d_head)
+        sw = getattr(cfg, "sliding_window", None)
+        layer_types = getattr(cfg, "layer_types", None)
+        softcap = getattr(cfg, "attn_logit_softcapping", None)
+        params = []
+        for i in range(n):
+            window = None
+            sliding = bool(layer_types) and i < len(layer_types) and \
+                layer_types[i] == "sliding_attention"
+            if sw and (sliding or not layer_types):
+                window = (sw - 1, 0)
+            params.append({"window": window, "softcap": softcap, "scale": scale})
+        return params
+
+    @contextmanager
+    def attention_override(self, layer_params, attention_fn):
+        """Swap every decoder layer's attention math for ``attention_fn`` (a
+        callable q,k,v in (1, T, H, D) -> (1, T, H, D), receiving per-layer
+        window_size/softcap/softmax_scale) for the duration of the packed
+        forward; restores the original implementation afterwards.
+
+        Uses the attention-function registry of the already-loaded
+        transformers package (looked up in sys.modules, never imported here),
+        so this module stays importable without transformers installed. The
+        HF-provided attention_mask is ignored on purpose: the packed layout
+        applies its own per-segment causal/window masks in branch-local
+        positions, which a packed-sequence mask cannot express.
+        """
+        modeling_utils = sys.modules.get("transformers.modeling_utils")
+        if modeling_utils is None:
+            raise RuntimeError(
+                "HFAdapter.attention_override needs the transformers package that provided "
+                "the wrapped model to be loaded (looked up in sys.modules; core_eval never "
+                "imports it). For non-HF models, implement attention_override in a "
+                "benchmark-side adapter")
+        registry = modeling_utils.ALL_ATTENTION_FUNCTIONS
+        name = f"core_eval_packed_{id(self):x}_{id(attention_fn):x}"
+
+        def packed_attn(module, q, k, v, attention_mask, *, scaling, dropout, **kwargs):
+            if q.size(0) != 1:
+                raise RuntimeError("packed attention expects batch size 1")
+            # q,k,v arrive as (B, H, S, D); the packed layout wants (1, S, H, D)
+            q_ = q.transpose(1, 2)
+            k_ = k.transpose(1, 2)
+            v_ = v.transpose(1, 2)
+            layer_idx = getattr(module, "layer_idx", None)
+            params = layer_params[layer_idx] if layer_params and layer_idx is not None \
+                and layer_idx < len(layer_params) else {}
+            out = attention_fn(
+                q_, k_, v_,
+                window_size=params.get("window"),
+                softcap=params.get("softcap"),
+                softmax_scale=params.get("scale") or scaling,
+                n_kv_heads=k_.size(2),
+            )  # (1, S, H, D)
+            return out, None  # interface returns (B, S, H, D); the layer reshapes
+
+        old = self.model.config._attn_implementation
+        registry[name] = packed_attn
+        self.model.config._attn_implementation = name
+        try:
+            yield
+        finally:
+            self.model.config._attn_implementation = old
+            registry.pop(name, None)
 
 
 class HFTokenizerAdapter:

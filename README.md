@@ -74,11 +74,29 @@ model's previous training state afterwards. Strategies (`core_eval/evaluator.py`
 | `reference` | stock: one forward per question, options batched, full `(B,T,V)` projection |
 | `batched` | multiple questions per forward under a token budget (`max_questions` / `token_budget` / `padded_width`), question/choice identity preserved |
 | `selected` | `batched` + project only the predictor positions through the model's native `lm_head` (vocab trim, softcap, float32 loss and tie handling stay in the model's own code) |
-| `single_token` | PR #62's shortcut batched across questions: eligible questions (shared cropped prompt, one scored token per option) forward one prompt row; the last prompt state scores every option |
+| `single_token` | PR #62's shortcut batched across questions: eligible questions (shared cropped prompt, one scored token per option) forward ONE prompt row and project ONE head row per question (last REAL prompt position); per-option NLLs come from one shared logsumexp over that row |
+| `packed` | shared-prefix packed layout (`core_eval.hopper`) scored through the adapter's attention-override capability with the requested backend |
+
+All non-reference strategies take `score_mode` (`native` | `candidate_exact` |
+`candidate_rank`) and `score_backend` (`auto` | `torch` | `cuda`): `native` projects
+the selected rows through the model's own head; the `candidate_*` modes skip the
+full-vocab projection entirely via the adapter's `hidden_at` capability (the head
+input is swapped for an empty tensor) and use `core_eval.scoring` — candidate-target
+logits only (ranking proxy, NOT an NLL), or exact NLL with ONE shared full-vocab
+LSE per row (streamed on torch; the actual fused CUDA NLL kernel on `cuda`, one
+launch with the LSE streamed in-kernel). Trimmed vocab, bias, softcap and the
+float32 loss upcast are preserved in every mode; unsupported heads/dtypes are
+rejected. Per-question details report token NLLs, decisions and winners.
 
 Prepared token IDs, offsets, score spans and labels are cached per
 `(bundle, dataset, task meta, cap, tokenizer, max_seq_len, prepare-version)` fingerprint
-(`core_eval.data.PreparedCache`); cold preparation and warm loading are timed separately.
+(`core_eval.data.PreparedCache`). The cache is checked FIRST — its key is computed
+from manifest metadata / memoized hashes without reading raw JSONL or rendered
+rows — and raw data is loaded only on a miss; cold preparation and warm loading are
+timed separately (`core/prep_cold_s`, `core/prep_warm_s`). The tokenizer
+fingerprint is derived from the vocab + special tokens when possible and an
+`unknown` fingerprint is rejected when caching. Cache writes are atomic
+(unique temp + `os.replace`), so concurrent creation in multiple processes is safe.
 
 ## Layout
 
@@ -90,7 +108,7 @@ src/core_eval/
 ├── model.py        # HFAdapter / HFTokenizerAdapter, inference-mode context
 ├── strategies.py   # reference, multi-question batching, selected-position head, single-token
 ├── evaluator.py    # CoreEvaluator entry point (stock-shaped results) + step-1 workload measure
-├── hopper.py       # shared-prefix layout + attention backends (torch oracle, fa3_varlen, paged_fa3, fa4_masked, prefill + batched suffix)
+├── hopper.py       # shared-prefix layout + attention backends (torch oracle, fa3_varlen, fa4_varlen, paged_fa3 [unsupported ABI], prefill + batched suffix)
 ├── scoring.py      # output-scoring modes: PyTorch reference + optional forward-only CUDA kernel
 ├── rust_loader.py  # guarded loader for the optional Rust loader (CEPB prepared cache + CETX dataset blobs)
 ├── kernel_loader.py # guarded loader for the optional precompiled Hopper kernel (pinned revision)
@@ -141,6 +159,54 @@ a native GPT-Lab model there.
 
 See `results/README.md` for the measured numbers on Apple M2 Pro (MPS) and the list of
 Hopper measurements still pending.
+
+## Hopper qualification commands (run on the H100 machine; NOT executed here)
+
+Real 2048 context, no `--clamp-crop`, CUDA device. `cap16` = the 352-question slice,
+`cap500` / `full` (`--cap -1`) use the same code path; the versioned dataset configs
+`cap16`/`cap500`/`full` are built by step1_dataset and must match `--cap` when
+`--dataset-dir` is used.
+
+```bash
+PY=/path/to/benchmark-venv/bin/python   # python 3.12 + torch 2.11.0+cu128 + flash-attn
+cd /path/to/gpt-core-eval
+# 0) versioned dataset (cap16/cap500/full) + integrity verification
+$PY benchmarks/step1_dataset.py --device cuda --configs cap16,cap500,full
+# 1) workload + data path (Rust loader after `bash benchmarks/build_dataloader.sh`)
+$PY benchmarks/step1_workload.py --model smollm2 --device cuda --cap 16
+$PY benchmarks/step2_dataloading.py --model smollm2 --device cuda --cap 16
+$PY benchmarks/step2_dataloading_audit.py --model smollm2 --device cuda --cap 16
+# 2) batching arms
+$PY benchmarks/step2_batching.py --model gptlab-tiny --device cuda --cap 16
+$PY benchmarks/step2_batching.py --model smollm2 --device cuda --cap 16
+# 3) output scoring: build the forward-only CUDA kernel first, then all modes
+$PY -m core_eval.kernels.build_output --install
+$PY benchmarks/step3_head.py --model gptlab-tiny --device cuda --cap 16
+$PY benchmarks/step3_head.py --model smollm2 --device cuda --cap 16
+$PY benchmarks/step3_scoring_kernel.py --model smollm2 --device cuda --cap 16 --backend cuda
+# 4) packed shared-prefix on the REQUESTED backends + strict dispatch through the
+#    public evaluator (paged_fa3 is expected to reject: its pinned artifact ABI is
+#    the 6-arg square paged d=64 kernel, not a varlen call)
+$PY benchmarks/step4_hopper.py --model gptlab-tiny --device cuda --cap 16 --backends torch,fa3_varlen,fa4_varlen,paged_fa3
+$PY benchmarks/step4_strict.py --model smollm2 --device cuda --cap 16 --tasks 3
+# 5) verify sweep (batched/selected/single_token/fused/packed arms, matched warm
+#    medians, per-arm executed-layout FLOPs and forward MFU vs measured peak)
+$PY benchmarks/step5_verify.py --model gptlab-tiny --device cuda --cap 16
+$PY benchmarks/step5_verify.py --model smollm2 --device cuda --cap 16
+# stock parity replay against the pinned evaluator
+$PY benchmarks/parity_stock.py --model gptlab-tiny --device cuda --cap 16
+$PY benchmarks/parity_stock.py --model smollm2 --device cuda --cap 16
+# full qualification: cap500 and full CORE on the trained native model and SmolLM2
+$PY benchmarks/step5_verify.py --model gptlab-tiny --device cuda --cap 500
+$PY benchmarks/step5_verify.py --model gptlab-tiny --device cuda --cap -1
+$PY benchmarks/step5_verify.py --model smollm2 --device cuda --cap 500
+$PY benchmarks/step5_verify.py --model smollm2 --device cuda --cap -1
+$PY benchmarks/step4_hopper.py --model smollm2 --device cuda --cap 500 --backends torch,fa3_varlen,fa4_varlen
+$PY benchmarks/parity_stock.py --model smollm2 --device cuda --cap 500
+```
+
+On Hopper, results default to `results/` (committed verified summaries); on M2/CPU
+they go to `.tmp/codex/benchmarks/m2/` and never enter Git.
 
 ## Versioned HF dataset (`core_eval.dataset`)
 
@@ -201,8 +267,11 @@ Reproduction commands are below and in `benchmarks/`.
 forwarded once; each segment gathers its root-to-branch K/V, TRL PR #7328 style) and can
 score it with a portable torch SDPA oracle (exact, runs on MPS/CPU — validated bitwise
 against stock on GPT-Lab models), with one `flash_attn_varlen_func` call on Hopper
-(bf16, head dims 64/128, MHA/GQA, variable lengths/batch sizes), branch-masked FA4 where
-supported, PR #63's paged FA3, or prefix-prefill + batched suffix scoring via a KV cache.
+(bf16, head dims 64/128, MHA/GQA, variable lengths/batch sizes), FA4 varlen (flash-attn 4;
+FA4's varlen entry takes cu_seqlens, not a branch mask, so there is no branch-masked FA4
+arm), paged FA3 via the pinned artifact (its 6-arg square paged d=64 ABI does not fit the
+packed varlen layout, so the arm honestly reports unsupported until the PR #63 per-question
+paged wiring is done on Hopper), or prefix-prefill + batched suffix scoring via a KV cache.
 Branch-local positions keep RoPE identical to the stock per-option rows; prompt attention
 stays causal, siblings and unrelated questions stay isolated, and sliding windows follow
 branch-local positions. RoPE scaling is checked before sharing states across differently

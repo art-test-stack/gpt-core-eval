@@ -3,7 +3,7 @@ Data pipeline: bundle access, stock-order rendering/tokenization/cropping,
 and the fingerprinted prepared-record cache. (core_eval.data)
 """
 
-import csv, hashlib, json, os, random, urllib.request, zipfile
+import csv, hashlib, json, os, random, urllib.request, uuid, zipfile
 from dataclasses import dataclass
 
 # karpathy's CORE eval bundle (pinned; see results/README.md for provenance).
@@ -180,16 +180,88 @@ def bundle_sha256(bundle_dir):
     return h.hexdigest()
 
 
+_HASH_SIDECAR = "bundle-hashes.json"
+
+
+class BundleHashes:
+    """Memoized per-task eval_data sha256 hashes, persisted next to the cache
+    so warm evaluator runs never re-read raw JSONL before the cache lookup."""
+
+    def __init__(self, store_path=None):
+        self.store_path = store_path
+        self.hashes = {}
+        if store_path and os.path.exists(store_path):
+            try:
+                with open(store_path, "r", encoding="utf-8") as f:
+                    self.hashes = json.load(f)
+            except (OSError, ValueError):
+                self.hashes = {}
+
+    def data_hash(self, bundle_dir, task_meta):
+        uri = task_meta["dataset_uri"]
+        key = f"{bundle_sha256(bundle_dir)}:{uri}"
+        if key not in self.hashes:
+            self.hashes[key] = data_file_sha256(bundle_dir, task_meta)
+            self.persist()
+        return self.hashes[key]
+
+    def persist(self):
+        if not self.store_path:
+            return
+        tmp = self.store_path + f".tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.hashes, f)
+        os.replace(tmp, self.store_path)
+
+
+def derive_tokenizer_fingerprint(tokenizer):
+    """Reliable fingerprint of a tokenizer, including special tokens, or None
+    when the tokenizer exposes nothing hashable.
+
+    Covers HFTokenizerAdapter and raw HF tokenizers (name_or_path + full vocab
+    + special-token ids and strings) and any tokenizer with get_vocab() +
+    get_bos_token_id(). Used so a prepared cache is never keyed on "unknown".
+    """
+    h = hashlib.sha256()
+    inner = getattr(tokenizer, "tokenizer", tokenizer)  # unwrap adapters
+    name = getattr(inner, "name_or_path", None) or getattr(tokenizer, "name_or_path", None)
+    vocab = None
+    for obj in (tokenizer, inner):
+        gv = getattr(obj, "get_vocab", None)
+        if callable(gv):
+            try:
+                vocab = gv()
+                break
+            except Exception:
+                continue
+    if not vocab:
+        return None
+    h.update(json.dumps({"name": str(name),
+                         "vocab": sorted((str(k), int(v)) for k, v in vocab.items())},
+                        sort_keys=True).encode())
+    for attr in ("bos_token_id", "eos_token_id", "pad_token_id", "unk_token_id",
+                 "mask_token_id", "sep_token_id"):
+        for obj in (tokenizer, inner):
+            v = getattr(obj, attr, None)
+            if v is not None:
+                h.update(f"{attr}={v};".encode())
+                break
+    for attr in ("bos_token", "eos_token", "pad_token", "unk_token", "mask_token"):
+        for obj in (tokenizer, inner):
+            v = getattr(obj, attr, None)
+            if v is not None:
+                h.update(f"{attr}={v!r};".encode())
+                break
+    gbos = getattr(tokenizer, "get_bos_token_id", None)
+    if callable(gbos):
+        try:
+            h.update(f"get_bos_token_id={gbos()};".encode())
+        except Exception:
+            pass
+    return f"tok-{h.hexdigest()[:16]}"
+
+
 # -----------------------------------------------------------------------------
-
-    min_len = min(len(seq) for seq in token_sequences)
-    indices = {"left": range(min_len), "right": range(-1, -min_len - 1, -1)}[direction]
-    for i, idx in enumerate(indices):
-        token = token_sequences[0][idx]
-        if not all(seq[idx] == token for seq in token_sequences):
-            return i
-    return min_len
-
 
 def find_common_length(token_sequences, direction="left"):
     """Length of the common prefix ('left') or suffix ('right') across sequences."""
@@ -425,10 +497,15 @@ def common_prefix_length(prepared):
 # -----------------------------------------------------------------------------
 
 def fingerprint(bundle_dir, task_meta, cap, tokenizer_fp, max_seq_len, clamp_crop=False,
-                dataset_revision=None, dataset_config=None):
+                dataset_revision=None, dataset_config=None, bundle_hash=None, data_hash=None):
+    """Cache key over (bundle, task data, task meta, cap, tokenizer, context,
+    clamp, prepare version) and — on the dataset path — the pinned dataset
+    revision + config. bundle_hash/data_hash let callers supply precomputed
+    hashes (e.g. from the dataset manifest) so no raw file is read just to
+    compute the key."""
     parts = {
-        "bundle": bundle_sha256(bundle_dir),
-        "data_sha256": data_file_sha256(bundle_dir, task_meta),
+        "bundle": bundle_hash if bundle_hash is not None else bundle_sha256(bundle_dir),
+        "data_sha256": data_hash if data_hash is not None else data_file_sha256(bundle_dir, task_meta),
         "task": {k: task_meta[k] for k in ("label", "task_type", "dataset_uri", "num_fewshot",
                                             "continuation_delimiter")},
         "cap": cap,
@@ -477,7 +554,7 @@ def write_sidecar(pt_path, task_type, prepared_list):
             parts.append(struct.pack(f"<{len(flat)}q", *flat))
         parts.append(struct.pack(f"<{len(p.starts)}q", *p.starts))
         parts.append(struct.pack(f"<{len(p.ends)}q", *p.ends))
-    tmp = pt_path + ".corebin.tmp"
+    tmp = f"{sidecar_path_for(pt_path)}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
     with open(tmp, "wb") as f:
         f.write(b"".join(parts))
     os.replace(tmp, sidecar_path_for(pt_path))
@@ -562,6 +639,13 @@ class PreparedCache:
         return prepared
 
     def save(self, fp, task_type, prepared_list):
+        """Atomically persist a prepared cache entry.
+
+        Both the .pt and the .corebin sidecar are written to a unique temp
+        file (pid + uuid) and moved into place with os.replace, so concurrent
+        cache creation in multiple processes never leaves a torn file: a
+        reader sees either the old entry or the complete new one.
+        """
         records = []
         for p in prepared_list:
             records.append({
@@ -573,5 +657,11 @@ class PreparedCache:
                 "info": p.info,
             })
         path = self.path_for(fp)
-        torch.save({"task_type": task_type, "records": records}, path)
+        tmp = f"{path}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+        try:
+            torch.save({"task_type": task_type, "records": records}, tmp)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
         write_sidecar(path, task_type, prepared_list)

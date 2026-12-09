@@ -87,23 +87,29 @@ class GPTLabAdapter:
         """The model's own loss function at float32 precision, per-position."""
         return self.model.loss_fn(logits.float(), targets, reduction="none").view(-1)
 
+    # Adapter capability: hidden_at skips the full-vocab projection (the
+    # capture hook swaps the lm_head input for an empty tensor).
+    hidden_at_skips_projection = True
+
     def hidden_at(self, input_ids, flat_positions):
-        """Hidden states (N, d) at flat positions, via a capture hook on lm_head."""
+        """Hidden states (N, d) at flat positions WITHOUT projecting the vocab:
+        a capture hook on lm_head records the selected rows and replaces the
+        head input with an empty tensor (labels matched to the empty logits)."""
         model = self.model
         lm_head = model.lm_head
         b, t = input_ids.shape
         flat = flat_positions.to(torch.long)
         captured = {}
-        dummy = torch.zeros_like(input_ids)  # hook captures; loss shape stays valid
+        empty_labels = torch.zeros(1, 0, dtype=torch.long, device=input_ids.device)
 
         def pre_hook(module, args):
             x = args[0]
             captured["h"] = x.reshape(b * t, -1)[flat].contiguous()
-            return args
+            return (x.new_empty((0, x.size(-1))),)  # skip the full-vocab projection
 
         handle = lm_head.register_forward_pre_hook(pre_hook)
         try:
-            model(input_ids, dummy, reduction="none")
+            model(input_ids, empty_labels, reduction="none")
         finally:
             handle.remove()
         return captured["h"]

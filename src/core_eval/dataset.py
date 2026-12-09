@@ -48,7 +48,7 @@ from .data import (EVAL_BUNDLE_SHA256, FEWSHOT_SEED_OFFSET, bundle_sha256,
                    batch_sequences_schema, batch_sequences_lm, crop_info_for,
                    crop_to_max_seq_len, PreparedExample)
 
-DATASET_BUILDER_VERSION = "1"
+DATASET_BUILDER_VERSION = "2"  # v2: manifest carries per-config task metadata (order, meta, cap, baselines)
 
 # Stock caps applied before few-shot sampling: cap16 = the 352-question slice
 # (22 tasks x 16), cap500, and the full tasks.
@@ -216,16 +216,18 @@ def _write_parquet(out_dir, config, rows, per_task_rows):
 
 
 def _dataset_card(configs_info):
+    # HF datasets >= 3.x reads `configs:` (list of config_name/data_files);
+    # the legacy `dataset_info: {name: ...}` mapping is not parsed as configs.
     lines = [
         "---",
-        "dataset_info:",
+        "configs:",
     ]
     for name, info in configs_info.items():
         lines += [
-            f"  {name}:",
-            "    data_files:",
-            f"    - split: train",
-            f"      path: {name}/data/*.parquet",
+            f"- config_name: {name}",
+            "  data_files:",
+            "  - split: train",
+            f"    path: {name}/data/*.parquet",
         ]
     lines += [
         "---",
@@ -254,6 +256,7 @@ def build_hf_dataset(bundle_dir, out_dir, configs=None, write_parquet=True):
     """Build the versioned dataset for each config. Returns the manifest dict."""
     configs = configs or CONFIGS
     os.makedirs(out_dir, exist_ok=True)
+    baselines_all = load_random_baselines(bundle_dir)
     manifest = {
         "builder_version": DATASET_BUILDER_VERSION,
         "eval_bundle_zip_sha256": EVAL_BUNDLE_SHA256,
@@ -264,6 +267,13 @@ def build_hf_dataset(bundle_dir, out_dir, configs=None, write_parquet=True):
         rows = build_config_rows(bundle_dir, cap)
         cfg_dir = os.path.join(out_dir, name)
         os.makedirs(os.path.join(cfg_dir, "tasks"), exist_ok=True)
+        # per-config task metadata in core.yaml order, so consumers can drive a
+        # whole evaluation from manifest.json alone (no raw bundle read)
+        task_order, task_meta_map = [], {}
+        for task in load_tasks(bundle_dir):
+            m = task_meta_of(task)
+            task_order.append(m["label"])
+            task_meta_map[m["label"]] = {**m, "random_baseline": baselines_all[m["label"]]}
         # per-task CETX blobs (Rust loader) + one combined blob
         per_task = {}
         for r in rows:
@@ -289,6 +299,8 @@ def build_hf_dataset(bundle_dir, out_dir, configs=None, write_parquet=True):
         manifest["configs"][name] = {
             "cap": cap, "num_rows": len(rows), "num_tasks": len(per_task),
             "revision": revision,
+            "task_labels": task_order,
+            "tasks": task_meta_map,
             "all_cetz_sha256": all_hash,
             "per_task_cetz_sha256": cetz_hashes,
             "parquet_files": parquet_files, "parquet_sha256": parquet_hashes,
@@ -319,11 +331,80 @@ def config_revision(out_dir, config):
     return load_manifest(out_dir)["configs"][config]["revision"]
 
 
-def load_dataset_rows(out_dir, config, task_label=None, prefer_rust=True):
+def config_cap(out_dir, config):
+    """The stock cap a config was built with (-1 = full), from manifest metadata."""
+    return load_manifest(out_dir)["configs"][config]["cap"]
+
+
+def manifest_tasks(out_dir, config):
+    """Per-task meta dicts (task_type/dataset_uri/num_fewshot/
+    continuation_delimiter/label/random_baseline) in core.yaml order, plus the
+    ordered label list — all from manifest.json, no raw bundle read."""
+    cfg = load_manifest(out_dir)["configs"][config]
+    labels = cfg.get("task_labels") or sorted(cfg["tasks"])
+    metas = [cfg["tasks"][l] for l in labels]
+    return labels, metas
+
+
+def verify_dataset_integrity(out_dir, config=None, strict=True):
+    """Verify manifest content hashes: every CETX blob and parquet file is
+    re-hashed and compared to manifest.json. Returns a report; with
+    strict=True (default) raises RuntimeError on any mismatch."""
+    manifest = load_manifest(out_dir)
+    report = {"out_dir": out_dir, "configs": {}, "ok": True, "mismatches": []}
+    names = [config] if config else list(manifest["configs"])
+    for name in names:
+        cfg = manifest["configs"][name]
+        cfg_rep = {"checked": 0, "mismatches": []}
+        checks = [(text_blob_path(out_dir, name), cfg["all_cetz_sha256"])]
+        checks += [(text_blob_path(out_dir, name, label), h)
+                   for label, h in cfg["per_task_cetz_sha256"].items()]
+        checks += [(os.path.join(out_dir, rel), h)
+                   for rel, h in zip(cfg["parquet_files"], cfg["parquet_sha256"])]
+        for path, expect in checks:
+            cfg_rep["checked"] += 1
+            if not os.path.exists(path):
+                cfg_rep["mismatches"].append(f"missing {path}")
+                continue
+            got = sha256_file(path)
+            if got != expect:
+                cfg_rep["mismatches"].append(f"{path}: {got} != {expect}")
+        if cfg_rep["mismatches"]:
+            report["ok"] = False
+            report["mismatches"] += [f"[{name}] {m}" for m in cfg_rep["mismatches"]]
+        report["configs"][name] = cfg_rep
+    if strict and not report["ok"]:
+        raise RuntimeError("dataset integrity check failed: " +
+                           "; ".join(report["mismatches"][:5]))
+    return report
+
+
+def _verify_blob_hash(out_dir, config, path, expected):
+    if expected is None:
+        return
+    got = sha256_file(path)
+    if got != expected:
+        raise RuntimeError(f"dataset content integrity failure: {path} sha256 "
+                           f"{got} != manifest {expected}")
+
+
+def load_dataset_rows(out_dir, config, task_label=None, prefer_rust=True, verify=True):
     """Rows for one config (optionally one task). Rust CETX first (no JSONL /
-    parquet parsing), pyarrow parquet fallback. Returns list of row dicts."""
+    parquet parsing), pyarrow parquet fallback. With verify=True (default) the
+    blob's sha256 is checked against manifest.json before parsing. Returns
+    list of row dicts."""
+    manifest = None
+    if verify and os.path.exists(os.path.join(out_dir, "manifest.json")):
+        manifest = load_manifest(out_dir)
+        cfg = manifest["configs"].get(config)
+        if cfg is None:
+            raise ValueError(f"unknown dataset config {config!r}; manifest has "
+                             f"{sorted(manifest['configs'])}")
     if task_label is not None:
         p = text_blob_path(out_dir, config, task_label)
+        if manifest is not None:
+            _verify_blob_hash(out_dir, config, p,
+                              manifest["configs"][config]["per_task_cetz_sha256"].get(task_label))
         if prefer_rust:
             from . import rust_loader
             if rust_loader.available() and os.path.exists(p):
@@ -332,6 +413,8 @@ def load_dataset_rows(out_dir, config, task_label=None, prefer_rust=True):
             return _read_text_blob_python(p)
         raise FileNotFoundError(p)
     p = text_blob_path(out_dir, config)
+    if manifest is not None:
+        _verify_blob_hash(out_dir, config, p, manifest["configs"][config]["all_cetz_sha256"])
     if prefer_rust:
         from . import rust_loader
         if rust_loader.available() and os.path.exists(p):
@@ -350,6 +433,42 @@ def load_dataset_rows(out_dir, config, task_label=None, prefer_rust=True):
         for i in range(t.num_rows):
             rows.append({k: d[k][i] for k in _ROW_FIELDS})
     return rows
+
+
+def load_hf_dataset_rows(path_or_repo, config, revision=None, split="train"):
+    """Load one config through HF `datasets` at a PINNED revision.
+
+    Local dir with a manifest: `revision` defaults to the manifest pin and is
+    verified against it. Hub repo: an explicit immutable revision is required
+    (unpinned hub loads are rejected) and verified to resolve to that sha.
+    Returns list of row dicts (same schema as load_dataset_rows)."""
+    import datasets
+    if os.path.isdir(path_or_repo) and os.path.exists(os.path.join(path_or_repo, "manifest.json")):
+        manifest = load_manifest(path_or_repo)
+        pin = manifest["revision"]
+        if revision is None:
+            revision = pin
+        elif revision != pin:
+            raise RuntimeError(f"revision {revision} != manifest pin {pin} for {path_or_repo}")
+        ds = datasets.load_dataset(path_or_repo, name=config, split=split)
+        cfg = manifest["configs"][config]
+        if len(ds) != cfg["num_rows"]:
+            raise RuntimeError(f"row count {len(ds)} != manifest {cfg['num_rows']} for {config}")
+        cols = list(_ROW_FIELDS)
+        return [{k: row[k] for k in cols} for row in ds]
+    # hub repo: require and verify an immutable pinned revision
+    if revision is None:
+        raise RuntimeError(f"hub dataset {path_or_repo!r} requires an explicit pinned "
+                           "revision (unpinned loads are rejected)")
+    from huggingface_hub import HfApi
+    info = HfApi().model_info(path_or_repo, revision=revision)
+    sha = getattr(info, "sha", None)
+    if sha != revision:
+        raise RuntimeError(f"hub dataset {path_or_repo}@{revision} resolved to {sha}: "
+                           "pinned revision mismatch")
+    ds = datasets.load_dataset(path_or_repo, name=config, revision=revision, split=split)
+    cols = list(_ROW_FIELDS)
+    return [{k: row[k] for k in cols} for row in ds]
 
 
 def _read_text_blob_python(path):

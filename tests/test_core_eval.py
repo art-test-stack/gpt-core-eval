@@ -289,7 +289,11 @@ def test_layout_stats_accounting():
     st.add(2, 10, 18)
     st.add(4, 12, 40)
     d = st.as_dict()
-    assert d == {"forwards": 2, "rows": 6, "tokens_padded": 68, "tokens_real": 58}
+    assert d == {"forwards": 2, "rows": 6, "tokens_padded": 68, "tokens_real": 58,
+                 "projected_rows": 68}
+    st2 = LayoutStats()
+    st2.add(2, 10, 18, projected=3)
+    assert st2.as_dict()["projected_rows"] == 3
 
 
 def test_kernel_loader_and_backend_dispatch_records():
@@ -300,13 +304,40 @@ def test_kernel_loader_and_backend_dispatch_records():
     assert "fallback" in str(rep["fa3_varlen"])
     caps = hopper.hopper_capabilities(torch.device("cpu"))
     assert set(caps["backend_dispatch"]) == set(hopper.BACKENDS) == \
-        {"torch", "fa3_varlen", "paged_fa3", "fa4_masked"}
+        {"torch", "fa3_varlen", "paged_fa3", "fa4_varlen"}
     assert caps["backend_dispatch"]["torch"]["status"] == "dispatched"
-    for name in ("fa3_varlen", "paged_fa3", "fa4_masked"):
+    for name in ("fa3_varlen", "paged_fa3", "fa4_varlen"):
         assert caps["backend_dispatch"][name]["status"] == "fallback"
         assert caps["backend_dispatch"][name]["reason"]
+        # off-Hopper rejections are classified as expected, not Hopper failures
+        assert caps["backend_dispatch"][name]["classification"] == \
+            "expected_off_hopper_rejection"
     fn, rec = hopper.resolve_backend("fa3_varlen", torch.device("cpu"))
     assert rec["status"] == "fallback" and ("sm90" in rec["reason"] or "CUDA" in rec["reason"])
+    # paged_fa3 must never silently load stock FA3: its kernel entry raises the
+    # ABI mismatch instead of dispatching varlen args into the paged kernel
+    try:
+        hopper.BACKENDS["paged_fa3"](
+            torch.zeros(1, 1, 1, 64), torch.zeros(1, 1, 1, 64), torch.zeros(1, 1, 1, 64),
+            hopper._ProbeLayout(), n_kv_heads=1)
+        raise AssertionError("paged_fa3 must refuse the varlen layout")
+    except RuntimeError as e:
+        assert "6-arg" in str(e) or "unsupported" in str(e)
+    # unknown backend: wrong_backend classification, strict raises
+    _fn, rec = hopper.resolve_backend("nope", torch.device("cpu"))
+    assert rec["classification"] == "wrong_backend"
+    try:
+        hopper.resolve_backend("nope", torch.device("cpu"), strict=True)
+        raise AssertionError("strict must raise on unknown backend")
+    except RuntimeError:
+        pass
+    # fa4 "masked" is not a real entry: the deprecated loader raises honestly
+    from core_eval import kernel_loader
+    try:
+        kernel_loader.load_fa4_masked(torch.device("cpu"))
+        raise AssertionError("fa4_masked must raise")
+    except RuntimeError as e:
+        assert "branch mask" in str(e) or "branch-mask" in str(e)
 
 
 def test_hopper_sibling_perturbation_isolated():
@@ -539,7 +570,7 @@ def test_prefix_prefill_batched_suffix_real():
     ends = [len(r) for r in rows]
     ex = PreparedExample("multiple_choice", rows, starts, ends, gold=1, idx=0)
     with torch.inference_mode():
-        ref = score_question_reference(adapter, ex, pad, "cpu")
+        ref = score_question_reference(adapter, ex, pad, "cpu")  # 4-tuple; index [0..2]
         st = LayoutStats()
         pf = prefix_prefill_score_hf(adapter, [ex], pad, "cpu", max_rows=2, stats=st)[0]
         packed = score_packed_hf(adapter, [ex], build_layout([ex]), pad, "cpu")[0]

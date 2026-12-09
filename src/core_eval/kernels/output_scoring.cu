@@ -27,6 +27,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <math.h>
+#include <cmath>
 
 #define BLOCK 256
 
@@ -46,6 +47,16 @@ __device__ __forceinline__ float block_sum(float x, float* sdata) {
 }
 
 // Combine per-thread (m, l) online-softmax pairs across the block.
+// Threads that saw no vocab entry carry (m=-inf, l=0); combining two -inf
+// maxima must NOT compute expf(-inf - -inf) (= expf(NaN) = NaN): when the
+// new max is -inf both contributions are empty, so the scale factors are 1
+// and l stays 0.
+__device__ __forceinline__ float lse_rescale(float m_old, float m_new) {
+    if (m_new == -INFINITY) return 1.0f;   // both empty: keep l (which is 0)
+    if (m_old == -INFINITY) return 0.0f;   // old empty: contributes nothing
+    return expf(m_old - m_new);
+}
+
 __device__ __forceinline__ void block_combine_lse(float& m, float& l, float* sm, float* sl) {
     sm[threadIdx.x] = m;
     sl[threadIdx.x] = l;
@@ -53,8 +64,8 @@ __device__ __forceinline__ void block_combine_lse(float& m, float& l, float* sm,
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
         if (threadIdx.x < s) {
             float m_new = fmaxf(sm[threadIdx.x], sm[threadIdx.x + s]);
-            sl[threadIdx.x] = sl[threadIdx.x] * expf(sm[threadIdx.x] - m_new)
-                            + sl[threadIdx.x + s] * expf(sm[threadIdx.x + s] - m_new);
+            sl[threadIdx.x] = sl[threadIdx.x] * lse_rescale(sm[threadIdx.x], m_new)
+                            + sl[threadIdx.x + s] * lse_rescale(sm[threadIdx.x + s], m_new);
             sm[threadIdx.x] = m_new;
         }
         __syncthreads();
@@ -69,7 +80,7 @@ __global__ void candidate_logits_kernel(
     const scalar_t* __restrict__ hidden,   // (N, D)
     const scalar_t* __restrict__ weight,   // (V, D)
     const int64_t* __restrict__ targets,   // (N,)
-    const scalar_t* __restrict__ bias,     // (V,) or nullptr
+    const float* __restrict__ bias,     // (V,) or nullptr
     float softcap,
     float* __restrict__ out,               // (N,)
     int N, int V, int D)
@@ -78,13 +89,17 @@ __global__ void candidate_logits_kernel(
     if (n >= N) return;
     const scalar_t* h = hidden + (size_t)n * D;
     const int64_t t = targets[n];
+    if (t < 0 || t >= V) {  // target bounds: never index out of the weight rows
+        if (threadIdx.x == 0) out[n] = NAN;
+        return;
+    }
     const scalar_t* w = weight + (size_t)t * D;
     __shared__ float sdata[BLOCK];
     float acc = 0.f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) acc += (float)h[i] * (float)w[i];
     float total = block_sum(acc, sdata);
     if (threadIdx.x == 0) {
-        if (bias != nullptr) total += (float)bias[t];
+        if (bias != nullptr) total += bias[t];
         out[n] = apply_softcap(total, softcap);
     }
 }
@@ -94,7 +109,7 @@ template <typename scalar_t>
 __global__ void streaming_lse_kernel(
     const scalar_t* __restrict__ hidden,   // (N, D)
     const scalar_t* __restrict__ weight,   // (V, D)
-    const scalar_t* __restrict__ bias,     // (V,) or nullptr
+    const float* __restrict__ bias,     // (V,) or nullptr
     float softcap,
     float* __restrict__ out,               // (N,)
     int N, int V, int D)
@@ -107,10 +122,10 @@ __global__ void streaming_lse_kernel(
         const scalar_t* w = weight + (size_t)v * D;
         float x = 0.f;
         for (int i = 0; i < D; i++) x += (float)h[i] * (float)w[i];
-        if (bias != nullptr) x += (float)bias[v];
+        if (bias != nullptr) x += bias[v];
         x = apply_softcap(x, softcap);
         float m_new = fmaxf(m, x);
-        l = l * expf(m - m_new) + expf(x - m_new);
+        l = l * lse_rescale(m, m_new) + (x == -INFINITY ? 0.0f : expf(x - m_new));
         m = m_new;
     }
     __shared__ float sm[BLOCK], sl[BLOCK];
@@ -124,7 +139,7 @@ __global__ void fused_candidate_nll_kernel(
     const scalar_t* __restrict__ hidden,
     const scalar_t* __restrict__ weight,
     const int64_t* __restrict__ targets,
-    const scalar_t* __restrict__ bias,
+    const float* __restrict__ bias,
     float softcap,
     bool exact,
     float* __restrict__ out,
@@ -134,13 +149,17 @@ __global__ void fused_candidate_nll_kernel(
     if (n >= N) return;
     const scalar_t* h = hidden + (size_t)n * D;
     const int64_t t = targets[n];
+    if (t < 0 || t >= V) {  // target bounds: never index out of the weight rows
+        if (threadIdx.x == 0) out[n] = NAN;
+        return;
+    }
     const scalar_t* wt = weight + (size_t)t * D;
     __shared__ float sdata[BLOCK];
     float acc = 0.f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) acc += (float)h[i] * (float)wt[i];
     float cand = block_sum(acc, sdata);
     if (threadIdx.x == 0) {
-        if (bias != nullptr) cand += (float)bias[t];
+        if (bias != nullptr) cand += bias[t];
         cand = apply_softcap(cand, softcap);
         if (!exact) out[n] = -cand;
     }
@@ -151,10 +170,10 @@ __global__ void fused_candidate_nll_kernel(
         const scalar_t* w = weight + (size_t)v * D;
         float x = 0.f;
         for (int i = 0; i < D; i++) x += (float)h[i] * (float)w[i];
-        if (bias != nullptr) x += (float)bias[v];
+        if (bias != nullptr) x += bias[v];
         x = apply_softcap(x, softcap);
         float m_new = fmaxf(m, x);
-        l = l * expf(m - m_new) + expf(x - m_new);
+        l = l * lse_rescale(m, m_new) + (x == -INFINITY ? 0.0f : expf(x - m_new));
         m = m_new;
     }
     __shared__ float sm[BLOCK], sl[BLOCK];
@@ -164,83 +183,113 @@ __global__ void fused_candidate_nll_kernel(
 
 static inline at::Tensor _prep_hidden(const at::Tensor& hidden) {
     TORCH_CHECK(hidden.is_cuda() && hidden.dim() == 2, "hidden must be (N, D) CUDA");
+    TORCH_CHECK(hidden.size(1) > 0, "hidden must have D > 0");
     return hidden.contiguous();
+}
+
+// Shared validation for all three entry points: devices, dtypes, shapes,
+// target bounds. bias is consumed in float32 (mixed precision: the dot
+// products accumulate in float32 regardless of the operand dtype).
+struct ScoringArgs {
+    at::Tensor hidden, weight, targets, bias_f32, out;
+    int N, D, V;
+    float softcap;
+};
+
+static ScoringArgs _validate(at::Tensor hidden, at::Tensor weight, at::Tensor targets,
+                             c10::optional<at::Tensor> bias, double softcap,
+                             bool need_targets) {
+    ScoringArgs a;
+    a.hidden = _prep_hidden(hidden);
+    TORCH_CHECK(weight.is_cuda(), "weight must be CUDA");
+    TORCH_CHECK(weight.device() == a.hidden.device(), "weight and hidden must be on the same device");
+    TORCH_CHECK(weight.scalar_type() == a.hidden.scalar_type(),
+                "weight and hidden must have the same dtype (mixed precision is handled by "
+                "float32 accumulation inside the kernels)");
+    TORCH_CHECK(weight.dim() == 2, "weight must be (V, D)");
+    a.weight = weight.contiguous();
+    a.N = a.hidden.size(0);
+    a.D = a.hidden.size(1);
+    a.V = a.weight.size(0);
+    TORCH_CHECK(a.V > 0, "weight must have V > 0");
+    TORCH_CHECK(a.weight.size(1) == a.D, "weight must be (V, D) with D == hidden.size(1)");
+    TORCH_CHECK(std::isfinite(softcap), "softcap must be finite");
+    a.softcap = (float)softcap;
+    if (need_targets) {
+        TORCH_CHECK(targets.is_cuda() || targets.device().is_cpu(), "targets must be a tensor");
+        auto t = targets.to(at::kLong).to(a.hidden.device()).contiguous();
+        TORCH_CHECK(t.dim() == 1 && t.numel() == a.N, "targets must be (N,)");
+        if (a.N > 0) {
+            // host-side bounds check (the kernels also guard per-row)
+            auto tmin = t.min().item<int64_t>();
+            auto tmax = t.max().item<int64_t>();
+            TORCH_CHECK(tmin >= 0 && tmax < a.V,
+                        "targets out of bounds: [" + std::to_string(tmin) + ", " +
+                        std::to_string(tmax) + "] vs V=" + std::to_string(a.V));
+        }
+        a.targets = t;
+    }
+    if (bias.has_value() && bias->numel() > 0) {
+        TORCH_CHECK(bias->dim() == 1 && bias->numel() == a.V, "bias must be (V,)");
+        a.bias_f32 = bias->to(at::kFloat).to(a.hidden.device()).contiguous();
+    } else {
+        a.bias_f32 = at::empty({0}, a.hidden.options().dtype(at::kFloat));
+    }
+    a.out = at::empty({a.N}, a.hidden.options().dtype(at::kFloat));
+    return a;
 }
 
 static at::Tensor candidate_logits(at::Tensor hidden, at::Tensor weight, at::Tensor targets,
                                    c10::optional<at::Tensor> bias, double softcap) {
-    hidden = _prep_hidden(hidden);
-    auto w = weight.contiguous();
-    auto t = targets.to(at::kLong).contiguous();
-    const int N = hidden.size(0), D = hidden.size(1), V = w.size(0);
-    TORCH_CHECK(w.dim() == 2 && w.size(1) == D, "weight must be (V, D)");
-    TORCH_CHECK(t.numel() == N, "targets must be (N,)");
-    auto out = at::empty({N}, hidden.options().dtype(at::kFloat));
-    c10::cuda::CUDAGuard guard(hidden.device());
+    auto a = _validate(hidden, weight, targets, bias, softcap, /*need_targets=*/true);
+    c10::cuda::CUDAGuard guard(a.hidden.device());
     auto stream = at::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, hidden.scalar_type(),
+    if (a.N == 0) return a.out;  // empty input: no launch (gridDim 0 is invalid)
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, a.hidden.scalar_type(),
                                      "candidate_logits", [&] {
-        const scalar_t* bp = nullptr;
-        at::Tensor b;
-        if (bias.has_value() && bias->numel() > 0) {
-            b = bias->to(hidden.dtype()).contiguous();
-            bp = b.data_ptr<scalar_t>();
-        }
-        candidate_logits_kernel<scalar_t><<<N, BLOCK, 0, stream>>>(
-            hidden.data_ptr<scalar_t>(), w.data_ptr<scalar_t>(), t.data_ptr<int64_t>(),
-            bp, (float)softcap, out.data_ptr<float>(), N, V, D);
+        const float* bp = a.bias_f32.numel() ? a.bias_f32.data_ptr<float>() : nullptr;
+        candidate_logits_kernel<scalar_t><<<a.N, BLOCK, 0, stream>>>(
+            a.hidden.data_ptr<scalar_t>(), a.weight.data_ptr<scalar_t>(),
+            a.targets.data_ptr<int64_t>(), bp, a.softcap, a.out.data_ptr<float>(),
+            a.N, a.V, a.D);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     });
-    return out;
+    return a.out;
 }
 
 static at::Tensor streaming_lse(at::Tensor hidden, at::Tensor weight,
                                 c10::optional<at::Tensor> bias, double softcap) {
-    hidden = _prep_hidden(hidden);
-    auto w = weight.contiguous();
-    const int N = hidden.size(0), D = hidden.size(1), V = w.size(0);
-    TORCH_CHECK(w.dim() == 2 && w.size(1) == D, "weight must be (V, D)");
-    auto out = at::empty({N}, hidden.options().dtype(at::kFloat));
-    c10::cuda::CUDAGuard guard(hidden.device());
+    auto a = _validate(hidden, weight, at::Tensor(), bias, softcap, /*need_targets=*/false);
+    c10::cuda::CUDAGuard guard(a.hidden.device());
     auto stream = at::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, hidden.scalar_type(),
+    if (a.N == 0) return a.out;  // empty input: no launch
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, a.hidden.scalar_type(),
                                      "streaming_lse", [&] {
-        const scalar_t* bp = nullptr;
-        at::Tensor b;
-        if (bias.has_value() && bias->numel() > 0) {
-            b = bias->to(hidden.dtype()).contiguous();
-            bp = b.data_ptr<scalar_t>();
-        }
-        streaming_lse_kernel<scalar_t><<<N, BLOCK, 0, stream>>>(
-            hidden.data_ptr<scalar_t>(), w.data_ptr<scalar_t>(), bp, (float)softcap,
-            out.data_ptr<float>(), N, V, D);
+        const float* bp = a.bias_f32.numel() ? a.bias_f32.data_ptr<float>() : nullptr;
+        streaming_lse_kernel<scalar_t><<<a.N, BLOCK, 0, stream>>>(
+            a.hidden.data_ptr<scalar_t>(), a.weight.data_ptr<scalar_t>(), bp, a.softcap,
+            a.out.data_ptr<float>(), a.N, a.V, a.D);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     });
-    return out;
+    return a.out;
 }
 
 static at::Tensor fused_candidate_nll(at::Tensor hidden, at::Tensor weight, at::Tensor targets,
                                       c10::optional<at::Tensor> bias, double softcap, bool exact) {
-    hidden = _prep_hidden(hidden);
-    auto w = weight.contiguous();
-    auto t = targets.to(at::kLong).contiguous();
-    const int N = hidden.size(0), D = hidden.size(1), V = w.size(0);
-    TORCH_CHECK(w.dim() == 2 && w.size(1) == D, "weight must be (V, D)");
-    TORCH_CHECK(t.numel() == N, "targets must be (N,)");
-    auto out = at::empty({N}, hidden.options().dtype(at::kFloat));
-    c10::cuda::CUDAGuard guard(hidden.device());
+    auto a = _validate(hidden, weight, targets, bias, softcap, /*need_targets=*/true);
+    c10::cuda::CUDAGuard guard(a.hidden.device());
     auto stream = at::cuda::getCurrentCUDAStream();
-    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, hidden.scalar_type(),
+    if (a.N == 0) return a.out;  // empty input: no launch
+    AT_DISPATCH_FLOATING_TYPES_AND2(at::kHalf, at::kBFloat16, a.hidden.scalar_type(),
                                      "fused_candidate_nll", [&] {
-        const scalar_t* bp = nullptr;
-        at::Tensor b;
-        if (bias.has_value() && bias->numel() > 0) {
-            b = bias->to(hidden.dtype()).contiguous();
-            bp = b.data_ptr<scalar_t>();
-        }
-        fused_candidate_nll_kernel<scalar_t><<<N, BLOCK, 0, stream>>>(
-            hidden.data_ptr<scalar_t>(), w.data_ptr<scalar_t>(), t.data_ptr<int64_t>(),
-            bp, (float)softcap, exact, out.data_ptr<float>(), N, V, D);
+        const float* bp = a.bias_f32.numel() ? a.bias_f32.data_ptr<float>() : nullptr;
+        fused_candidate_nll_kernel<scalar_t><<<a.N, BLOCK, 0, stream>>>(
+            a.hidden.data_ptr<scalar_t>(), a.weight.data_ptr<scalar_t>(),
+            a.targets.data_ptr<int64_t>(), bp, a.softcap, exact, a.out.data_ptr<float>(),
+            a.N, a.V, a.D);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     });
-    return out;
+    return a.out;
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

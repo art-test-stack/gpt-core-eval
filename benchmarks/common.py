@@ -337,6 +337,45 @@ def peak_memory(device):
     return 0
 
 
+_PEAK_FLOPS_CACHE = {}
+
+
+def measure_peak_flops(device, dtype=None, repeats=7, warmup=2):
+    """Empirical hardware peak (TFLOP/s) from a large GEMM on this device.
+
+    MFU is only meaningful against a hardware peak; rather than trusting a
+    spec sheet we measure the achievable GEMM rate here and record it with the
+    results (keyed by device+dtype so it is measured once per run).
+    """
+    key = (str(device), str(dtype))
+    if key in _PEAK_FLOPS_CACHE:
+        return _PEAK_FLOPS_CACHE[key]
+    if device.type == "cuda":
+        n = 8192
+        dt = dtype or torch.bfloat16
+    elif device.type == "mps":
+        n = 3072
+        dt = dtype or torch.float32
+    else:
+        n = 4096
+        dt = dtype or torch.float32
+    a = torch.randn(n, n, device=device, dtype=dt)
+    b = torch.randn(n, n, device=device, dtype=dt)
+    for _ in range(warmup):
+        c = a @ b
+    sync(device)
+    times = []
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        c = a @ b
+        sync(device)
+        times.append(time.perf_counter() - t0)
+    med = sorted(times)[len(times) // 2]
+    peak = 2.0 * n ** 3 / med / 1e12
+    _PEAK_FLOPS_CACHE[key] = peak
+    return peak
+
+
 def reset_memory(device):
     import gc
     gc.collect()

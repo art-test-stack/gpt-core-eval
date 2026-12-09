@@ -58,7 +58,11 @@ def main():
               "cap": args.cap, "task_labels": labels,
               "kernel_capability": capability_report(device),
               "kernels_artifact_revision_pinned": KERNEL_ARTIFACT_REVISION,
-              "backends": {}, "failures": []}
+              "backends": {}, "failures": [],
+              "note": "a probe reaching the kernel entry is NOT a successful model dispatch; "
+                      "'ran' requires the packed forward to complete with the requested backend "
+                      "recorded 'entered' in DISPATCH_LOG"}
+    is_cuda = device.type == "cuda"
 
     for backend in hopper.BACKENDS:
         hopper.DISPATCH_LOG.clear()
@@ -71,8 +75,12 @@ def main():
             res = ev.evaluate(adapter, tok, device, max_per_task=args.cap,
                               tokenizer_fp=tokenizer_fp(args.model))
             log = [e for e in hopper.DISPATCH_LOG if e["backend"] == backend]
+            entered = any(e["status"] == "entered" for e in log)
             if not log:
                 entry["outcome"] = "FAIL: no kernel entry recorded for the requested backend"
+                report["failures"].append(entry["outcome"])
+            elif not entered:
+                entry["outcome"] = "FAIL: requested backend never reached its kernel entry"
                 report["failures"].append(entry["outcome"])
             else:
                 entry["outcome"] = "ran"
@@ -82,23 +90,36 @@ def main():
         except RuntimeError as e:
             log = [e2 for e2 in hopper.DISPATCH_LOG if e2["backend"] == backend]
             if log:
-                entry["outcome"] = "precondition"
                 entry["reason"] = str(e)
                 entry["dispatch_log"] = log
+                classification = hopper.classify_fallback(device, str(e))
+                entry["classification"] = classification
+                if classification == "expected_off_hopper_rejection":
+                    # off-Hopper the same rejection is the EXPECTED outcome
+                    entry["outcome"] = "expected_off_hopper_rejection"
+                elif classification == "unsupported_on_hopper":
+                    # known-unsupported ABI/capability (e.g. paged_fa3's 6-arg
+                    # paged kernel vs the varlen layout): recorded, not a failure
+                    entry["outcome"] = "unsupported_on_hopper (recorded, not a failure)"
+                else:
+                    # on a Hopper device a kernel-entry failure is a real Hopper failure
+                    entry["outcome"] = "FAIL: Hopper failure (kernel entry raised on a CUDA device)"
+                    report["failures"].append(entry["outcome"])
             else:
                 entry["outcome"] = "FAIL: raised before reaching the backend kernel entry"
                 entry["reason"] = str(e)
                 report["failures"].append(entry["outcome"])
-        # resolve_backend strict probe
+        # resolve_backend strict probe (kernel entry only, not a model dispatch)
         try:
             hopper.resolve_backend(backend, device, strict=True)
-            entry["resolve_strict"] = "dispatched"
+            entry["resolve_strict"] = "kernel_entry_ok"
         except RuntimeError as e:
             entry["resolve_strict"] = f"fallback: {e}"
         report["backends"][backend] = entry
 
     ok = not report["failures"]
     report["strict_dispatch_ok"] = ok
+    report["device_class"] = "cuda" if is_cuda else "non-cuda (off-Hopper rejections expected)"
 
     out_path = default_out(args, device, f"{args.name}_{args.model}_cap{args.cap}.json")
     save_result(out_path, report)

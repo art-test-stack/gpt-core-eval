@@ -110,13 +110,17 @@ Three independent workflows:
     ├── model.py        # HFAdapter / HFTokenizerAdapter, inference-mode context
     ├── strategies.py   # reference, multi-question batching, selected-position head, single-token
     ├── evaluator.py    # CoreEvaluator entry point (stock-shaped results)
-    ├── hopper.py       # shared-prefix layout + attention backends (torch oracle, fa3_varlen, fa4_varlen)
+    ├── hopper.py       # shared-prefix layout + attention backends (torch oracle, fa3_varlen, fa4_varlen, shared_prefix_fa3)
     ├── scoring.py      # output-scoring: PyTorch reference + optional forward-only CUDA kernel
     ├── rust_loader.py  # guarded loader for the optional Rust loader (CEPB prepared cache + CETX blobs)
-    └── kernel_loader.py # guarded loader for the optional precompiled Hopper kernel (pinned revision)
+    └── kernel_loader.py # guarded loaders for the optional published Hopper kernels (pinned revisions)
 - `kernels/`        — independent HF Kernels projects, built once per target on GPU hosts
                     (never during evaluation or package install):
-    └── output_scoring/ # HF Kernels project (kernel-builder): output_scoring_cuda/ + torch-ext/ + build.toml + flake.nix
+    ├── output_scoring/      # output_scoring_cuda/ + torch-ext/ + build.toml + flake.nix (repo-id core-eval/output-scoring)
+    └── shared_prefix_attn/  # DEDICATED packed shared-prefix attention kernel (SM90a, bf16, d=64/128):
+                             # stock pinned FA3 paged-TMA forward over unique paged K/V + per-branch page
+                             # table (built once per batch by core_eval.hopper.build_page_layout);
+                             # repo-id core-eval/shared-prefix-attn
 - `dataset/`        — standalone renderer for the tokenizer-independent CORE preprocessing
                       (cap16/cap500/full), run once per dataset revision; published to HF
                       Datasets only when redistribution rights are established.
@@ -192,11 +196,13 @@ kernel-builder build+upload in kernels/output_scoring/ (one-time GPU-side)
 $PY benchmarks/step3_head.py --model gptlab-tiny --device cuda --cap 16
 $PY benchmarks/step3_head.py --model smollm2 --device cuda --cap 16
 $PY benchmarks/step3_scoring_kernel.py --model smollm2 --device cuda --cap 16 --backend cuda
-# 4) packed shared-prefix on the REQUESTED backends + strict dispatch through the
-#    public evaluator (paged FA3 is not a src/ backend: the pinned artifact's ABI
-#    is the 6-arg square paged d=64 kernel; PR #63 per-question paged wiring is
-#    benchmark-side, Hopper-only)
-$PY benchmarks/step4_hopper.py --model gptlab-tiny --device cuda --cap 16 --backends torch,fa3_varlen,fa4_varlen
+# 4) packed shared-prefix arms (batched FA3/FA4, gathered varlen, dedicated
+#    packed shared-prefix, prefix prefill) + strict dispatch through the public
+#    evaluator. The dedicated kernel builds once on a GPU host:
+#    kernel-builder build+upload in kernels/shared_prefix_attn/
+#    (PR #63's custom-patched paged FA3 stays a benchmark-side reference only:
+#    benchmarks/shared_fa3_prototype/, Hopper-only, unqualified)
+$PY benchmarks/step4_hopper.py --model gptlab-tiny --device cuda --cap 16 --backends torch,fa3_varlen,fa4_varlen,shared_prefix_fa3
 $PY benchmarks/step4_strict.py --model smollm2 --device cuda --cap 16 --tasks 3
 # 5) verify sweep (batched/selected/single_token/fused/packed arms, matched warm
 #    medians, per-arm executed-layout FLOPs and forward MFU vs measured peak)
@@ -273,14 +279,17 @@ Reproduction commands are below and in `benchmarks/`.
 ## Step 4 (Hopper) notes
 
 `core_eval/hopper.py` builds a packed shared-prefix layout (unique prompt + branch tokens
-forwarded once; each segment gathers its root-to-branch K/V, TRL PR #7328 style) and can
-score it with a portable torch SDPA oracle (exact, runs on MPS/CPU — validated bitwise
-against stock on GPT-Lab models), with one `flash_attn_varlen_func` call on Hopper
-(bf16, head dims 64/128, MHA/GQA, variable lengths/batch sizes), FA4 varlen (flash-attn 4;
-FA4's varlen entry takes cu_seqlens, not a branch mask, so there is no branch-masked FA4
-arm), or prefix-prefill + batched suffix scoring via a KV cache. (Paged shared-K/V FA3
-via the pinned artifact — PR #63 style — is not a src/ backend: its 6-arg square paged
-d=64 ABI does not fit the packed varlen layout; that wiring is benchmark-side, Hopper-only.)
+forwarded once) and scores it with a portable torch SDPA oracle (exact, runs on MPS/CPU —
+validated bitwise against stock on GPT-Lab models), gathered varlen FA3/FA4 on Hopper
+(`flash_attn_varlen_func`; bf16, head dims 64/128, MHA/GQA, variable lengths; FA4's varlen
+entry natively supports page_table/gather_kv_indices/mask_mod but is used here as
+gathered-K/V varlen), the DEDICATED packed shared-prefix backend `shared_prefix_fa3`
+(kernel project `kernels/shared_prefix_attn/`: unique paged K/V + a per-branch page table
+built ONCE per batch by `build_page_layout`, stock pinned FA3 SM90a paged-TMA forward, no
+gather, partial pages masked via cu_seqlens_k; loaded via `kernels.get_kernel` at a pinned
+revision), or prefix-prefill + batched suffix scoring via a KV cache. (The original PR #63
+custom-patched paged FA3 — its 6-arg square paged d=64 ABI — is NOT a src/ backend; it stays
+an unqualified benchmark reference under `benchmarks/shared_fa3_prototype/`.)
 Branch-local positions keep RoPE identical to the stock per-option rows; prompt attention
 stays causal, siblings and unrelated questions stay isolated, and sliding windows follow
 branch-local positions. RoPE scaling is checked before sharing states across differently
@@ -292,7 +301,9 @@ at a pinned revision via `kernels.get_kernel("core-eval/output-scoring", revisio
 The experimental shared-K/V FA3 prototype (GPT-Lab PR #63 port) is an UNQUALIFIED benchmark
 reference under `benchmarks/shared_fa3_prototype/` — not a supported packed-varlen backend.
 `core_eval/kernel_loader.py` loads the STOCK flash-attn FA3/FA4 varlen APIs at runtime on
-Hopper only (guarded; MPS/CPU never import them) and falls back to the torch oracle. (The
+Hopper only (guarded; MPS/CPU never import them) and the dedicated shared-prefix kernel
+(`load_shared_prefix_attn`, `kernels.get_kernel("core-eval/shared-prefix-attn", revision=<pinned>)`
+— unpinned/unpublished loads are rejected, never silently swapped) . (The
 loader module is named `kernel_loader` because the top-level `kernels/` directory would
 shadow the HF `kernels` library on sys.path.) The Rust data-loading
 path lives in `rust/core_eval_dataloader/` (build: `benchmarks/build_dataloader.sh`);

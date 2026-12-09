@@ -1,18 +1,21 @@
 """Shared-prefix attention strategies (packed layout + backends + KV comparator).
 
 For questions whose cropped option rows share a prompt, the prompt K/V is
-computed once and gathered into each branch's attention (branch-local RoPE
-positions, per-segment causal/window masks). Backends (BACKENDS): torch
-(portable exact oracle), fa3_varlen (gathered varlen FA3, Hopper), fa4_varlen
-(FA4 varlen, Hopper). The KV-cache prefix-prefill comparator lives under
-benchmarks/ (benchmarks/prefix_prefill.py), not here.
+computed once and reused by every answer branch (branch-local RoPE positions,
+per-segment causal/window masks). Backends (BACKENDS): torch (portable exact
+oracle), fa3_varlen / fa4_varlen (gathered varlen stock FA3/FA4, Hopper), and
+shared_prefix_fa3 (dedicated packed shared-prefix kernel from
+kernels/shared_prefix_attn/: unique paged K/V + a per-branch page table, no
+gather; layout metadata built ONCE per batch by build_page_layout). The
+KV-cache prefix-prefill comparator lives under benchmarks/
+(benchmarks/prefix_prefill.py), not here.
 Every backend entry is recorded in DISPATCH_LOG; resolve_backend probes kernel
 entries without claiming a model dispatch.
 """
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 import torch.nn.functional as F
@@ -123,6 +126,78 @@ def build_layout(prepared_batch):
     return SharedPrefixLayout(
         tokens=tokens, segments=segments, cu_seqlens_q=cu_q, kv_index=kv_index,
         cu_seqlens_k=cu_k, positions=positions, score_map=score_map, width=len(tokens),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Paged branch layout for the dedicated shared-prefix kernel (built ONCE per
+# batch, reused by every layer; the kernel only receives tensors)
+# ---------------------------------------------------------------------------
+
+DEFAULT_PAGE_SIZE = 128
+
+
+@dataclass
+class PageLayout:
+    """Branch-layout metadata for the dedicated packed shared-prefix kernel.
+
+    The packed unique tokens are stored as pages of ``page_size`` rows; each
+    segment gets its own consecutive pages, and a segment's page-table row
+    covers its whole K/V path (shared prompt pages first, then its own suffix
+    pages) — so the prompt K/V exists ONCE and every branch reads the same
+    pages. Partial last pages are explicit: the per-segment logical KV length
+    (cu_seqlens_k) makes the kernel mask the tail of the last partial page.
+    """
+    page_size: int
+    num_pages: int
+    page_table: list          # (n_seg, max_pages) page indices, 0-padded
+    cu_seqlens_q: list        # (n_seg+1,) per-segment query lengths
+    cu_seqlens_k: list        # (n_seg+1,) per-segment LOGICAL kv lengths
+    max_seqlen_q: int
+    max_seqlen_k: int
+    scatter: list             # per packed token: flat row into the paged buffer
+    seg_first_page: list      # per segment: first page index
+    buffers: dict = field(default_factory=dict)  # (T, Hk, D, device) -> (k_pages, v_pages), reused per layer
+
+
+def build_page_layout(layout, page_size=DEFAULT_PAGE_SIZE):
+    """Build the paged branch layout for a packed batch ONCE (not per layer).
+
+    Segments are assigned consecutive pages in packed order; since a segment's
+    K/V path is contiguous in the packing (prompt then its branches, or a lone
+    row), each page-table row is the consecutive page range covering the path.
+    """
+    segments = layout.segments
+    seg_first_page = []
+    num_pages = 0
+    for seg in segments:
+        seg_first_page.append(num_pages)
+        num_pages += (seg.length + page_size - 1) // page_size
+    width = getattr(layout, "width", None)
+    if width is None:
+        width = sum(s.length for s in segments)
+    scatter = [0] * width
+    for seg in segments:
+        base = seg_first_page[seg.seg_id]
+        for o in range(seg.length):
+            scatter[seg.start + o] = (base + o // page_size) * page_size + (o % page_size)
+    rows, cu_q, cu_k = [], [0], [0]
+    for seg in segments:
+        path = getattr(seg, "path", None) or [seg.seg_id]
+        first = seg_first_page[path[0]]
+        last_seg = segments[path[-1]]
+        last = seg_first_page[last_seg.seg_id] + (last_seg.length + page_size - 1) // page_size - 1
+        rows.append(list(range(first, last + 1)))
+        cu_q.append(cu_q[-1] + seg.length)
+        cu_k.append(cu_k[-1] + len(layout.kv_index[seg.seg_id]))
+    max_pages = max(len(r) for r in rows)
+    page_table = [r + [0] * (max_pages - len(r)) for r in rows]
+    return PageLayout(
+        page_size=page_size, num_pages=num_pages, page_table=page_table,
+        cu_seqlens_q=cu_q, cu_seqlens_k=cu_k,
+        max_seqlen_q=max(s.length for s in segments),
+        max_seqlen_k=max(cu_k[i + 1] - cu_k[i] for i in range(len(segments))),
+        scatter=scatter, seg_first_page=seg_first_page,
     )
 
 
@@ -271,10 +346,60 @@ def varlen_attention_fa4_varlen(q, k, v, layout, window_size=None, n_kv_heads=No
     return out.unsqueeze(0)
 
 
+def varlen_attention_shared_prefix(q, k, v, layout, page_layout=None, window_size=None,
+                                   n_kv_heads=None, softcap=None, softmax_scale=None,
+                                   page_size=DEFAULT_PAGE_SIZE):
+    """Dedicated packed shared-prefix backend (kernels/shared_prefix_attn/).
+
+    One call per layer over the packed unique tokens: q (1, T, H, D) packed;
+    k/v (1, T, Hk, D) are scattered into the UNIQUE paged buffer (prompt pages
+    shared by all branches — no gather) using page_layout.scatter, then the
+    published kernel runs the stock FA3 SM90a paged-TMA forward with the
+    per-branch page table. page_layout is built once per batch (see
+    make_varlen_attention_fn) and its paged buffers are reused across layers.
+    Requires Hopper + the published kernel (raises otherwise — expected
+    off-Hopper rejection on CPU/MPS). bf16, head dims 64/128, MHA/GQA.
+    """
+    _record_entry("shared_prefix_fa3")
+    from .kernel_loader import load_shared_prefix_attn
+    if q.device.type != "cuda" or torch.cuda.get_device_capability(q.device)[0] < 9:
+        raise RuntimeError("shared_prefix_fa3 backend requires a Hopper (sm90) GPU")
+    if q.dtype != torch.bfloat16:
+        raise RuntimeError("shared_prefix_fa3 backend requires bf16")
+    D = q.shape[3]
+    if D not in (64, 128):
+        raise RuntimeError(f"shared_prefix_fa3 backend supports head dims 64/128, got {D}")
+    kernel = load_shared_prefix_attn(q.device)  # raises before publication / off Hopper
+    pl = page_layout if page_layout is not None else build_page_layout(layout, page_size)
+    device = q.device
+    T, Hk = q.shape[1], k.shape[2]
+    key = (T, Hk, D, str(device))
+    bufs = pl.buffers.setdefault(key, (
+        torch.empty((pl.num_pages, pl.page_size, Hk, D), dtype=q.dtype, device=device),
+        torch.empty((pl.num_pages, pl.page_size, Hk, D), dtype=q.dtype, device=device),
+    ))
+    k_pages, v_pages = bufs
+    scatter = torch.as_tensor(pl.scatter, dtype=torch.long, device=device)
+    k_pages.view(-1, Hk, D)[scatter] = k[0]   # unique storage: each packed token once
+    v_pages.view(-1, Hk, D)[scatter] = v[0]
+    page_table = torch.as_tensor(pl.page_table, dtype=torch.int32, device=device)
+    cu_q = torch.as_tensor(pl.cu_seqlens_q, dtype=torch.int32, device=device)
+    cu_k = torch.as_tensor(pl.cu_seqlens_k, dtype=torch.int32, device=device)
+    left, _ = _window_tuple(window_size)
+    out = kernel.forward(
+        q[0].contiguous(), k_pages, v_pages, page_table, cu_q, cu_k,
+        pl.max_seqlen_q, pl.max_seqlen_k,
+        softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(D),
+        True, left if left != -1 else -1, softcap or 0.0,
+    )
+    return out.unsqueeze(0)
+
+
 BACKENDS = {
     "torch": varlen_attention_torch,
     "fa3_varlen": varlen_attention_fa3,
     "fa4_varlen": varlen_attention_fa4_varlen,
+    "shared_prefix_fa3": varlen_attention_shared_prefix,
 }
 
 
@@ -328,11 +453,12 @@ def resolve_backend(name, device=None, strict=False, **check_kwargs):
 
 
 class _ProbeLayout:
-    segments = [type("S", (), {"start": 0, "length": 1, "seg_id": 0})()]
+    segments = [type("S", (), {"start": 0, "length": 1, "seg_id": 0, "path": [0]})()]
     kv_index = [[0]]
     positions = [0]
     cu_seqlens_q = [0, 1]
     cu_seqlens_k = [0, 1]
+    width = 1
 
 
 def hopper_capabilities(device):
@@ -355,9 +481,14 @@ def hopper_capabilities(device):
     caps["note"] = ("kernel_entry_ok means the backend's kernel entry was reached by a probe; "
                     "a successful model dispatch is only proven by DISPATCH_LOG 'entered' "
                     "entries during a real packed forward")
-    caps["supported_dtypes"] = ["bfloat16 (fa3_varlen/fa4_varlen)", "any (torch oracle)"]
+    caps["supported_dtypes"] = ["bfloat16 (fa3_varlen/fa4_varlen/shared_prefix_fa3)", "any (torch oracle)"]
     caps["supported_head_dims"] = [64, 128]
     caps["attention"] = ["MHA", "GQA"]
+    caps["shared_prefix_layout"] = (
+        "dedicated packed backend (shared_prefix_fa3) consumes unique paged K/V + a per-branch "
+        "page table built ONCE per batch by build_page_layout (partial last pages masked via "
+        "cu_seqlens_k); kernel project kernels/shared_prefix_attn/ loaded via kernels.get_kernel "
+        "at a pinned revision")
     return caps
 
 
@@ -488,11 +619,18 @@ def score_packed(adapter, prepared_batch, layout, pad_token_id, device, backend=
 def make_varlen_attention_fn(layout, backend="torch"):
     """Return ``fn(q, k, v, window_size=None, n_kv_heads=None, ...)`` for packed
     q/k/v in (B=1, T, H, D) layout. Benchmark runners wire this into whatever
-    attention callable their model exposes."""
+    attention callable their model exposes. For the dedicated shared-prefix
+    backend the paged branch layout is built ONCE here (per batch, reused by
+    every layer), not once per layer."""
     fn = BACKENDS[backend]
+    page_layout = build_page_layout(layout) if backend == "shared_prefix_fa3" else None
 
     def varlen(q, k, v, window_size=None, n_kv_heads=None, softcap=None, softmax_scale=None,
                **_ignored):
+        if page_layout is not None:
+            return fn(q, k, v, layout, page_layout=page_layout, window_size=window_size,
+                      n_kv_heads=n_kv_heads or k.size(2), softcap=softcap,
+                      softmax_scale=softmax_scale)
         return fn(q, k, v, layout, window_size=window_size, n_kv_heads=n_kv_heads or k.size(2),
                   softcap=softcap, softmax_scale=softmax_scale)
 

@@ -3,37 +3,51 @@ GPT-Lab model. The core_eval package never imports gpt_lab; this runner does,
 and is intended for the GPU benchmark machines (it also runs on CPU/MPS with a
 tiny checkpoint for smoke tests).
 
-Two patches are applied during the packed forward:
-  - each block's attention `flash_attn.flash_attn_func` is replaced by the
-    layout's varlen attention (core_eval.hopper.make_varlen_attention_fn)
-  - `gpt_lab.model.layers.apply_rope` is wrapped so RoPE uses the layout's
-    logical branch-local positions instead of packed offsets
+All packed scoring goes through core_eval.hopper.score_packed (the single
+generic implementation); this module only provides the adapter capability it
+needs: attention_override swaps each block's ``flash_attn.flash_attn_func``
+(B, H, T, D) -> (B, T, H, D) for the layout's varlen attention fn, and wraps
+``gpt_lab.model.layers.apply_rope`` so RoPE uses the layout's logical
+branch-local positions instead of packed offsets. The original functions are
+restored after every forward (also on exceptions).
 """
+
+from contextlib import contextmanager
 
 import torch
 
-from core_eval.hopper import make_varlen_attention_fn
-from core_eval.strategies import first_argmin
+from core_eval.hopper import score_packed  # the single packed-scoring implementation
 
 
-def install_gptlab_varlen(model, layout, positions, backend="torch"):
+def install_gptlab_varlen(model, layout, varlen_fn):
+    """Patch the model's attention + RoPE for one packed forward; returns a
+    restore() callable. varlen_fn is the (1, T, H, D) packed attention built by
+    core_eval.hopper.make_varlen_attention_fn."""
     import gpt_lab.model.layers as layers_mod
 
-    varlen_fn = make_varlen_attention_fn(layout, backend=backend)
-    pos = torch.as_tensor(positions, dtype=torch.long, device=next(model.parameters()).device)
+    pos = torch.as_tensor(layout.positions, dtype=torch.long,
+                          device=next(model.parameters()).device)
 
     orig_apply_rope = layers_mod.apply_rope
 
     def apply_rope_positions(x, rope_cache, pairwise_split=True):
         return orig_apply_rope(x, rope_cache[pos], pairwise_split)
 
-    layers_mod.apply_rope = apply_rope_positions
+    def flash_attn_packed(q, k, v, **kwargs):
+        # gpt-lab calls flash_attn_func with (B, H, T, D) -> (B, T, H, D);
+        # the packed varlen fn works in (1, T, H, D). Forward the per-layer
+        # window (gpt-lab passes model-style window_size + causal=True).
+        out = varlen_fn(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                        window_size=kwargs.get("window_size"),
+                        n_kv_heads=k.size(1))
+        return out.transpose(1, 2)
 
+    layers_mod.apply_rope = apply_rope_positions
     originals = []
     for block in model.blocks:
         attn = block.attention
         originals.append((attn, attn.flash_attn.flash_attn_func))
-        attn.flash_attn.flash_attn_func = varlen_fn
+        attn.flash_attn.flash_attn_func = flash_attn_packed
 
     def restore():
         layers_mod.apply_rope = orig_apply_rope
@@ -43,41 +57,39 @@ def install_gptlab_varlen(model, layout, positions, backend="torch"):
     return restore
 
 
-@torch.no_grad()
-def score_packed_gptlab(adapter, prepared_batch, layout, pad_token_id, device, backend="torch"):
-    """Packed shared-prefix forward through a gpt-lab model + selected-position head."""
-    model = adapter.model
-    ids = torch.tensor([layout.tokens], dtype=torch.long, device=device)
-    restore = install_gptlab_varlen(model, layout, layout.positions, backend=backend)
-    try:
-        with torch.inference_mode():
-            flat, span_of = [], {}
-            for qi, opts in layout.score_map:
-                for oi, preds, tgts in opts:
-                    span_of[(qi, oi)] = (len(flat), len(flat) + len(preds))
-                    flat.extend(preds)
-            flat_t = torch.tensor(flat, dtype=torch.long, device=device)
-            logits = adapter.project_logits(ids, flat_t)
-            tgts = torch.tensor([layout.tokens[t] for _, opts in layout.score_map
-                                 for _, _, ts in opts for t in ts],
-                                dtype=torch.long, device=device)
-            nll = adapter.loss_from_logits(logits, tgts)
-    finally:
-        restore()
+class GPTLabPackedAdapter:
+    """Minimal adapter-capability wrapper so benchmark-side GPT-Lab models run
+    through the generic core_eval.hopper.score_packed (no duplicate scoring
+    logic here). GPT-Lab glue stays in benchmarks/."""
 
-    results = [None] * len(prepared_batch)
-    for qi, opts in layout.score_map:
-        p = prepared_batch[qi]
-        if p.task_type == "language_modeling":
-            b, e = span_of[(qi, 0)]
-            preds = logits[b:e].argmax(-1)
-            correct = bool(torch.all(preds == tgts[b:e]).item())
-            results[qi] = {"correct": correct, "mean_nll": [float(nll[b:e].mean())],
-                           "winner": 0, "gold": p.gold}
-        else:
-            means = torch.stack([nll[b:e].mean() for (b, e) in
-                                 (span_of[(qi, oi)] for oi, _, _ in opts)])
-            winner = first_argmin(means)
-            results[qi] = {"correct": winner == p.gold, "mean_nll": [float(m) for m in means],
-                           "winner": winner, "gold": p.gold}
-    return results
+    def __init__(self, adapter, layout):
+        self._adapter = adapter
+        self.model = adapter.model
+        self._layout = layout
+
+    def layer_attention_params(self):
+        lap = getattr(self._adapter, "layer_attention_params", None)
+        return lap() if callable(lap) else None
+
+    @contextmanager
+    def attention_override(self, layer_params, attention_fn):
+        restore = install_gptlab_varlen(self.model, self._layout, attention_fn)
+        try:
+            yield
+        finally:
+            restore()
+
+    def project_logits_with_positions(self, input_ids, position_ids, flat_positions):
+        # gpt-lab applies RoPE from the patched apply_rope (layout positions);
+        # position_ids is accepted for interface parity and unused here.
+        return self._adapter.project_logits(input_ids, flat_positions)
+
+    def loss_from_logits(self, logits, targets):
+        return self._adapter.loss_from_logits(logits, targets)
+
+
+def score_packed_gptlab(adapter, prepared_batch, layout, pad_token_id, device, backend="torch"):
+    """Packed shared-prefix forward through a gpt-lab model + selected-position
+    head, via the single generic scorer in core_eval.hopper."""
+    return score_packed(GPTLabPackedAdapter(adapter, layout), prepared_batch, layout,
+                        pad_token_id, device, backend=backend)

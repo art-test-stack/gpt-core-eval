@@ -4,14 +4,25 @@ Production attention backends are the STOCK flash-attn APIs:
   load_fa3_varlen -> flash_attn.flash_attn_varlen_func (FA3 varlen, sm90+)
   load_fa4_varlen -> flash-attn>=4 varlen entry (FA4 varlen, sm90+)
 
-The experimental shared-K/V FA3 prototype is a benchmark reference only
-(benchmarks/shared_fa3_prototype/); it is not a supported packed-varlen
-backend and no precompiled artifact is loaded here. The output-scoring kernel
-is a separate HF Kernels project (kernels/output_scoring/) loaded by
-core_eval.scoring via kernels.get_kernel at a pinned revision.
+The dedicated packed shared-prefix attention kernel is a separate HF Kernels
+project (kernels/shared_prefix_attn/) loaded via kernels.get_kernel at a
+pinned revision (SHARED_PREFIX_KERNEL_REVISION = None until published; strict
+callers get a clear error instead of a silent torch fallback). The PR #63
+custom-patched FA3 prototype remains a benchmark reference only
+(benchmarks/shared_fa3_prototype/). The output-scoring kernel is a separate
+HF Kernels project (kernels/output_scoring/) loaded by core_eval.scoring via
+kernels.get_kernel at a pinned revision.
 """
 
 import torch
+
+# Hub repo-id ([general.hub].repo-id in kernels/shared_prefix_attn/build.toml).
+SHARED_PREFIX_KERNEL_REPO = "core-eval/shared-prefix-attn"
+# Pinned published commit sha; None until the kernel is published — unpinned
+# loads are rejected (strict dispatch) instead of silently falling back.
+SHARED_PREFIX_KERNEL_REVISION = None
+
+_shared_prefix_kernel = None
 
 
 def hopper_ready(device=None):
@@ -59,13 +70,39 @@ def load_fa4_varlen(device=None):
         raise RuntimeError("FA4 varlen needs flash-attn>=4 (or the flash_attn4 package) on sm90+")
 
 
+def load_shared_prefix_attn(device=None):
+    """The dedicated packed shared-prefix attention kernel (kernels/
+    shared_prefix_attn/, Hub repo-id SHARED_PREFIX_KERNEL_REPO) via
+    kernels.get_kernel at the pinned revision, on Hopper only. Raises
+    RuntimeError on CPU/MPS (an EXPECTED off-Hopper rejection, classified by
+    hopper.classify_fallback) or before publication — never a silent fallback.
+    """
+    if not hopper_ready(device):
+        raise RuntimeError("shared_prefix_attn kernel requires a Hopper (sm90+) CUDA device")
+    global _shared_prefix_kernel
+    if _shared_prefix_kernel is None:
+        if SHARED_PREFIX_KERNEL_REVISION is None:
+            raise RuntimeError(
+                "shared-prefix attention kernel is unsupported until published: build "
+                "kernels/shared_prefix_attn/ with kernel-builder on a GPU host, publish it, "
+                f"and set kernel_loader.SHARED_PREFIX_KERNEL_REVISION; load with "
+                f"kernels.get_kernel({SHARED_PREFIX_KERNEL_REPO!r}, revision=<pinned sha>)")
+        from kernels import get_kernel
+        _shared_prefix_kernel = get_kernel(SHARED_PREFIX_KERNEL_REPO,
+                                           revision=SHARED_PREFIX_KERNEL_REVISION)
+    return _shared_prefix_kernel
+
+
 def capability_report(device=None):
     """Structured report of which kernel paths are usable here (for benchmarks)."""
     rep = {"cuda": torch.cuda.is_available(), "hopper": hopper_ready(device),
            "fa3_varlen": None, "fa4_varlen": None,
            "output_scoring_kernel": "kernels.get_kernel('core-eval/output-scoring', revision=<pinned>) — see core_eval.scoring",
-           "shared_fa3_prototype": "benchmark reference only: benchmarks/shared_fa3_prototype/"}
-    for key, loader in (("fa3_varlen", load_fa3_varlen), ("fa4_varlen", load_fa4_varlen)):
+           "shared_prefix_attn": "kernels/shared_prefix_attn/ project; load via "
+                                 "kernels.get_kernel('core-eval/shared-prefix-attn', revision=<pinned>) — see load_shared_prefix_attn",
+           "shared_fa3_prototype": "benchmark reference only (PR #63 custom patch): benchmarks/shared_fa3_prototype/"}
+    for key, loader in (("fa3_varlen", load_fa3_varlen), ("fa4_varlen", load_fa4_varlen),
+                        ("shared_prefix_attn", load_shared_prefix_attn)):
         try:
             loader(device)
             rep[key] = "available"

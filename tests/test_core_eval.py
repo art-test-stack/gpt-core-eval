@@ -347,9 +347,9 @@ def test_kernel_loader_and_backend_dispatch_records():
     assert "fallback" in str(rep["fa3_varlen"])
     caps = hopper.hopper_capabilities(torch.device("cpu"))
     assert set(caps["backend_dispatch"]) == set(hopper.BACKENDS) == \
-        {"torch", "fa3_varlen", "fa4_varlen"}
+        {"torch", "fa3_varlen", "fa4_varlen", "shared_prefix_fa3"}
     assert caps["backend_dispatch"]["torch"]["status"] == "dispatched"
-    for name in ("fa3_varlen", "fa4_varlen"):
+    for name in ("fa3_varlen", "fa4_varlen", "shared_prefix_fa3"):
         assert caps["backend_dispatch"][name]["status"] == "fallback"
         assert caps["backend_dispatch"][name]["reason"]
         # off-Hopper rejections are classified as expected, not Hopper failures

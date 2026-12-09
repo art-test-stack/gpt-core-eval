@@ -132,15 +132,15 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | D3 | D1, D2 | data.py + dataset compatibility/integration tests by explicit handoff | in_progress (worker d3, rewrite/d3) |
 | E1 | D3, L1, A1, S1 | evaluator.py, tests/test_evaluator.py | pending |
 | E2 | E1 | evaluator.py, tests/test_evaluator.py; other module edits only via approved ownership handoff | pending |
-| K1 | L1, K0-FA4 | FA4-specific mask implementation/isolated tests in shared attention project | in_progress (worker k1, rewrite/k1) |
-| K2a | L1, K0-FA4 | FA4-specific sparse tile metadata and same test family (not while K1 owns them) | pending |
+| K1 | L1, K0-FA4 | FA4-specific mask implementation/isolated tests in shared attention project | merged (PR #11, squash c266005; GPU parity prepared-not-run) |
+| K2a | L1, K0-FA4 | FA4-specific sparse tile metadata and same test family (K1 merged, paths released) | in_progress (worker k2a, rewrite/k2a) |
 | K2b | K1, K2a | FA4-specific sparse execution and same tests | pending |
 | K3a | L1, K0-FA3 | Read-only FA3 design checkpoint | done (design record below; K3b awaits user approval) |
 | K3b | K3a approved | FA3-specific source and isolated tests | pending |
 | K4a | L1, K0-METAL | Metal-specific source and isolated tests in kernels/shared_prefix_attn | merged (PR #9, squash c8df5cb; experimental, MPS correctness verified, AOT export pending K5) |
 | K4b | K4a, applicable local kernel build | Same Metal paths; isolated parity/benchmark evidence, serialized MPS time | pending |
-| S2a | S1 | CUDA output kernel candidate operation source/tests in kernels/output_scoring | in_progress (worker s2a, rewrite/s2a) |
-| S2b | S2a | Same output kernel files; exact/streaming operations | pending |
+| S2a | S1 | CUDA output kernel candidate operation source/tests in kernels/output_scoring | merged (PR #10, squash 8e96bf1; GPU checks pending) |
+| S2b | S2a | Same output kernel files; exact/streaming operations | in_progress (worker s2b, rewrite/s2b) |
 | K5 | P1, relevant source task | Coordinator: shared bindings/build/lock/exports/loaders, per-backend small PRs | pending |
 | I1 | E2, relevant K5 | Coordinator: attention.py/model.py/evaluator.py integration, scoped tests | pending |
 | I2 | E1, S2a/S2b + relevant K5 | Coordinator: scoring/model/evaluator integration, scoped tests | pending |

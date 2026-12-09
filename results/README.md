@@ -155,13 +155,24 @@ Not runnable on the M2 laptop (no CUDA device); the entry points are ready and t
 commands are in the main README. Explicitly unrun cases:
 
 - Step 4 on Hopper: BF16, head dims 64/128, MHA/GQA, unequal branches, partial
-  batches, ordinary batching vs gathered varlen FA3 vs prefix-prefill+parallel
-  suffixes vs paged FA3 vs branch-masked FA4, with actual dispatch/fallback records
+  batches/pages, ordinary batched FA3 (direct flash_attn call, version-recorded)
+  /FA4 vs gathered varlen FA3/FA4 vs the STOCK paged comparator
+  (flash_attn_with_kvcache: page_table + cache_seqlens + cu_seqlens_q) vs the
+  DEDICATED packed shared-prefix kernel vs prefix-prefill+parallel suffixes vs
+  PR #63 paged FA3, with actual dispatch/fallback records
   (`hopper.resolve_backend`), inference-only + model-state restore, and the
-  change-one-answer/sibling-score verification at scale.
-- Step 4: publish a qualifying faster custom kernel as the revision-pinned Hugging
-  Face Kernels build `core-eval-shared-fa3` (sources `src/core_eval/kernels/`,
-  packaging `package_fa3.py`) — only if it beats the best arm end-to-end.
+  change-one-answer/sibling-score verification at scale. Page-layout metadata is
+  CPU-verified: reconstruct_kv_indices(page layout) == layout.kv_index for every
+  segment (multiple siblings, aligned/unaligned prompts, multiple questions).
+- Step 4: build + publish the dedicated shared-prefix kernel as the
+  revision-pinned HF Kernels project `core-eval/shared-prefix-attn`
+  (`kernels/shared_prefix_attn/`, kernel-builder edition 6, depending on the
+  pinned `kernels-community/flash-attn3` port; stock FA3 SM90a paged-TMA forward
+  over unique paged K/V + per-branch page table built once per batch). The
+  original PR #63 custom-patched prototype stays an unqualified benchmark
+  reference under `benchmarks/shared_fa3_prototype/`. Qualification (kernel
+  build, `kernel-builder build`/`check-abi`, H100 run) is pending GPU hardware —
+  only then may it beat the best arm end-to-end.
 - Step 5 on Hopper: each change vs stock and the best previous arm — 352-question
   slice first, then cap-500 and full CORE on a trained GPT-Lab checkpoint and
   SmolLM2-360M; repeated warm trainer-pause latency, cold setup, peak memory,
@@ -171,17 +182,25 @@ commands are in the main README. Explicitly unrun cases:
 
 ## Pending Hopper measurements (no CUDA on this machine)
 
-- FA3 varlen shared-prefix vs ordinary batched FA3 vs prefix-prefill vs PR #63 paged FA3
-  vs branch-masked FA4, on H100: BF16, head dims 64 and 128, MHA and GQA, full and
-  sliding-window layers, variable lengths and batch sizes, tile boundaries, mixed
-  layer windows, sibling isolation — end-to-end including layout construction, K/V
-  gathers and mask preparation.
+Runnable qualification commands for 352 (cap16) / cap500 / full CORE on the trained
+native checkpoint and SmolLM2-360M are in the main README ("Hopper qualification
+commands"); they are commands only — no local result summaries are committed.
+
+- gathered varlen FA3/FA4 vs ordinary batched FA3/FA4 vs the dedicated packed
+  shared-prefix kernel (`shared_prefix_fa3`: unique paged K/V, per-branch page
+  table, partial pages via cu_seqlens_k) vs prefix-prefill vs PR #63 paged FA3
+  (FA4 varlen natively supports page_table/gather_kv_indices/mask_mod but is
+  used here as gathered-K/V varlen), on H100: BF16, head dims 64 and 128, MHA
+  and GQA, full and sliding-window layers, variable lengths and batch sizes,
+  tile/page boundaries (incl. partial pages), mixed layer windows, sibling
+  isolation — end-to-end including layout construction, K/V scatters and mask
+  preparation.
 - Which work each candidate removes (PR #63's native path shares complete prompt K/V
   pages but still computes prompt Q, projections and MLPs per choice; the packed
   layout removes those too — quantify both).
 - Precompiled, revision-pinned Hugging Face Kernels artifact `core-eval-shared-fa3`
   (variant `torch211-cxx11-cu128-x86_64-linux`) for any winning custom kernel;
-  sources in `src/core_eval/kernels/`, loader `core_eval/kernels.py` (guarded; MPS/CPU
+  sources (prototype, benchmark-side), loader `core_eval/kernel_loader.py` (guarded; MPS/CPU
   never import it — on this machine the capability probe reports `backends=["torch"]`,
   `hopper=false`).
 - cap-500 and full-CORE qualification of the winning candidates on a native GPT-Lab
@@ -242,20 +261,20 @@ LayoutStats). Measured in `step4_hopper` (`prefix_prefill_batched_suffix`).
 Every advertised backend is exercised through the PUBLIC evaluator
 (`CoreEvaluator(strategy="packed", backend=..., strict=True)`) with a
 `DISPATCH_LOG` entry recorded at each backend's own kernel entry: on MPS,
-`torch` runs end-to-end; `fa3_varlen` / `paged_fa3` / `fa4_masked` each reach
+`torch` runs end-to-end; `fa3_varlen` / `fa4_varlen` each reach
 their kernel entry and raise their own precondition (CUDA/Hopper required) —
 no silent fallback (`strict_dispatch_ok: true`). `resolve_backend(strict=True)`
 rejects fallbacks by raising. HF Kernels artifact loading is pinned to an
-immutable revision (`KERNEL_ARTIFACT_REVISION`, verified via Hub commit sha;
+immutable revision (pinned `revision=` in `kernels.get_kernel`, verified against the Hub commit sha;
 unset until the artifact is published).
 
 ### Forward-only CUDA output-scoring kernel — source ready, GPU build pending
 
-`src/core_eval/kernels/output_scoring.cu` implements forward-only
+`kernels/output_scoring/output_scoring_cuda/output_scoring.cu` implements forward-only
 `candidate_logits` / `streaming_lse` / `fused_candidate_nll` (float32 accum,
 bias + native softcap preserved, streamed full-vocab LSE never materializes
 (N,V), rank mode needs no normalizer). Bindings build via
-`python -m core_eval.kernels.build_output --install` (nvcc + CUDA torch).
+`kernel-builder build` in `kernels/output_scoring/` (nvcc + CUDA torch, GPU host).
 This machine has no CUDA toolchain (`torch.version.cuda is None`, no nvcc),
 so **compilation, execution and any performance claim remain pending on
 Hopper**; `core_eval.scoring` auto-falls back to the PyTorch reference and

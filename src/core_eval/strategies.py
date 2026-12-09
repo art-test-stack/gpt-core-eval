@@ -8,7 +8,8 @@ import time
 
 import torch
 
-from .data import PreparedExample, stack_sequences, shared_prompt_single_token
+from .data import stack_sequences, shared_prompt_single_token
+from .scoring import batched_readback  # one host transfer for per-option means
 
 
 # -----------------------------------------------------------------------------
@@ -29,39 +30,50 @@ def shard_indices(n, rank, world_size):
 
 
 def reduce_correct_total(correct, device=None):
-    """Globally reduce correct counts and totals across ranks (stock all_reduce).
+    """Globally reduce LOCAL correct counts across ranks (stock all_reduce).
+
+    Only the per-position correct counts are reduced. The total is the full
+    vector length, which is identical on every rank (each rank holds the full
+    task-length vector with zeros on positions it does not own) — summing the
+    per-rank numels would make every rank contribute the full task length and
+    inflate the denominator by world_size.
 
     Returns (correct_reduced, total). No-op when not distributed.
     """
+    total = float(correct.numel())
     if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
-        return correct, float(correct.numel())
+        return correct, total
     dev = torch.device("cuda") if (device is not None and getattr(device, "type", "") == "cuda") \
         else torch.device("cpu")
-    buf = torch.cat([correct.to(dev).reshape(-1).float(),
-                     torch.tensor([float(correct.numel())], device=dev)])
+    buf = correct.to(dev).reshape(-1).float().clone()
     torch.distributed.all_reduce(buf, op=torch.distributed.ReduceOp.SUM)
-    return buf[:-1].reshape(correct.shape).cpu(), float(buf[-1].item())
+    return buf.reshape(correct.shape).cpu(), total
 
 
 class LayoutStats:
     """Executed-layout accounting: rows and tokens actually forwarded after
-    cropping (padded and real), used to derive token savings per strategy."""
+    cropping (padded and real), plus how many rows went through the vocab
+    head (full projection vs selected positions), used to derive token
+    savings and actual trunk/head FLOPs per strategy."""
 
     def __init__(self):
         self.forwards = 0
         self.rows = 0
         self.tokens_padded = 0
         self.tokens_real = 0
+        self.projected = 0  # rows that went through the vocabulary head
 
-    def add(self, rows, width, real_tokens):
+    def add(self, rows, width, real_tokens, projected=None):
         self.forwards += 1
         self.rows += rows
         self.tokens_padded += rows * width
         self.tokens_real += real_tokens
+        self.projected += rows * width if projected is None else projected
 
     def as_dict(self):
         return {"forwards": self.forwards, "rows": self.rows,
-                "tokens_padded": self.tokens_padded, "tokens_real": self.tokens_real}
+                "tokens_padded": self.tokens_padded, "tokens_real": self.tokens_real,
+                "projected_rows": self.projected}
 
 
 def first_argmin(values):
@@ -76,10 +88,16 @@ def option_mean_nll(losses_row, start, end):
     return losses_row[start - 1 : end - 1].mean()
 
 
-def decide_mc_schema(mean_losses):
-    """mean_losses: 1-D tensor of per-option mean NLLs -> (winner, margins)."""
-    winner = first_argmin(mean_losses)
-    return winner
+def option_token_nlls(losses_row, start, end):
+    """Per-token NLLs over predictor positions [start-1, end-1] of one row."""
+    return losses_row[start - 1 : end - 1]
+
+
+def _with_token_nlls(detail, token_nlls):
+    """Attach per-option token NLLs to a detail dict (reported alongside the
+    per-option mean NLL and the decision)."""
+    detail["token_nlls"] = [[float(x) for x in row] for row in token_nlls]
+    return detail
 
 
 def lm_exact_match(predictions_row, input_ids_row, start, end):
@@ -115,63 +133,6 @@ class TaskTimer:
 
     def elapsed(self):
         return time.time() - self.start
-
-
-# -----------------------------------------------------------------------------
-
-
-def score_question_reference(adapter, prepared, pad_token_id, device, padded_width=None,
-                             stats=None):
-    """Stock per-question scoring: one forward per option row (reference path).
-
-    padded_width only right-pads the stacked rows to a fixed width (causally
-    identical, used to bound the number of kernel shapes on MPS); the scored
-    spans never touch padding.
-
-    Returns (is_correct, per-option mean NLLs as python floats, winner).
-    """
-    input_ids = stack_sequences(prepared.tokens, pad_token_id)
-    if padded_width is not None and padded_width > input_ids.size(1):
-        input_ids = torch.nn.functional.pad(
-            input_ids, (0, padded_width - input_ids.size(1)), value=pad_token_id)
-    if stats is not None:
-        stats.add(input_ids.size(0), input_ids.size(1), sum(len(t) for t in prepared.tokens))
-    input_ids = input_ids.to(device)
-    losses, predictions = adapter.forward_full(input_ids)
-
-    if prepared.task_type == "language_modeling":
-        s, e = prepared.starts[0], prepared.ends[0]
-        is_correct = lm_exact_match(predictions[0], input_ids[0], s, e)
-        mean_losses = [float(option_mean_nll(losses[0], s, e).item())]
-        return is_correct, mean_losses, 0
-
-    mean_losses = [
-        losses[i, s - 1 : e - 1].mean().item()
-        for i, (s, e) in enumerate(zip(prepared.starts, prepared.ends))
-    ]
-    winner = first_argmin(mean_losses)
-    return winner == prepared.gold, mean_losses, winner
-
-
-@torch.no_grad()
-def evaluate_task_reference(adapter, prepared_list, pad_token_id, device, rank=0, world_size=1,
-                            padded_width=None, stats=None):
-    """Stock evaluate_task: stride examples over ranks, return (accuracy, per-example).
-
-    The caller is expected to have sharded once (shard_indices) and to reduce
-    correct/total globally (reduce_correct_total) when distributed.
-    """
-    correct = torch.zeros(len(prepared_list), dtype=torch.float32)
-    details = []
-    for pos in range(rank, len(prepared_list), world_size):
-        is_correct, mean_losses, winner = score_question_reference(
-            adapter, prepared_list[pos], pad_token_id, device, padded_width=padded_width, stats=stats
-        )
-        correct[pos] = float(is_correct)
-        details.append({"idx": prepared_list[pos].idx, "correct": is_correct,
-                        "mean_nll": mean_losses, "winner": winner, "gold": prepared_list[pos].gold})
-    accuracy = correct.mean().item() if len(correct) else 0.0
-    return accuracy, details
 
 
 # -----------------------------------------------------------------------------
@@ -236,12 +197,11 @@ def _microbatch_rows(rows, max_rows):
 @torch.no_grad()
 def score_batch_batched(adapter, prepared_batch, pad_token_id, device, padded_width=None,
                         stats=None, max_rows=None):
-    """One forward for all rows of all questions in the batch.
+    """One forward for all rows of all questions in the batch (split into row
+    microbatches of at most max_rows when set; rows are independent in this
+    layout, so the per-question assembly below is shared by both cases).
 
-    prepared_batch: list of PreparedExample. With max_rows, a question with
-    more option rows than max_rows is forwarded in row microbatches and the
-    per-question scores are reassembled afterwards (rows are independent in
-    this layout).
+    prepared_batch: list of PreparedExample.
     Returns list of per-question dicts: {correct, mean_nll (list of floats),
     winner, gold}. Reductions stay on device until the final per-question
     .item() calls (one per option mean), matching stock's granularity here.
@@ -253,99 +213,50 @@ def score_batch_batched(adapter, prepared_batch, pad_token_id, device, padded_wi
             row_of[(qi, oi)] = len(all_rows)
             all_rows.append(row)
 
-    if max_rows is not None and len(all_rows) > max_rows:
-        # microbatch: forward row chunks, reassemble per question afterwards
-        per_row_losses, per_row_preds = {}, {}
-        for chunk in _microbatch_rows(list(range(len(all_rows))), max_rows):
-            rows = [all_rows[i] for i in chunk]
-            input_ids = stack_sequences(rows, pad_token_id)
-            if padded_width is not None and padded_width > input_ids.size(1):
-                input_ids = torch.nn.functional.pad(
-                    input_ids, (0, padded_width - input_ids.size(1)), value=pad_token_id)
-            if stats is not None:
-                stats.add(input_ids.size(0), input_ids.size(1), sum(len(r) for r in rows))
-            input_ids = input_ids.to(device)
-            losses, predictions = adapter.forward_full(input_ids)
-            for j, i in enumerate(chunk):
-                per_row_losses[i] = losses[j]
-                per_row_preds[i] = predictions[j]
-        results = [None] * len(prepared_batch)
-        for qi, p in enumerate(prepared_batch):
-            if p.task_type == "language_modeling":
-                row = row_of[(qi, 0)]
-                s, e = p.starts[0], p.ends[0]
-                actual = torch.tensor(p.tokens[0], device=per_row_preds[row].device)
-                correct = lm_exact_match(per_row_preds[row], actual, s, e)
-                results[qi] = {"correct": correct,
-                               "mean_nll": [float(option_mean_nll(per_row_losses[row], s, e))],
-                               "winner": 0, "gold": p.gold}
-            else:
-                mean_losses = [option_mean_nll(per_row_losses[row_of[(qi, oi)]], p.starts[oi], p.ends[oi])
-                               for oi in range(p.num_options)]
-                mean_t = torch.stack(mean_losses)
-                winner = first_argmin(mean_t)
-                results[qi] = {"correct": winner == p.gold,
-                               "mean_nll": [float(m) for m in mean_t],
-                               "winner": winner, "gold": p.gold}
-        return results
+    # forward every row once (single chunk unless max_rows forces microbatches)
+    per_row_losses = [None] * len(all_rows)
+    per_row_preds = [None] * len(all_rows)
+    for chunk in _microbatch_rows(list(range(len(all_rows))), max_rows):
+        rows = [all_rows[i] for i in chunk]
+        input_ids = stack_sequences(rows, pad_token_id)
+        if padded_width is not None and padded_width > input_ids.size(1):
+            input_ids = torch.nn.functional.pad(
+                input_ids, (0, padded_width - input_ids.size(1)), value=pad_token_id)
+        if stats is not None:
+            stats.add(input_ids.size(0), input_ids.size(1), sum(len(r) for r in rows))
+        input_ids = input_ids.to(device)
+        losses, predictions = adapter.forward_full(input_ids)
+        for j, i in enumerate(chunk):
+            per_row_losses[i] = losses[j]
+            per_row_preds[i] = predictions[j]
 
-    input_ids = stack_sequences(all_rows, pad_token_id)
-    if padded_width is not None and padded_width > input_ids.size(1):
-        input_ids = torch.nn.functional.pad(
-            input_ids, (0, padded_width - input_ids.size(1)), value=pad_token_id
-        )
-    if stats is not None:
-        stats.add(input_ids.size(0), input_ids.size(1), sum(len(r) for r in all_rows))
-    input_ids = input_ids.to(device)
-
-    losses, predictions = adapter.forward_full(input_ids)
-
+    # ONE assembly for MC/schema/LM
     results = [None] * len(prepared_batch)
     for qi, p in enumerate(prepared_batch):
         if p.task_type == "language_modeling":
             row = row_of[(qi, 0)]
             s, e = p.starts[0], p.ends[0]
-            correct = lm_exact_match(predictions[row], input_ids[row], s, e)
-            results[qi] = {"correct": correct, "mean_nll": [float(option_mean_nll(losses[row], s, e))],
-                           "winner": 0, "gold": p.gold}
+            actual = torch.tensor(p.tokens[0], device=per_row_preds[row].device)
+            correct = lm_exact_match(per_row_preds[row], actual, s, e)
+            results[qi] = _with_token_nlls(
+                {"correct": correct,
+                 "mean_nll": [float(option_mean_nll(per_row_losses[row], s, e))],
+                 "winner": 0, "gold": p.gold},
+                [option_token_nlls(per_row_losses[row], s, e).tolist()])
         else:
-            mean_losses = []
+            mean_losses, tok_nlls = [], []
             for oi in range(p.num_options):
                 row = row_of[(qi, oi)]
-                s, e = p.starts[oi], p.ends[oi]
-                mean_losses.append(option_mean_nll(losses[row], s, e))
+                mean_losses.append(option_mean_nll(per_row_losses[row], p.starts[oi], p.ends[oi]))
+                tok_nlls.append(option_token_nlls(per_row_losses[row], p.starts[oi],
+                                                  p.ends[oi]).tolist())
             mean_t = torch.stack(mean_losses)
             winner = first_argmin(mean_t)
-            results[qi] = {
-                "correct": winner == p.gold,
-                "mean_nll": [float(m) for m in mean_t],
-                "winner": winner,
-                "gold": p.gold,
-            }
+            results[qi] = _with_token_nlls(
+                {"correct": winner == p.gold,
+                 "mean_nll": batched_readback(list(mean_t)),
+                 "winner": winner, "gold": p.gold}, tok_nlls)
     return results
-
-
-@torch.no_grad()
-def evaluate_task_batched(adapter, prepared_list, pad_token_id, device, *,
-                          max_questions=None, token_budget=None, padded_width=None,
-                          rank=0, world_size=1, stats=None, max_rows=None):
-    """Batched evaluation of one task; returns (accuracy, details)."""
-    local = prepared_list[rank::world_size]
-    batches = plan_batches_for(local, max_questions=max_questions,
-                               token_budget=token_budget, padded_width=padded_width,
-                               max_rows=max_rows)
-    correct = torch.zeros(len(prepared_list), dtype=torch.float32)
-    details = []
-    for batch_indices in batches:
-        batch = [local[i] for i in batch_indices]
-        results = score_batch_batched(adapter, batch, pad_token_id, device,
-                                      padded_width=padded_width, stats=stats, max_rows=max_rows)
-        for qi, res in zip(batch_indices, results):
-            pos = rank + qi * world_size
-            correct[pos] = float(res["correct"])
-            details.append({"idx": local[qi].idx, **res})
-    accuracy = correct.mean().item() if len(correct) else 0.0
-    return accuracy, details
 
 
 # -----------------------------------------------------------------------------
@@ -399,12 +310,24 @@ def flat_predictors(prepared_batch, row_of, width):
 
 @torch.no_grad()
 def score_batch_selected(adapter, prepared_batch, pad_token_id, device, padded_width=None,
-                         stats=None, max_rows=None):
+                         stats=None, max_rows=None, score_mode="native", score_backend="auto"):
     """One trunk forward + one selected-position projection for the whole batch.
+
+    score_mode="native" projects the predictor positions through the model's
+    native lm_head (adapter.forward_selected — the baseline selected-position
+    CE, plus LM argmax). score_mode="candidate_exact" skips the full-vocab
+    projection via the adapter's hidden_at capability and computes exact
+    conditional NLLs with core_eval.scoring (fused CUDA NLL kernel when
+    backend="cuda", streamed-LSE PyTorch reference otherwise).
+    score_mode="candidate_rank" is accepted only as the shared-state
+    single-token ranking proxy; arbitrary predictor positions (multi-token /
+    schema options, different states) always get EXACT NLL here, never
+    unnormalized logits.
 
     With max_rows, questions with more option rows than max_rows are forwarded
     in row microbatches; per-question scores are reassembled by question.
-    Returns per-question dicts {correct, mean_nll (list of floats), winner, gold}.
+    Returns per-question dicts {correct, mean_nll (list of floats), winner, gold,
+    token_nlls, kind?}.
     """
     if max_rows is not None and any(p.num_options > max_rows for p in prepared_batch):
         results = [None] * len(prepared_batch)
@@ -412,30 +335,50 @@ def score_batch_selected(adapter, prepared_batch, pad_token_id, device, padded_w
             if p.num_options <= max_rows:
                 continue
             single = score_batch_selected(adapter, [p], pad_token_id, device,
-                                          padded_width=padded_width, stats=stats, max_rows=None)
+                                          padded_width=padded_width, stats=stats, max_rows=None,
+                                          score_mode=score_mode, score_backend=score_backend)
             results[qi] = single[0]
         todo = [qi for qi, p in enumerate(prepared_batch) if p.num_options <= max_rows]
         if todo:
             sub = score_batch_selected(adapter, [prepared_batch[qi] for qi in todo], pad_token_id,
                                        device, padded_width=padded_width, stats=stats,
-                                       max_rows=max_rows)
+                                       max_rows=max_rows, score_mode=score_mode,
+                                       score_backend=score_backend)
             for qi, r in zip(todo, sub):
                 results[qi] = r
         return results
 
     input_ids, row_of, width = build_batch(prepared_batch, pad_token_id, padded_width)
+    real_tokens = sum(len(r) for p in prepared_batch for r in p.tokens)
     if stats is not None:
-        stats.add(input_ids.size(0), input_ids.size(1),
-                  sum(len(r) for p in prepared_batch for r in p.tokens))
+        stats.add(input_ids.size(0), input_ids.size(1), real_tokens)
     input_ids = input_ids.to(device)
 
     flat, slices = flat_predictors(prepared_batch, row_of, width)
     flat = flat.to(device)
+    if stats is not None:
+        stats.projected += int(flat.numel())
     if flat.numel():
-        losses_flat, preds_flat = adapter.forward_selected(input_ids, flat)
+        if score_mode == "native":
+            losses_flat, preds_flat = adapter.forward_selected(input_ids, flat)
+            kind = "nll"
+        elif score_mode in ("candidate_exact", "candidate_rank"):
+            # candidate_rank is a ranking proxy ONLY for shared-state
+            # single-token options; every predictor position scored here
+            # spans a different state, so all of them get exact NLL.
+            from . import scoring
+            targets_flat = input_ids.view(-1)[flat + 1].contiguous()
+            losses_flat, kind, _proj = scoring.score_positions(
+                adapter, input_ids, flat, targets_flat, backend=score_backend)
+            preds_flat = None  # LM exact-match needs argmax over the full vocab: use native path
+            if any(p.task_type == "language_modeling" for p in prepared_batch):
+                _, preds_flat = adapter.forward_selected(input_ids, flat)
+        else:
+            raise ValueError(score_mode)
     else:
         losses_flat = torch.zeros(0, device=device)
         preds_flat = torch.zeros(0, dtype=torch.long, device=device)
+        kind = "nll"
 
     by_question = {}
     for qi, oi, begin, stop in slices:
@@ -449,32 +392,42 @@ def score_batch_selected(adapter, prepared_batch, pad_token_id, device, padded_w
             targets = input_ids[row_of[(qi, 0)]][s:e]
             correct = bool(torch.all(preds_flat[begin:stop] == targets).item())
             mean = losses_flat[begin:stop].mean()
-            results[qi] = {"correct": correct, "mean_nll": [float(mean)], "winner": 0, "gold": p.gold}
+            results[qi] = _with_token_nlls(
+                {"correct": correct, "mean_nll": [float(mean)], "winner": 0, "gold": p.gold,
+                 "kind": kind},
+                [losses_flat[begin:stop].tolist()])
         else:
             means = torch.stack([losses_flat[b:st].mean() for _, b, st in sorted(by_question[qi])])
+            tok_nlls = [losses_flat[b:st].tolist() for _, b, st in sorted(by_question[qi])]
             winner = first_argmin(means)
-            results[qi] = {
-                "correct": winner == p.gold,
-                "mean_nll": [float(m) for m in means],
-                "winner": winner,
-                "gold": p.gold,
-            }
+            results[qi] = _with_token_nlls(
+                {"correct": winner == p.gold,
+                 "mean_nll": batched_readback(list(means)),
+                 "winner": winner, "gold": p.gold, "kind": kind}, tok_nlls)
     return results
 
 
 @torch.no_grad()
 def score_batch_single_token(adapter, prepared_batch, pad_token_id, device, padded_width=None,
-                             stats=None, max_rows=None):
+                             stats=None, max_rows=None, score_mode="native", score_backend="auto"):
     """Single-token shortcut, batched across questions.
 
     Eligible MC questions (shared cropped prompt, one scored token per option)
-    contribute ONE prompt row each; the prompt's last position is projected
-    once per option and cross-entropy'd against that option's target in a
-    single batched loss call. Ineligible questions fall back to
-    score_batch_selected on their own rows. Mixed eligible/ineligible batches
-    preserve prompt indices (by eligible-list position) and option order.
-    Returns per-question dicts.
+    contribute ONE prompt row each, and the prompt's last REAL position is
+    projected ONCE per question (one head row per question, however many
+    options); the per-option NLLs come from gathering the candidate columns of
+    that single row with ONE shared logsumexp (core_eval.scoring.
+    score_single_token_batch). score_mode="candidate_exact"/"candidate_rank"
+    instead skip the full-vocab projection via the adapter's hidden_at
+    capability and use the fused candidate scorer (CUDA kernel when
+    score_backend="cuda"); candidate_rank is a ranking proxy, not an NLL, and
+    never computes the full-vocab LSE. Ineligible (multi-token/schema)
+    questions fall back to score_batch_selected on their own rows, which
+    always scores them with exact NLL — never with unnormalized logits.
+    Mixed eligible/ineligible batches preserve prompt indices (by
+    eligible-list position) and option order. Returns per-question dicts.
     """
+    from . import scoring
     results = [None] * len(prepared_batch)
     eligible = []  # (qi, prompt, targets) in batch order
     for qi, p in enumerate(prepared_batch):
@@ -485,39 +438,21 @@ def score_batch_single_token(adapter, prepared_batch, pad_token_id, device, padd
                 continue
         results[qi] = score_batch_selected(adapter, [p], pad_token_id, device,
                                            padded_width=padded_width, stats=stats,
-                                           max_rows=max_rows)[0]
+                                           max_rows=max_rows, score_mode=score_mode,
+                                           score_backend=score_backend)[0]
     if not eligible:
         return results
 
     prompts = [prompt for _, prompt, _ in eligible]
-    ids = stack_sequences(prompts, pad_token_id)
-    if padded_width is not None and padded_width > ids.size(1):
-        ids = torch.nn.functional.pad(ids, (0, padded_width - ids.size(1)), value=pad_token_id)
-    if stats is not None:
-        stats.add(ids.size(0), ids.size(1), sum(len(p) for p in prompts))
-    ids = ids.to(device)
-    width = ids.size(1)
-    last = torch.tensor([len(p) - 1 for p in prompts], dtype=torch.long, device=device)
-    base_flat = torch.arange(len(prompts), device=device) * width + last
-
-    rep_flat = []
-    all_targets = []
-    spans = []
-    for ei, (qi, _, targets) in enumerate(eligible):
-        begin = len(rep_flat)
-        for t in targets:  # option order preserved
-            rep_flat.append(int(base_flat[ei]))  # eligible-list position, not batch qi
-            all_targets.append(int(t))
-        spans.append((qi, begin, len(rep_flat)))
-
-    rep_flat = torch.tensor(rep_flat, dtype=torch.long, device=device)
-    targets_t = torch.tensor(all_targets, dtype=torch.long, device=device)
-    logits = adapter.project_logits(ids, rep_flat)      # (N, V) through the native head
-    nll = adapter.loss_from_logits(logits, targets_t)    # (N,) float32, on device
-    for qi, begin, stop in spans:
-        opt_nll = nll[begin:stop]
-        winner = first_argmin(opt_nll)
-        results[qi] = {"correct": winner == prepared_batch[qi].gold,
-                       "mean_nll": [float(x) for x in opt_nll],
-                       "winner": winner, "gold": prepared_batch[qi].gold}
+    targets_per_q = [targets for _, _, targets in eligible]
+    scored = scoring.score_single_token_batch(
+        adapter, prompts, targets_per_q, pad_token_id, device,
+        padded_width=padded_width, mode=score_mode, backend=score_backend, stats=stats)
+    for (qi, _, _), res in zip(eligible, scored):
+        token_nlls = [[x] for x in res["mean_nll"]]  # one scored token per option
+        results[qi] = _with_token_nlls(
+            {"correct": res["winner"] == prepared_batch[qi].gold,
+             "mean_nll": res["mean_nll"], "winner": res["winner"],
+             "gold": prepared_batch[qi].gold, "kind": res["kind"],
+             "backend_used": res["backend_used"]}, token_nlls)
     return results

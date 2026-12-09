@@ -16,15 +16,13 @@ Command:
 
 import argparse
 import importlib.util
-import json
 import os
-import random
 import struct
 import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import (default_out, apply_max_seq_len, DEFAULT_DATA_DIR, GPTLAB_REPO, RESULTS_DIR, Timer, add_common_args,
+from common import (default_out, apply_max_seq_len, GPTLAB_REPO, Timer, add_common_args,
                     env_report, load_model, model_kwargs_from_args, resolve_device, save_result,
                     tokenizer_fp)
 
@@ -201,8 +199,9 @@ def main():
 
 
 def _ours_reference(adapter, ex, pad, device, padded_width=None):
-    from core_eval.strategies import score_question_reference
-    return score_question_reference(adapter, ex, pad, device, padded_width=padded_width)
+    from core_eval.strategies import score_batch_batched
+    r = score_batch_batched(adapter, [ex], pad, device, padded_width=padded_width)[0]
+    return r["correct"], r["mean_nll"], r["winner"]
 
 
 if __name__ == "__main__":

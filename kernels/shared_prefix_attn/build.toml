@@ -1,0 +1,57 @@
+# kernel-builder project (build.toml edition 6) for the dedicated packed
+# shared-prefix attention launcher (Hopper SM90a).
+#
+# The launcher reuses the STOCK FlashAttention-3 SM90a paged-TMA forward kernel
+# from the pinned kernels-community/flash-attn3 port (see kernels.lock and
+# PROVENANCE.md): it fills Flash_fwd_params for the true varlen + paged-KV ABI
+# (cu_seqlens_q/k + page_table + pagedkv_tma) and dispatches head dims 64/128.
+# No FA3 kernel code is modified. Built ONCE per supported target on a GPU host
+# with the official kernel-builder (`kernel-builder build`, see flake.nix) and
+# published with `kernel-builder upload`. Never compiled during evaluation or
+# package install; the evaluator loads the published artifact via
+# kernels.get_kernel("core-eval/shared-prefix-attn", revision=<pinned sha>).
+
+[general]
+name = "shared_prefix_attn"
+version = 1
+edition = 6
+license = "MIT AND BSD-3-Clause"
+upstream = "https://github.com/Dao-AILab/flash-attention.git"
+backends = ["cuda"]
+kernel-depends = [
+    { repo-id = "kernels-community/flash-attn3", version = 2 },
+]
+
+[general.cuda]
+minver = "12.8"
+
+[general.hub]
+repo-id = "core-eval/shared-prefix-attn"
+
+[torch]
+src = [
+  "torch-ext/torch_binding.cpp",
+  "torch-ext/torch_binding.h",
+]
+
+[kernel.shared_prefix_attn]
+language = "cpp-cuda"
+cuda-capabilities = ["9.0a"]
+cuda-flags = [
+    "-O3",
+    "-std=c++17",
+    "--use_fast_math",
+    "--expt-relaxed-constexpr",
+    "--expt-extended-lambda",
+    "-gencode=arch=compute_90a,code=sm_90a",
+    "-DCUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED",
+    "-DCUTLASS_ENABLE_GDC_FOR_SM90",
+    "-DCUTLASS_DEBUG_TRACE_LEVEL=0",
+    "-DNDEBUG",
+]
+# torch + CUTLASS from the build env; the FA3 SM90a headers/kernel come from the
+# pinned kernels-community/flash-attn3 kernel dependency (kernel-depends above,
+# locked in kernels.lock) whose include dir provides flash-attn/.
+depends = ["torch", "cutlass_4_0"]
+include = ["flash-attn"]
+src = ["shared_prefix_attn_cuda/shared_prefix_attn.cu"]

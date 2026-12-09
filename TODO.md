@@ -129,8 +129,8 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | A1 | P1 model contract (C4) | src/core_eval/model.py, benchmarks/gptlab.py, tests/test_model.py | merged (PR #5, squash 8bc3216) |
 | S1 | P1 scoring contract (C6) | src/core_eval/scoring.py, tests/test_scoring.py | merged (PR #4, squash 7c8ebdb) |
 | D2 | P1 data contract (C1/C2) | src/core_eval/data.py, rust/, tests/test_data.py | merged (PR #8, squash ca0eec3) |
-| D3 | D1, D2 | data.py + dataset compatibility/integration tests by explicit handoff | in_progress (worker d3, rewrite/d3) |
-| E1 | D3, L1, A1, S1 | evaluator.py, tests/test_evaluator.py | pending |
+| D3 | D1, D2 | data.py + dataset compatibility/integration tests by explicit handoff | merged (PR #12, squash 46ae601) |
+| E1 | D3, L1, A1, S1 | src/core_eval/evaluator.py, tests/test_evaluator.py | in_progress (worker e1, rewrite/e1) |
 | E2 | E1 | evaluator.py, tests/test_evaluator.py; other module edits only via approved ownership handoff | pending |
 | K1 | L1, K0-FA4 | FA4-specific mask implementation/isolated tests in shared attention project | merged (PR #11, squash c266005; GPU parity prepared-not-run) |
 | K2a | L1, K0-FA4 | FA4-specific sparse tile metadata and same test family (K1 merged, paths released) | in_progress (worker k2a, rewrite/k2a) |

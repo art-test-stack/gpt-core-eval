@@ -793,3 +793,156 @@ def test_load_dataset_roundtrip(built, tmp_path):
         for act, exp in zip(rows, EXPECTED[cfg]["rows"]):
             for col in B.COLUMNS:
                 assert act[col] == exp[col]
+
+
+# ---------------------------------------------------------------------------
+# D3 integration (TODO section 6 D3): the REAL D1 builder staging the stock
+# configs cap16/cap500/full from a tiny synthetic bundle (no download), and the
+# staged local artifact exposing exactly the manifest semantics that
+# src/core_eval/data.py consumes (resolve_artifact / load_manifest /
+# iter_rendered_rows) — the local counterpart of a revision-pinned Hub
+# snapshot_download(repo_type="dataset", revision=<40-hex>).
+# ---------------------------------------------------------------------------
+
+D3_CORE_YAML = """icl_tasks:
+-
+  label: mc_task
+  dataset_uri: cat/mc.jsonl
+  num_fewshot: [2]
+  icl_task_type: multiple_choice
+  continuation_delimiter: "\\nAnswer: "
+-
+  label: schema_task
+  dataset_uri: cat/schema.jsonl
+  num_fewshot: [0]
+  icl_task_type: schema
+-
+  label: lm_task
+  dataset_uri: cat/lm.jsonl
+  num_fewshot: [1]
+  icl_task_type: language_modeling
+"""
+
+D3_META_CSV = (
+    "Eval Task,Task Category,Task Type,#shots,#datapoints,Random baseline,Centered Metric?,Description\n"
+    'mc_task,cat,multiple choice,2,20,25,,"mc d3 fixture"\n'
+    'schema_task,cat,schema,0,3,50,,"schema d3 fixture"\n'
+    'lm_task,cat,language modeling,1,4,0,,"lm d3 fixture"\n'
+)
+
+
+def write_d3_bundle(root):
+    """Tiny synthetic eval bundle for D3: 20 mc (cap16 actually caps) + 3 schema + 4 lm."""
+    root = Path(root)
+    (root / "eval_data" / "cat").mkdir(parents=True, exist_ok=True)
+    (root / "core.yaml").write_text(D3_CORE_YAML, encoding="utf-8")
+    (root / "eval_meta_data.csv").write_text(D3_META_CSV, encoding="utf-8")
+    mc = []
+    for i in range(20):
+        choices = [f"alpha{i}", f"beta{i}"] + ([f"gamma{i}"] if i % 3 == 0 else [])
+        mc.append({"query": f"Question {i}?", "choices": choices, "gold": i % len(choices)})
+    schema = [
+        {"context_options": ["The cat sat on the", "The cat sat under the"],
+         "continuation": "mat.", "gold": 0},
+        {"context_options": ["Birds fly", "Worms crawl"], "continuation": "south.", "gold": 1},
+        {"context_options": ["A B", "C D"], "continuation": "E", "gold": 0},
+    ]
+    lm = [
+        {"context": "The capital of France is", "continuation": "Paris"},
+        {"context": "Once upon a time  ", "continuation": "there was a dragon."},
+        {"context": "2+2=", "continuation": "4"},
+        {"context": "Line one\nLine two", "continuation": "Line three"},
+    ]
+    for name, rows in (("mc", mc), ("schema", schema), ("lm", lm)):
+        with open(root / "eval_data" / "cat" / f"{name}.jsonl", "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+    return root
+
+
+def _core_eval_data():
+    try:
+        from core_eval import data as D
+        return D
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+        from core_eval import data as D
+        return D
+
+
+def test_d3_stock_configs_cap_mapping_population_and_manifest_semantics(tmp_path):
+    D = _core_eval_data()
+    bundle_dir = write_d3_bundle(tmp_path / "d3_bundle")
+    out = tmp_path / "d3_artifact"
+    bundle = B.load_bundle(bundle_dir)
+    try:
+        manifests = B.build_all(bundle, out, ["cap16", "cap500", "full"])
+    finally:
+        bundle.close()
+
+    # user-facing cap mapping: cap16 -> 16, cap500 -> 500, full -> null (stock -1)
+    assert manifests["cap16"]["cap"] == 16
+    assert manifests["cap500"]["cap"] == 500
+    assert manifests["full"]["cap"] is None
+
+    # full population preserved per task in every manifest (N_t is never capped)
+    for cfg in ("cap16", "cap500", "full"):
+        tasks = {t["task"]: t for t in manifests[cfg]["tasks"]}
+        assert tasks["mc_task"]["N_t"] == 20 and tasks["mc_task"]["random_baseline"] == 0.25
+        assert tasks["schema_task"]["N_t"] == 3 and tasks["schema_task"]["random_baseline"] == 0.5
+        assert tasks["lm_task"]["N_t"] == 4 and tasks["lm_task"]["random_baseline"] == 0.0
+    t16 = {t["task"]: t for t in manifests["cap16"]["tasks"]}
+    assert t16["mc_task"]["n_selected"] == 16  # cap16 actually caps the 20-item task
+    assert t16["schema_task"]["n_selected"] == 3 and t16["lm_task"]["n_selected"] == 4
+    assert manifests["cap16"]["num_rows"] == 23          # 16 mc + 3 schema + 4 lm
+    assert manifests["cap500"]["num_rows"] == manifests["full"]["num_rows"] == 27  # 20+3+4
+
+    # full config keeps the complete population; question ids are the full permutation
+    rows_full = read_rows(out, "full")
+    assert {r["question_id"] for r in rows_full if r["task"] == "mc_task"} == {f"mc_task/{i}" for i in range(20)}
+    sel16 = {r["question_id"] for r in read_rows(out, "cap16") if r["task"] == "mc_task"}
+    assert len(sel16) == 16 and sel16 <= {f"mc_task/{i}" for i in range(20)}
+
+    # the staged LOCAL artifact provides the same manifest semantics that
+    # core_eval.data consumes (source repo/revision/content hash, per-config
+    # cap, task table, per-file sha256, content hash + fingerprint)
+    for cfg in ("cap16", "cap500", "full"):
+        man = D.load_manifest(out, cfg)
+        assert man["config"] == cfg and man["content_sha256"].startswith("sha256:")
+        assert isinstance(man["fingerprint"], str) and man["fingerprint"]
+        src = man["source"]
+        assert src["repo"] == B.NANOCHAT_REPO and src["revision"] == B.NANOCHAT_REVISION
+        assert src["content_hash"].startswith("sha256:")
+        assert src["bundle_sha256_pinned"] == B.PINNED_BUNDLE_SHA256
+        for e in man["files"]:
+            assert e["path"].endswith(".parquet") and B.sha256_file(out / e["path"]) == e["sha256"]
+        assert {t["task"]: t["type"] for t in man["tasks"]}  # task_types for load_prepared
+        ref = D.resolve_artifact(out, cfg)
+        assert ref.repo_type == "local" and ref.config == cfg
+        assert ref.revision == B.NANOCHAT_REVISION  # manifest source revision
+        assert len(ref.parquet_paths) == len(man["files"]) and all(p.is_file() for p in ref.parquet_paths)
+        rows = list(D.iter_rendered_rows(ref))  # streams through the D2 reader, shard sha256 verified
+        assert len(rows) == man["num_rows"]
+        assert rows[0].question_id == f"{rows[0].task}/{rows[0].source_index}"
+
+    # deterministic rebuild: byte-identical parquet + manifests for all 3 stock configs
+    out2 = tmp_path / "d3_artifact2"
+    bundle = B.load_bundle(bundle_dir)
+    try:
+        B.build_all(bundle, out2, ["cap16", "cap500", "full"])
+    finally:
+        bundle.close()
+    for cfg in ("cap16", "cap500", "full"):
+        for e in manifests[cfg]["files"]:
+            assert (out / e["path"]).read_bytes() == (out2 / e["path"]).read_bytes()
+        assert (out / "manifests" / f"{cfg}.json").read_bytes() == (out2 / "manifests" / f"{cfg}.json").read_bytes()
+
+    # staged artifact verifies clean: hashes + fingerprint + stock parity vs the bundle
+    bundle = B.load_bundle(bundle_dir)
+    try:
+        rep = B.verify_output(out, bundle=bundle, configs=["cap16", "cap500", "full"])
+    finally:
+        bundle.close()
+    assert rep["ok"]
+    for cfg in ("cap16", "cap500", "full"):
+        assert rep["configs"][cfg]["mismatches"] == []

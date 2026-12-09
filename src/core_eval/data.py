@@ -903,6 +903,11 @@ class PreparedDataset:
         self.task_types = dict(task_types or {})
         self.source = source
         self._raw = raw
+        # filled by load_prepared from the artifact manifest (cheap identity
+        # read, available on warm cache hits too): per-task type/N_t/baseline
+        # so downstream (E1) can aggregate without touching raw rendered rows
+        self.config: str = ""
+        self.task_table: list[dict] = []
         d = data
         self.n_rows = d.n_rows
         self.strings = d.strings
@@ -1101,10 +1106,14 @@ def read_prepared(
 
 
 def rust_module_available() -> bool:
-    """True if the compiled Rust extension module ``corebin_py`` is importable."""
-    try:
-        import corebin_py  # noqa: F401
+    """True if the compiled Rust extension module ``corebin_py`` is importable.
 
+    Uses the same loader as :func:`read_prepared_rust` (honors
+    ``CORE_EVAL_RUST_MODULE_DIR``), so "importable" and "invoked" report the
+    same module.
+    """
+    try:
+        _load_rust_module()
         return True
     except Exception:
         return False
@@ -1302,6 +1311,12 @@ def load_prepared(
     prepared rows.  ``backend`` selects the reader for the prepared file:
     ``"python"`` (reference), ``"rust"`` (extension module; ``strict=True``
     forbids silent fallback) or ``"rust-cli"`` (subprocess binary).
+
+    The returned :class:`PreparedDataset` carries ``config`` and
+    ``task_table`` (per-task ``type``/``N_t``/``random_baseline`` from the
+    manifest, read on every load including warm hits), so the prepared cache
+    plus manifest feed downstream aggregation (E1) without reading any raw
+    rendered rows.
     """
     t0 = time.perf_counter()
     stats = stats if stats is not None else LoadStats()
@@ -1327,13 +1342,22 @@ def load_prepared(
     stats.fingerprint = fp
     cache = Path(cache_dir) if cache_dir is not None else default_cache_dir()
     cpath = cache / f"{fp}{COREBIN_SUFFIX}"
+
+    def _attach_manifest_identity(ds: PreparedDataset) -> PreparedDataset:
+        # manifest was already read above (cheap identity read, also on warm
+        # hits): carry config + task table so the prepared dataset alone feeds
+        # downstream aggregation (E1) without any raw rendered-row access
+        ds.config = config
+        ds.task_table = [dict(t) for t in man.get("tasks", []) if isinstance(t, dict)]
+        ds._rank_id = rank_id  # noqa: SLF001 - informational only, not part of fingerprint
+        return ds
+
     if cpath.exists():
         try:
             ds = _read_backend(cpath, backend, max_context=max_context, task_types=task_types, strict=strict, stats=stats)
-            ds._rank_id = rank_id  # noqa: SLF001 - informational only, not part of fingerprint
             stats.cache_hit = True
             stats.load_seconds = time.perf_counter() - t0
-            return ds
+            return _attach_manifest_identity(ds)
         except DataError:
             # invalid cache entry (corrupt/interrupted write): invalidate and re-prepare
             stats.invalid_cache_entries += 1
@@ -1343,6 +1367,5 @@ def load_prepared(
     write_corebin(cpath, data)
     stats.cache_writes += 1
     ds = _read_backend(cpath, backend, max_context=max_context, task_types=task_types, strict=strict, stats=stats)
-    ds._rank_id = rank_id  # noqa: SLF001
     stats.load_seconds = time.perf_counter() - t0
-    return ds
+    return _attach_manifest_identity(ds)

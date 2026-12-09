@@ -9,6 +9,34 @@ Stock references (inspected): nanochat karpathy/nanochat@92d63d4e8bb4df75c3b7161
 (src/gpt_lab/evaluate/core.py).
 
 Run: PYTHONPATH=src python3.10 -m pytest tests/test_data.py -q
+
+D3 integration reproduction (TODO section 6 D3; CPU only, no download, no
+publication; all disposable state under the git-ignored .tmp/codex/d3/):
+
+  python3.10 -m venv --system-site-packages .tmp/codex/d3/venv
+  # tiny synthetic bundle (the committed tests do this in tmp_path themselves
+  # via the REAL builder; the manual CLI flow is:)
+  PYTHONPATH=src .tmp/codex/d3/venv/bin/python -c \
+    "import sys; sys.path.insert(0, 'tests'); from test_dataset import write_d3_bundle; \
+     write_d3_bundle('.tmp/codex/d3/bundle')"
+  .tmp/codex/d3/venv/bin/python dataset/build.py build --bundle .tmp/codex/d3/bundle \
+      --out .tmp/codex/d3/core_dataset --configs cap16,cap500,full
+  .tmp/codex/d3/venv/bin/python dataset/build.py verify --out .tmp/codex/d3/core_dataset \
+      --bundle .tmp/codex/d3/bundle --configs cap16,cap500,full
+  CARGO_TARGET_DIR=.tmp/codex/d3/cargo-target cargo build --release --offline \
+      --manifest-path rust/corebin/Cargo.toml
+  PYO3_PYTHON=$PWD/.tmp/codex/d3/venv/bin/python \
+    RUSTFLAGS="-C link-args=-undefined -C link-args=dynamic_lookup -C link-args=-Wl,-platform_version,macos,14.0,14.0" \
+    CARGO_TARGET_DIR=.tmp/codex/d3/cargo-target-py cargo build --release --offline \
+      --manifest-path rust/corebin_py/Cargo.toml
+  cp .tmp/codex/d3/cargo-target-py/release/libcorebin_py.dylib .tmp/codex/d3/corebin_py.so
+  CORE_EVAL_RUST_BIN=$PWD/.tmp/codex/d3/cargo-target/release/corebin-dump \
+  CORE_EVAL_RUST_MODULE_DIR=$PWD/.tmp/codex/d3 \
+  PYTHONPATH=src .tmp/codex/d3/venv/bin/python -m pytest tests/test_data.py tests/test_dataset.py -q
+
+The pytest run itself stages the artifact with the real D1 builder (see
+_d3_artifact below) and exercises staged artifact -> runtime -> prepared cache
+-> Python/Rust readers + collation (tests at the bottom of this file).
 """
 
 from __future__ import annotations
@@ -756,4 +784,358 @@ def test_warm_loader_and_collation_measured(tmp_path, rust_bin, rust_module, mon
     print("[stats] cold: rows=%d tok_calls=%d seqs=%d | warm: rows=%d tok_calls=%d | rust-cli convert=%.2fms rust-mod convert=%.2fms"
           % (s_cold.parquet_rows_read, s_cold.tokenize_calls, s_cold.tokenized_sequences,
              s_warm.parquet_rows_read, s_warm.tokenize_calls,
+             s_cli.rust_convert_seconds * 1e3, s_mod.rust_convert_seconds * 1e3))
+
+
+# ---------------------------------------------------------------------------
+# D3 integration (TODO section 6 D3): REAL D1 builder (dataset/build.py) ->
+# staged local artifact -> D2 runtime (this module) -> prepared corebin cache
+# -> Python + Rust readers -> collation.  See module docstring for the
+# reproduction command.  Everything disposable lives under .tmp/codex/d3/.
+# ---------------------------------------------------------------------------
+
+D3_TMP = REPO / ".tmp" / "codex" / "d3"
+
+
+def _d3_artifact(tmp_path) -> Path:
+    """Stage a tiny stock-compatible artifact with the REAL D1 builder.
+
+    Uses dataset/build.py::build_all on a tiny synthetic bundle (no download,
+    no publication) for the stock configs cap16/cap500/full.
+    """
+    sys.path.insert(0, str(REPO))  # for the `dataset` package
+    from dataset import build as B
+    from test_dataset import write_d3_bundle
+
+    bundle_dir = tmp_path / "d3_bundle"
+    write_d3_bundle(bundle_dir)
+    out = tmp_path / "d3_core_dataset"
+    bundle = B.load_bundle(bundle_dir)
+    try:
+        B.build_all(bundle, out, ["cap16", "cap500", "full"])
+    finally:
+        bundle.close()
+    return out
+
+
+def _expected_prepared_from_rendered(artifact, tok) -> list[tuple]:
+    """Independent stock reference for C1 -> C2 (written from the contract, not
+    from prepare_rows): BOS prepended to every row; mc span = common *prefix*
+    of the option token sequences; schema span = common *suffix*; lm span =
+    [len(without), len(with)) with the strict-prefix assertion.  Tiny rows, so
+    no crop at max_context=258.
+    """
+    bos = tok.get_bos_token_id()
+
+    def enc(texts):
+        return [[bos] + [TinyTokenizer._id(c) for c in t] for t in texts]
+
+    def cprefix(seqs):
+        m = min(len(s) for s in seqs)
+        i = 0
+        while i < m and all(s[i] == seqs[0][i] for s in seqs):
+            i += 1
+        return i
+
+    def csuffix(seqs):
+        m = min(len(s) for s in seqs)
+        i = 0
+        while i < m and all(s[-1 - i] == seqs[0][-1 - i] for s in seqs):
+            i += 1
+        return i
+
+    out = []
+    for r in D.iter_rendered_rows(artifact):
+        if r.type in ("mc", "schema"):
+            toks = enc(list(r.choices))
+            if r.type == "mc":
+                c = cprefix(toks)
+                spans = [(c, len(t)) for t in toks]
+            else:
+                c = csuffix(toks)
+                spans = [(len(t) - c, len(t)) for t in toks]
+            for opt, (t, (s, e)) in enumerate(zip(toks, spans)):
+                out.append((r.question_id, r.task, opt, r.type, t, s, e, r.gold, 0))
+        else:
+            wo, wi = enc([r.prompt, r.full])
+            assert len(wo) < len(wi) and wi[: len(wo)] == wo, r.question_id
+            out.append((r.question_id, r.task, 0, "lm", wi, len(wo), len(wi), -1, 0))
+    return out
+
+
+@pytest.fixture(scope="session")
+def d3_rust_bin():
+    """corebin-dump CLI built into THIS task's disposable dir (.tmp/codex/d3)."""
+    bin_path = D3_TMP / "cargo-target" / "release" / "corebin-dump"
+    if bin_path.is_file():
+        return bin_path
+    if shutil.which("cargo"):
+        env = dict(os.environ)
+        env["CARGO_TARGET_DIR"] = str(D3_TMP / "cargo-target")
+        subprocess.run(
+            ["cargo", "build", "--release", "--offline", "--manifest-path", str(REPO / "rust/corebin/Cargo.toml")],
+            env=env, check=True, capture_output=True, timeout=900,
+        )
+        if bin_path.is_file():
+            return bin_path
+    pytest.skip("Rust corebin-dump binary unavailable (cargo missing or build failed)")
+
+
+@pytest.fixture(scope="session")
+def d3_rust_module():
+    """Importable corebin_py extension built into .tmp/codex/d3."""
+    so = D3_TMP / "corebin_py.so"
+    if so.is_file():
+        return D3_TMP
+    if shutil.which("cargo"):
+        env = dict(os.environ)
+        env["CARGO_TARGET_DIR"] = str(D3_TMP / "cargo-target-py")
+        env["PYO3_PYTHON"] = sys.executable
+        env["RUSTFLAGS"] = ("-C link-args=-undefined -C link-args=dynamic_lookup "
+                            "-C link-args=-Wl,-platform_version,macos,14.0,14.0")
+        try:
+            subprocess.run(
+                ["cargo", "build", "--release", "--offline", "--manifest-path",
+                 str(REPO / "rust/corebin_py/Cargo.toml")],
+                env=env, check=True, capture_output=True, timeout=900,
+            )
+            dylib = D3_TMP / "cargo-target-py" / "release" / "libcorebin_py.dylib"
+            if dylib.is_file():
+                shutil.copy(dylib, so)
+                return D3_TMP
+        except subprocess.CalledProcessError:
+            pass
+    pytest.skip("corebin_py extension not built (cargo/pyo3 unavailable)")
+
+
+def test_d3_staged_artifact_exact_records_and_warm_bypass(tmp_path):
+    """(a) real D1 artifact read through D2: exact stock-derived prepared
+    records (token IDs, spans, golds, IDs) + repeated instrumented warm hits;
+    (c) user-facing cap16/cap500/full mapping and full population preserved."""
+    art = _d3_artifact(tmp_path)
+    tok = TinyTokenizer()
+    cache = tmp_path / "cache"
+    n_prepared = {}
+    for cfg in ("cap16", "cap500", "full"):
+        ref = resolve_artifact(art, cfg)
+        assert ref.repo_type == "local"
+        assert ref.revision == "92d63d4e8bb4df75c3b71618f31ddde2378b2bcd"  # manifest source revision
+        exp = _expected_prepared_from_rendered(ref, tok)
+        s = LoadStats()
+        ds = load_prepared(art, cfg, tokenizer=tok, cache_dir=cache, stats=s)
+        assert s.cache_hit is False and s.cache_writes == 1
+        assert s.parquet_rows_read == ref.manifest["num_rows"]
+        assert s.parquet_files_hashed == len(ref.manifest["files"])
+        assert s.tokenize_calls == ref.manifest["num_rows"]  # one stock tokenizer call per example
+        # exact stock-derived prepared records
+        assert ds.n_rows == len(exp)
+        for got, e in zip(ds.rows(), exp):
+            assert (got.question_id, got.task, got.option, got.kind, list(got.token_ids),
+                    got.score_start, got.score_end, got.gold, got.cropped) == e
+            assert got.token_ids[0] == tok.get_bos_token_id()  # BOS preserved
+            assert got.score_start >= 1  # predictor of token i is i-1
+        n_prepared[cfg] = ds.n_rows
+        # manifest identity attached for downstream (E1) aggregation
+        assert ds.config == cfg and ds.task_table
+        assert {t["task"]: t["N_t"] for t in ds.task_table}["mc_task"] == 20
+        # repeated warm hits: cache lookup bypasses parquet parsing AND
+        # tokenization, instrumented on every repeat
+        for _ in range(3):
+            s2 = LoadStats()
+            ds2 = load_prepared(art, cfg, tokenizer=tok, cache_dir=cache, stats=s2)
+            assert s2.cache_hit is True and s2.cache_writes == 0
+            assert s2.parquet_rows_read == 0 and s2.parquet_files_hashed == 0
+            assert s2.tokenize_calls == 0 and s2.tokenized_sequences == 0
+            assert ds2.content_digest() == ds.content_digest()
+    # one git-ignored-style cache entry per config fingerprint, .corebin only
+    files = sorted(p.name for p in cache.iterdir())
+    assert len(files) == 3 and all(f.endswith(".corebin") for f in files)
+    assert not list(cache.rglob("*.pt"))
+    # (c) cap mapping: cap16 selects 16 of 20 mc questions; cap500/full keep all
+    man16 = D.load_manifest(art, "cap16")
+    assert man16["cap"] == 16 and D.load_manifest(art, "cap500")["cap"] == 500
+    assert D.load_manifest(art, "full")["cap"] is None
+    q_full = {r.question_id for r in D.iter_rendered_rows(resolve_artifact(art, "full")) if r.task == "mc_task"}
+    q_16 = {r.question_id for r in D.iter_rendered_rows(resolve_artifact(art, "cap16")) if r.task == "mc_task"}
+    assert q_full == {f"mc_task/{i}" for i in range(20)}  # full population preserved
+    assert len(q_16) == 16 and q_16 <= q_full
+    assert n_prepared["cap500"] == n_prepared["full"] > n_prepared["cap16"]
+
+
+def test_d3_cap_and_integrity_mismatch_handling(tmp_path):
+    """(c) cap mismatch rejected; integrity: tampered parquet shard rejected on
+    the cold path, tampered manifest cap rejected before heavy work, corrupt
+    cache entry invalidated and atomically re-prepared."""
+    art = _d3_artifact(tmp_path)
+    tok = TinyTokenizer()
+    cache = tmp_path / "cache"
+    # user-facing cap parameter mapping: config cap16<->16, cap500<->500, full<->-1
+    load_prepared(art, "cap16", tokenizer=tok, cap=16, cache_dir=cache)
+    load_prepared(art, "cap500", tokenizer=tok, cap=500, cache_dir=cache)
+    load_prepared(art, "full", tokenizer=tok, cap=-1, cache_dir=cache)
+    with pytest.raises(DataError):
+        load_prepared(art, "cap16", tokenizer=tok, cap=500, cache_dir=cache)
+    with pytest.raises(DataError):
+        load_prepared(art, "full", tokenizer=tok, cap=16, cache_dir=cache)
+    with pytest.raises(DataError):
+        load_prepared(art, "cap999", tokenizer=tok, cache_dir=cache)
+    # tampered manifest cap (config cap16 but cap field 500) -> rejected
+    art2 = tmp_path / "art_tampered_cap"
+    shutil.copytree(art, art2)
+    mpath = art2 / "manifests" / "cap16.json"
+    m = json.loads(mpath.read_text())
+    m["cap"] = 500
+    mpath.write_text(json.dumps(m, indent=2, sort_keys=True) + "\n")
+    with pytest.raises(DataError):
+        load_prepared(art2, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache2")
+    # tampered parquet shard -> cold path rejects via manifest sha256
+    art3 = tmp_path / "art_tampered_parquet"
+    shutil.copytree(art, art3)
+    pq = sorted((art3 / "data" / "cap16").glob("*.parquet"))[0]
+    raw = bytearray(pq.read_bytes())
+    raw[len(raw) // 2] ^= 0xFF
+    pq.write_bytes(bytes(raw))
+    with pytest.raises(DataError):
+        load_prepared(art3, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache3")
+    # corrupt prepared cache entry -> treated as miss, atomically re-prepared
+    s = LoadStats()
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=cache, stats=s)
+    cpath = cache / (s.fingerprint + ".corebin")
+    digest = ds.content_digest()
+    cpath.write_bytes(b"garbage-not-a-corebin")
+    s2 = LoadStats()
+    ds2 = load_prepared(art, "cap16", tokenizer=tok, cache_dir=cache, stats=s2)
+    assert s2.invalid_cache_entries == 1 and s2.cache_hit is False and s2.cache_writes == 1
+    assert ds2.content_digest() == digest
+    assert cpath.read_bytes()[:8] == D.COREBIN_MAGIC
+
+
+def test_d3_prepared_feeds_downstream_without_raw_rows_and_collates(tmp_path):
+    """(e) the prepared cache alone (no artifact/parquet/bundle access) feeds a
+    downstream consumer: identical records + collation; flat-record collation
+    matches layout.plan_ordinary on the real staged records."""
+    art = _d3_artifact(tmp_path)
+    tok = TinyTokenizer()
+    cache = tmp_path / "cache"
+    s = LoadStats()
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=cache, stats=s)
+    cpath = cache / (s.fingerprint + ".corebin")
+    task_types = {t["task"]: t["type"] for t in D.load_manifest(art, "cap16")["tasks"]}
+
+    # E1 later consumes the prepared file directly — no raw bundle/parquet access
+    ds_alone = read_prepared(cpath, task_types=task_types)
+    assert ds_alone.n_rows == ds.n_rows and ds_alone.content_digest() == ds.content_digest()
+    rows_ref = [(r.question_id, r.option, r.kind, list(r.token_ids), r.score_start,
+                 r.score_end, r.gold, r.task, r.cropped) for r in ds.rows()]
+    assert [(r.question_id, r.option, r.kind, list(r.token_ids), r.score_start,
+             r.score_end, r.gold, r.task, r.cropped) for r in ds_alone.rows()] == rows_ref
+
+    # collation from the flat corebin records == layout collation (C3)
+    bos = tok.get_bos_token_id()
+    rows = ds.rows()
+    for start in range(0, ds.n_rows, 4):
+        idx = list(range(start, min(start + 4, ds.n_rows)))
+        flat = ds.batch(idx, pad_token_id=bos, max_rows=4, max_tokens=1024, max_context=258)
+        planned = plan_ordinary([rows[i] for i in idx], max_rows=4, max_tokens=1024,
+                                max_context=258, pad_token_id=bos)
+        assert len(planned) == 1
+        ref = planned[0]
+        assert torch.equal(flat.input_ids, ref.input_ids)
+        assert torch.equal(flat.positions, ref.positions)
+        assert torch.equal(flat.attention_mask, ref.attention_mask)
+        assert torch.equal(flat.score_spans, ref.score_spans)
+        assert flat.width == ref.width and flat.logical_tokens == ref.logical_tokens
+        for a, b in zip(flat.row_meta, ref.row_meta):
+            assert (a.question_id, a.option, a.kind, a.gold, a.task, a.cropped,
+                    a.score_start, a.score_end, a.segment) == \
+                   (b.question_id, b.option, b.kind, b.gold, b.task, b.cropped,
+                    b.score_start, b.score_end, b.segment)
+    # the standalone prepared dataset collates identically (the E1 path)
+    b1 = ds.batch(list(range(4)), pad_token_id=bos)
+    b2 = ds_alone.batch(list(range(4)), pad_token_id=bos)
+    assert torch.equal(b1.input_ids, b2.input_ids) and torch.equal(b1.score_spans, b2.score_spans)
+
+
+def test_d3_rust_dispatch_and_measured_cold_warm_collation(tmp_path, d3_rust_bin, d3_rust_module, monkeypatch):
+    """(d) cold preparation, warm loading and collation measured on identical
+    records from the staged D1 artifact; actual Rust dispatch recorded (rust
+    importable vs invoked: extension module + CLI) on both reader paths."""
+    monkeypatch.setenv("CORE_EVAL_RUST_MODULE_DIR", str(d3_rust_module))
+    art = _d3_artifact(tmp_path)
+    tok = TinyTokenizer()
+    cache = tmp_path / "cache"
+    task_types = {t["task"]: t["type"] for t in D.load_manifest(art, "cap16")["tasks"]}
+    bos = tok.get_bos_token_id()
+
+    # cold preparation (parquet parse + sha256 + stock tokenization + write + read)
+    t0 = time.perf_counter()
+    s_cold = LoadStats()
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=cache, stats=s_cold)
+    t_cold = time.perf_counter() - t0
+    assert s_cold.cache_hit is False and s_cold.cache_writes == 1
+
+    # warm loading (python reference reader): bypass instrumented
+    t0 = time.perf_counter()
+    s_warm = LoadStats()
+    ds_warm = load_prepared(art, "cap16", tokenizer=tok, cache_dir=cache, stats=s_warm)
+    t_warm = time.perf_counter() - t0
+    assert s_warm.cache_hit and s_warm.backend == "python"
+    assert s_warm.parquet_rows_read == 0 and s_warm.tokenize_calls == 0
+
+    cpath = cache / (s_cold.fingerprint + ".corebin")
+
+    # Rust-invoked path: corebin-dump CLI subprocess (incl. JSON conversion)
+    t0 = time.perf_counter()
+    s_cli = LoadStats()
+    ds_cli = read_prepared_via_cli(d3_rust_bin, cpath, task_types=task_types, stats=s_cli)
+    t_cli = time.perf_counter() - t0
+    assert s_cli.backend == "rust-cli"
+
+    # Rust-importable path: corebin_py extension module (incl. conversion)
+    t0 = time.perf_counter()
+    s_mod = LoadStats()
+    ds_mod = read_prepared_rust(cpath, task_types=task_types, stats=s_mod)
+    t_mod = time.perf_counter() - t0
+    assert s_mod.backend == "rust"
+
+    # warm cache hit dispatched through the Rust extension (importable AND invoked)
+    s_rw = LoadStats()
+    ds_rw = load_prepared(art, "cap16", tokenizer=tok, cache_dir=cache, backend="rust", stats=s_rw)
+    assert s_rw.cache_hit and s_rw.backend == "rust" and s_rw.tokenize_calls == 0
+    # strict Rust works when the module is importable (no silent fallback)
+    s_strict = LoadStats()
+    load_prepared(art, "cap16", tokenizer=tok, cache_dir=cache, backend="rust", strict=True, stats=s_strict)
+    assert s_strict.backend == "rust"
+    assert D.rust_module_available() is True
+
+    # all reader paths decode identical bytes to identical semantics
+    assert ds_cli.content_digest() == ds_mod.content_digest() == ds_warm.content_digest() == ds_rw.content_digest()
+    assert ds_cli.file_sha256() == ds_warm.file_sha256() == ds_mod.file_sha256()
+    assert [list(r.token_ids) for r in ds_cli.rows()] == [list(r.token_ids) for r in ds_warm.rows()]
+    assert [(r.question_id, r.option, r.score_start, r.score_end, r.gold) for r in ds_mod.rows()] == \
+           [(r.question_id, r.option, r.score_start, r.score_end, r.gold) for r in ds_warm.rows()]
+
+    # collation on identical records, warm python vs rust-read dataset
+    t0 = time.perf_counter()
+    batches = [ds_warm.batch(list(range(a, min(a + 4, ds_warm.n_rows))), pad_token_id=bos)
+               for a in range(0, ds_warm.n_rows, 4)]
+    t_collate = time.perf_counter() - t0
+    assert sum(b.n_rows for b in batches) == ds_warm.n_rows
+    batches_r = [ds_rw.batch(list(range(a, min(a + 4, ds_rw.n_rows))), pad_token_id=bos)
+                 for a in range(0, ds_rw.n_rows, 4)]
+    for b, br in zip(batches, batches_r):
+        assert torch.equal(b.input_ids, br.input_ids)
+        assert torch.equal(b.score_spans, br.score_spans)
+        assert torch.equal(b.attention_mask, br.attention_mask)
+
+    print("\n[d3 timing ms] cold_prepare=%.2f warm_python_load=%.2f rust_cli_total(subprocess+convert)=%.2f "
+          "rust_module_total(incl convert)=%.2f collate_all_%d_rows=%.2f"
+          % (t_cold * 1e3, t_warm * 1e3, t_cli * 1e3, t_mod * 1e3, ds_warm.n_rows, t_collate * 1e3))
+    print("[d3 dispatch] rust_module_available=%s | backends warm=%r cli=%r module=%r warm-rust=%r strict-rust=%r fallback=%r"
+          % (D.rust_module_available(), s_warm.backend, s_cli.backend, s_mod.backend, s_rw.backend,
+             s_strict.backend, s_warm.fallback_reason))
+    print("[d3 stats] cold: parquet_rows=%d hashed=%d tok_calls=%d seqs=%d writes=%d | warm: rows=%d tok=%d | "
+          "rust convert cli=%.3fms module=%.3fms"
+          % (s_cold.parquet_rows_read, s_cold.parquet_files_hashed, s_cold.tokenize_calls,
+             s_cold.tokenized_sequences, s_cold.cache_writes, s_warm.parquet_rows_read, s_warm.tokenize_calls,
              s_cli.rust_convert_seconds * 1e3, s_mod.rust_convert_seconds * 1e3))

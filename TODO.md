@@ -124,7 +124,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | K0-FA3 | P0 | Read-only upstream FA3 inspection | in_progress (agent k0-fa3) |
 | K0-FA4 | P0 | Read-only upstream FA4 inspection | in_progress (agent k0-fa4) |
 | K0-METAL | P0 | Read-only upstream Metal/builder inspection | in_progress (agent k0-metal) |
-| D1 | P1 dataset contract (C1) | dataset/build.py, tests/test_dataset.py | in_progress (worker d1, rewrite/d1) |
+| D1 | P1 dataset contract (C1) | dataset/build.py, tests/test_dataset.py | merged (PR #6, squash a4f9b7b) |
 | L1 | P1 layout contract (C2/C3) | src/core_eval/layout.py, src/core_eval/attention.py (Torch oracle only), tests/test_layout.py | merged (PR #3, squash 3cdddea) |
 | A1 | P1 model contract (C4) | src/core_eval/model.py, benchmarks/gptlab.py, tests/test_model.py | merged (PR #5, squash 8bc3216) |
 | S1 | P1 scoring contract (C6) | src/core_eval/scoring.py, tests/test_scoring.py | merged (PR #4, squash 7c8ebdb) |
@@ -137,7 +137,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | K2b | K1, K2a | FA4-specific sparse execution and same tests | pending |
 | K3a | L1, K0-FA3 | Read-only FA3 design checkpoint | pending |
 | K3b | K3a approved | FA3-specific source and isolated tests | pending |
-| K4a | L1, K0-METAL | Metal-specific source and isolated tests | pending |
+| K4a | L1, K0-METAL | Metal-specific source and isolated tests in kernels/shared_prefix_attn | in_progress (worker k4a, rewrite/k4a) |
 | K4b | K4a, applicable local kernel build | Same Metal paths; isolated parity/benchmark evidence, serialized MPS time | pending |
 | S2a | S1 | CUDA output kernel candidate operation source/tests | pending |
 | S2b | S2a | Same output kernel files; exact/streaming operations | pending |
@@ -148,7 +148,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | B1 | B0, E2 | Same benchmark paths, add reviewed arms incrementally after I1/I2 | pending |
 | Q-METAL | I1 Metal, B1 applicable arms | Local qualification only; no source edits during timing | pending |
 | Q-H100 | Relevant I1/I2, B1 arms; authorization for execution only | Prepared qualification commands; execute only when authorized | pending |
-| R1 | D1 | Separate worktree: dataset/rank.py, tests/test_rank.py | pending |
+| R1 | D1 | Separate worktree: dataset/rank.py, tests/test_rank.py | ready |
 | R2 | R1, E2, D3 | data.py/evaluator.py, tests/test_evaluator.py by exclusive handoff | pending |
 | R3 | R2, B1 and suitable checkpoints | benchmarks/run.py by exclusive handoff or analysis using existing outputs | pending |
 
@@ -538,6 +538,9 @@ Coordinator: keep one live handoff record per assigned task (not another orchest
 - ID / owner / worktree / branch / base SHA: S1 — worker `s1`, worktree `.../rewrite-s1`, branch `rewrite/s1`, base `f5c3e06` (origin/master); owns `src/core_eval/scoring.py`, `tests/test_scoring.py`; PR #4 head `6a45ce7`, squash-merged as `7c8ebdb`.
 - Tests/commands actually executed and outcomes: coordinator re-ran `PYTHONPATH=src python3.10 -m pytest tests/ -q` → 30 passed (16 L1 + 14 S1); worker reported native CE parity 4.77e-7 fp32-ulp with BF16 compute/softcap/bias, exact_lse + lm_argmax bit-exact, n_lse instrumentation (1 per unique state exact, 0 rank), deterministic unnormalized-rank counterexample, no per-option host sync (0 tolist).
 - Pending / deviations: token_nll is fp32-ulp (not bit-exact) vs per-row F.cross_entropy by design (single normalizer per state); softcap order `(x/sc).tanh()*sc` in compute dtype — A1 adapter implements the same order.
+- ID / owner / worktree / branch / base SHA: D1 — worker `d1`, worktree `.../rewrite-d1`, branch `rewrite/d1`, base `8b2b45e`; owns `dataset/build.py`, `tests/test_dataset.py`; PR #6 head `141bc7f` (branch merged origin/master locally as `212c869` to settle mergeability), squash-merged as `a4f9b7b`.
+- Tests/commands actually executed and outcomes: coordinator re-ran `pytest tests/test_dataset.py` in a FRESH venv (python 3.13, datasets 5.2.0 — the worker's venv was corrupted by a disk-full event) → 12 passed; worker reported full stock parity vs pinned nanochat @ `92d63d4e8bb4df75c3b71618f31ddde2378b2bcd`: 101,333 rendered rows compared across cap16/cap500/full + 71 tiny-cap checks, 0 mismatches; counts 352/9,345/91,037 verified from source, not hard-coded; byte-identical deterministic rebuild; tamper detection OK; eval_bundle.zip sha256 pinned.
+- Pending / deviations: publication blocked — per-task redistribution rights unverified, manifests record `redistribution_status: staged locally only`; `choices` holds rendered mc/schema alternatives; `gold=-1`/`choices=[]` for lm; baseline stored as fraction. Manifest at `manifests/<config>.json` (avoids datasets globbing a `manifest.json` inside a config dir).
 - K0 results (read-only inspections, delivered to coordinator; no repo files changed):
   - K0-FA3: kernels-community `flash-attn3` pins Dao-AILab/flash-attention @ `0816ef12f424c6ec94b057a72c275b14f6e6edb2` (historical ref `71242fd3...` is a kernels-community commit, not Dao-AILab). Verified: stable API rejects `cu_seqlens_k`+`page_table` (`flash_api_stable.cpp` L823-824); `flash_attn_with_kvcache` supports `page_table`+`cache_seqlens`+varlen queries. Direct two-range traversal over original contiguous K/V is feasible with a small patch (~seqlen.h second per-batch range, block.h/mainloop two-interval K-loop sharing one online-softmax state, mask.h element predicate, host glue); two-call LSE-merge over views is the zero-kernel-change comparator. SM90a-only TMA/WGMMA path.
   - K0-FA4: kernels-community @ `4003e9fbc75c7c769d32ba85c3d3c3c677159ea3`; flash-attn4 vendored byte-identical from Dao-AILab @ `9d61d35ba876834539af7df369fbabef1ad1e5d7`, version `4.0.0.beta30`, Hub rev `6f0a3157b30853ce92fca25800538a57d82383cc`. DSL is JIT (no AOT artifact) — must be disclosed and timed separately from warm execution. On SM90: mask_mod (per-element scalar; forces causal=False so the mod must encode causal from logical q_idx/kv_idx + seqlen_info + aux_tensors), score_mod/softcap, and block sparsity (`block_size[1]==tile_n` on SM90) are all supported; mask-only AND block-sparse both usable; branch mask expressible via varlen packing (per-question sequences) or single packed sequence + branch-id aux tensors. Nothing Blackwell exists on SM90.

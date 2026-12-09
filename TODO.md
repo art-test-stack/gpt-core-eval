@@ -132,7 +132,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | D3 | D1, D2 | data.py + dataset compatibility/integration tests by explicit handoff | pending |
 | E1 | D3, L1, A1, S1 | evaluator.py, tests/test_evaluator.py | pending |
 | E2 | E1 | evaluator.py, tests/test_evaluator.py; other module edits only via approved ownership handoff | pending |
-| K1 | L1, K0-FA4 | FA4-specific mask implementation/isolated tests in shared attention project | pending |
+| K1 | L1, K0-FA4 | FA4-specific mask implementation/isolated tests in shared attention project | in_progress (worker k1, rewrite/k1) |
 | K2a | L1, K0-FA4 | FA4-specific sparse tile metadata and same test family (not while K1 owns them) | pending |
 | K2b | K1, K2a | FA4-specific sparse execution and same tests | pending |
 | K3a | L1, K0-FA3 | Read-only FA3 design checkpoint | done (design record below; K3b awaits user approval) |
@@ -148,7 +148,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | B1 | B0, E2 | Same benchmark paths, add reviewed arms incrementally after I1/I2 | pending |
 | Q-METAL | I1 Metal, B1 applicable arms | Local qualification only; no source edits during timing | pending |
 | Q-H100 | Relevant I1/I2, B1 arms; authorization for execution only | Prepared qualification commands; execute only when authorized | pending |
-| R1 | D1 | Separate worktree: dataset/rank.py, tests/test_rank.py | in_progress (worker r1, rewrite/r1) |
+| R1 | D1 | Separate worktree: dataset/rank.py, tests/test_rank.py | merged (PR #7, squash 9d27117) |
 | R2 | R1, E2, D3 | data.py/evaluator.py, tests/test_evaluator.py by exclusive handoff | pending |
 | R3 | R2, B1 and suitable checkpoints | benchmarks/run.py by exclusive handoff or analysis using existing outputs | pending |
 

@@ -135,7 +135,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | K1 | L1, K0-FA4 | FA4-specific mask implementation/isolated tests in shared attention project | pending |
 | K2a | L1, K0-FA4 | FA4-specific sparse tile metadata and same test family (not while K1 owns them) | pending |
 | K2b | K1, K2a | FA4-specific sparse execution and same tests | pending |
-| K3a | L1, K0-FA3 | Read-only FA3 design checkpoint | pending |
+| K3a | L1, K0-FA3 | Read-only FA3 design checkpoint | done (design record below; K3b awaits user approval) |
 | K3b | K3a approved | FA3-specific source and isolated tests | pending |
 | K4a | L1, K0-METAL | Metal-specific source and isolated tests in kernels/shared_prefix_attn | in_progress (worker k4a, rewrite/k4a) |
 | K4b | K4a, applicable local kernel build | Same Metal paths; isolated parity/benchmark evidence, serialized MPS time | pending |
@@ -148,7 +148,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | B1 | B0, E2 | Same benchmark paths, add reviewed arms incrementally after I1/I2 | pending |
 | Q-METAL | I1 Metal, B1 applicable arms | Local qualification only; no source edits during timing | pending |
 | Q-H100 | Relevant I1/I2, B1 arms; authorization for execution only | Prepared qualification commands; execute only when authorized | pending |
-| R1 | D1 | Separate worktree: dataset/rank.py, tests/test_rank.py | ready |
+| R1 | D1 | Separate worktree: dataset/rank.py, tests/test_rank.py | in_progress (worker r1, rewrite/r1) |
 | R2 | R1, E2, D3 | data.py/evaluator.py, tests/test_evaluator.py by exclusive handoff | pending |
 | R3 | R2, B1 and suitable checkpoints | benchmarks/run.py by exclusive handoff or analysis using existing outputs | pending |
 
@@ -517,6 +517,9 @@ Coordinator: keep one live handoff record per assigned task (not another orchest
 - Commit SHA / affected workers: P1 commit; E1/E2, B0.
 
 - Deferred micro-choices (decide only when the dependent task needs them; not blocking): exact Parquet column serialization details (D1, within C1); Rust crate name and build tool with coordinator-approved deps (D2, within C2); HF kernels project arrangement noarch vs compiled (K5); rank sidecar schema details (R1).
+
+- K3a design record (read-only, agent `k3a`, no files changed; pinned Dao-AILab/flash-attention @ `0816ef12f424c6ec94b057a72c275b14f6e6edb2` hopper/, vendored byte-identical in kernels-community flash-attn3 @ `4003e9f…`): RECOMMENDED option A = minimal runtime-gated two-range patch (~250 LOC, forward-only): call stock varlen fwd with b=1, cu_seqlens=[0,T], is_causal=true over original contiguous (T,H,D) K/V; new non-null metadata pointers (pos, seg bounds/prefix) in Flash_fwd_params gate a branch mode that computes per-m_block two K-block intervals (own segment + shared prefix), iterates them in one online-softmax mainloop loop, and applies a per-element C5 predicate in mask.h; scheduler/TMA/WGMMA/PDL unchanged; root tiles collapse to the stock path; sibling tiles skipped. Touch points: flash.h, flash_api_stable.cpp (new stable op `fwd_packed`, stock `fwd` schema untouched), flash_fwd_launch_template.h, mainloop_fwd_sm90_tma_gmma_ws.hpp, block.h, mask.h. Alternatives: B = zero-kernel-change two-call LSE-merge over views (stock wheel today, exact, 2x launches); C = stock paged comparator via flash_attn_with_kvcache (non-TMA page_size=1 or page copies). Envelope: SM90a, bf16/fp16, d=dv in {64,128}, GQA non-PackGQA, num_splits=1, scale/softcap/logical window supported; else TORCH_CHECK reject.
+- NEXT USER DECISION (blocks K3b only): approve option A as the K3b target + the new `fwd_packed` stable op + the restricted envelope above? B/C remain comparators from the stock wheel either way.
 
 ### Task handoff and review records (coordinator fills)
 

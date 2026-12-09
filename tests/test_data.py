@@ -1,0 +1,759 @@
+"""Deterministic small CPU tests for D2: runtime loading of rendered rows (C1),
+the corebin v1 prepared cache (C2), stock tokenization semantics, cache-hit
+bypass (instrumented call counts), invalidation, malformed-input rejection,
+atomic/concurrent I/O, flat-record collation parity with layout (C3) and the
+Python/Rust readers reading identical bytes to identical semantics.
+
+Stock references (inspected): nanochat karpathy/nanochat@92d63d4e8bb4df75c3b71618f31ddde2378b2bcd
+(nanochat/core_eval.py, nanochat/tokenizer.py) and art-test-stack/gpt-lab@3a2b132a442c0896edd6c2f976c3ca43e885bf5c
+(src/gpt_lab/evaluate/core.py).
+
+Run: PYTHONPATH=src python3.10 -m pytest tests/test_data.py -q
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+import torch
+
+from core_eval import data as D
+from core_eval.data import (
+    DataError,
+    LoadStats,
+    RenderedRow,
+    RustUnavailableError,
+    load_prepared,
+    prepared_fingerprint,
+    read_prepared,
+    read_prepared_rust,
+    read_prepared_via_cli,
+    resolve_artifact,
+    write_corebin,
+)
+from core_eval.layout import plan_ordinary
+
+REPO = Path(__file__).resolve().parents[1]
+RUST_BIN = Path(os.environ.get("CORE_EVAL_RUST_BIN", REPO / ".tmp/codex/d2/cargo-target/release/corebin-dump"))
+RUST_MODULE_DIR = os.environ.get("CORE_EVAL_RUST_MODULE_DIR", str(REPO / ".tmp/codex/d2"))
+RUST_MODULE_SO = Path(RUST_MODULE_DIR) / "corebin_py.so"
+
+
+# ---------------------------------------------------------------------------
+# Tiny deterministic fixtures
+# ---------------------------------------------------------------------------
+
+
+class TinyTokenizer:
+    """Char-level deterministic tokenizer with the stock nanochat protocol:
+    ``tokenizer(texts, prepend=bos_id)`` prepends BOS, ``get_bos_token_id()``.
+    """
+
+    def __init__(self, name="tiny-char", revision="rev1"):
+        self.name_or_path = name
+        self.init_kwargs = {"revision": revision}
+        self.bos_token_id = 1
+        self.eos_token_id = 2
+        self.pad_token_id = 0
+        self.unk_token_id = 3
+        self.bos_token = "<bos>"
+        self.eos_token = "<eos>"
+        self.pad_token = "<pad>"
+
+    def __len__(self):
+        return 128
+
+    @property
+    def vocab_size(self):
+        return 128
+
+    def get_bos_token_id(self):
+        return self.bos_token_id
+
+    @staticmethod
+    def _id(ch: str) -> int:
+        return ord(ch) + 4  # printable ASCII -> distinct ids >= 36... offset by 4
+
+    def __call__(self, texts, prepend=None, append=None):
+        out = []
+        for t in texts:
+            ids = [self._id(c) for c in t]
+            if prepend is not None:
+                ids = [prepend] + ids
+            if append is not None:
+                ids = ids + [append]
+            out.append(ids)
+        return out
+
+
+def tok_ids(text: str, bos: int = 1) -> list[int]:
+    return [bos] + [TinyTokenizer._id(c) for c in text]
+
+
+def _canonical_rows_hash(rows: list[dict]) -> str:
+    h = hashlib.sha256()
+    for r in rows:
+        h.update(json.dumps(r, sort_keys=True, separators=(",", ":")).encode())
+    return "sha256:" + h.hexdigest()
+
+
+def make_artifact(root: Path, config: str, cap, rows: list[dict], tasks: list[dict]) -> Path:
+    """Write a tiny C1 artifact: data/<config>/*.parquet + manifests/<config>.json."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    root = Path(root)
+    ddir = root / "data" / config
+    ddir.mkdir(parents=True, exist_ok=True)
+    cols = {c: [r.get(c) for r in rows] for c in D.COLUMNS}
+    table = pa.table(
+        {
+            "task": pa.array(cols["task"], pa.string()),
+            "question_id": pa.array(cols["question_id"], pa.string()),
+            "source_index": pa.array(cols["source_index"], pa.int64()),
+            "type": pa.array(cols["type"], pa.string()),
+            "prompt": pa.array(cols["prompt"], pa.string()),
+            "choices": pa.array(cols["choices"], pa.list_(pa.string())),
+            "gold": pa.array(cols["gold"], pa.int64()),
+            "full": pa.array(cols["full"], pa.string()),
+            "demo_ids": pa.array(cols["demo_ids"], pa.list_(pa.string())),
+            "delimiter": pa.array(cols["delimiter"], pa.string()),
+        }
+    )
+    ppath = ddir / "train-00000-of-00001.parquet"
+    pq.write_table(table, ppath)
+    sha = D._sha256_file(ppath)
+    manifest = {
+        "schema_version": 1,
+        "artifact": "core-eval stock CORE rendered dataset (contract C1) [tiny fixture]",
+        "config": config,
+        "cap": cap,
+        "source": {
+            "repo": "https://github.com/karpathy/nanochat",
+            "revision": "92d63d4e8bb4df75c3b71618f31ddde2378b2bcd",
+            "evaluator_files": ["nanochat/core_eval.py", "scripts/base_eval.py"],
+            "bundle_url": "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip",
+            "content_hash": "fixture-bundle-hash",
+        },
+        "builder": {"name": "tiny-fixture", "version": 1},
+        "columns": D.COLUMNS,
+        "num_rows": len(rows),
+        "tasks": tasks,
+        "files": [{"path": f"data/{config}/train-00000-of-00001.parquet", "sha256": sha}],
+        "fingerprint": "fixture-fp-" + hashlib.sha256(_canonical_rows_hash(rows).encode()).hexdigest()[:16],
+        "fingerprint_kind": "content fingerprint (fixture)",
+        "content_sha256": _canonical_rows_hash(rows),
+        "redistribution_status": "test fixture",
+    }
+    mdir = root / "manifests"
+    mdir.mkdir(parents=True, exist_ok=True)
+    (mdir / f"{config}.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    return root
+
+
+def tiny_rows() -> list[dict]:
+    """Two mc questions, one schema question, one lm question (C1 rows)."""
+    rows = [
+        # mc: rendered per-option prompts share the stem prefix
+        dict(task="mcq", question_id="mcq/0", source_index=0, type="mc",
+             prompt="Q0? ", choices=["Q0? A", "Q0? B", "Q0? C"], gold=1, full="",
+             demo_ids=[], delimiter=" "),
+        dict(task="mcq", question_id="mcq/1", source_index=1, type="mc",
+             prompt="Q1? ", choices=["Q1? x", "Q1? yy"], gold=0, full="",
+             demo_ids=["mcq/0"], delimiter=" "),
+        # schema: rendered options share the continuation suffix
+        dict(task="schemaq", question_id="schemaq/0", source_index=0, type="schema",
+             prompt="", choices=["ctx1 cont", "ctx2 cont"], gold=0, full="",
+             demo_ids=[], delimiter=" "),
+        # lm: prompt without continuation, full with continuation
+        dict(task="lmq", question_id="lmq/0", source_index=0, type="lm",
+             prompt="ctx", choices=[], gold=-1, full="ctx ans",
+             demo_ids=[], delimiter=" "),
+    ]
+    return rows
+
+
+TINY_TASKS = [
+    dict(task="mcq", type="mc", dataset_uri="mcq.jsonl", N_t=2, n_selected=2, random_baseline=0.4),
+    dict(task="schemaq", type="schema", dataset_uri="schemaq.jsonl", N_t=1, n_selected=1, random_baseline=0.5),
+    dict(task="lmq", type="lm", dataset_uri="lmq.jsonl", N_t=1, n_selected=1, random_baseline=0.0),
+]
+
+
+@pytest.fixture()
+def artifact(tmp_path) -> Path:
+    return make_artifact(tmp_path / "art", "cap16", 16, tiny_rows(), TINY_TASKS)
+
+
+@pytest.fixture()
+def tok():
+    return TinyTokenizer()
+
+
+def expected_prepared(tok: TinyTokenizer):
+    """Hand-computed expected flat rows for tiny_rows() (uncropped)."""
+    bos = tok.get_bos_token_id()
+    out = []
+    # mcq/0: options Q0? A / Q0? B / Q0? C share prefix "Q0? " -> 5 tokens incl bos
+    cp = len(tok_ids("Q0? "))
+    for i, ch in enumerate(["A", "B", "C"]):
+        ids = tok_ids(f"Q0? {ch}")
+        out.append(dict(qid="mcq/0", task="mcq", option=i, kind="mc", ids=ids,
+                        s=cp, e=len(ids), gold=1, cropped=0))
+    cp = len(tok_ids("Q1? "))
+    for i, opt in enumerate(["x", "yy"]):
+        ids = tok_ids(f"Q1? {opt}")
+        out.append(dict(qid="mcq/1", task="mcq", option=i, kind="mc", ids=ids,
+                        s=cp, e=len(ids), gold=0, cropped=0))
+    # schemaq/0: common suffix " cont" (5 chars)
+    sf = len(tok_ids(" cont")) - 1
+    for i, opt in enumerate(["ctx1 cont", "ctx2 cont"]):
+        ids = tok_ids(opt)
+        out.append(dict(qid="schemaq/0", task="schemaq", option=i, kind="schema", ids=ids,
+                        s=len(ids) - sf, e=len(ids), gold=0, cropped=0))
+    # lmq/0: span = [len(without), len(with))
+    wo, wi = tok_ids("ctx"), tok_ids("ctx ans")
+    out.append(dict(qid="lmq/0", task="lmq", option=0, kind="lm", ids=wi,
+                    s=len(wo), e=len(wi), gold=-1, cropped=0))
+    del bos
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Roundtrip, exact records, warm-cache bypass
+# ---------------------------------------------------------------------------
+
+
+def test_roundtrip_exact_and_warm_bypass(artifact, tok, tmp_path):
+    cache = tmp_path / "cache"
+    s1 = LoadStats()
+    ds1 = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache, stats=s1)
+    assert s1.cache_hit is False and s1.cache_writes == 1
+    assert s1.parquet_rows_read == len(tiny_rows())  # cold: parsed every rendered row
+    assert s1.tokenize_calls == len(tiny_rows())  # one stock tokenizer call per example
+    assert s1.tokenized_sequences == 3 + 2 + 2 + 2  # mc3 + mc2 + schema2 + lm2
+
+    exp = expected_prepared(tok)
+    assert ds1.n_rows == len(exp)
+    rows = ds1.rows()
+    for got, e in zip(rows, exp):
+        assert got.question_id == e["qid"]
+        assert got.task == e["task"]
+        assert got.option == e["option"]
+        assert got.kind == e["kind"]
+        assert list(got.token_ids) == e["ids"]
+        assert got.score_start == e["s"] and got.score_end == e["e"]
+        assert got.gold == e["gold"] and got.cropped == e["cropped"]
+        assert got.token_ids[0] == tok.get_bos_token_id()  # BOS preserved
+        assert got.score_start >= 1  # predictor of token i is i-1; no negative predictors
+
+    # cache file embeds the fingerprint; only .corebin is written (never .pt)
+    files = list(cache.iterdir())
+    assert len(files) == 1 and files[0].name == s1.fingerprint + ".corebin"
+    assert not list(cache.rglob("*.pt"))
+
+    # warm hit: lookup before any parsing/tokenization (instrumented)
+    s2 = LoadStats()
+    ds2 = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache, stats=s2)
+    assert s2.cache_hit is True and s2.cache_writes == 0
+    assert s2.parquet_rows_read == 0 and s2.tokenize_calls == 0 and s2.tokenized_sequences == 0
+    assert ds2.content_digest() == ds1.content_digest()
+    assert ds2.file_sha256() == ds1.file_sha256()
+    assert [ (r.question_id, r.option, list(r.token_ids), r.score_start, r.score_end, r.gold) for r in ds2.rows() ] == \
+           [ (r.question_id, r.option, list(r.token_ids), r.score_start, r.score_end, r.gold) for r in ds1.rows() ]
+
+
+def test_read_prepared_rejects_wrong_max_context(artifact, tok, tmp_path):
+    cache = tmp_path / "cache"
+    ds = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache, max_context=64)
+    cpath = next(cache.iterdir())
+    with pytest.raises(DataError):
+        read_prepared(cpath, max_context=4)  # rows longer than 4 -> incompatible
+    ok = read_prepared(cpath, max_context=64)
+    assert ok.n_rows == ds.n_rows
+
+
+# ---------------------------------------------------------------------------
+# Fingerprint invalidation; rank-only stability
+# ---------------------------------------------------------------------------
+
+
+def test_fingerprint_invalidation_and_rank_stability(artifact, tmp_path):
+    cache = tmp_path / "cache"
+    tok = TinyTokenizer()
+    s = LoadStats()
+    load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache, stats=s)
+    fp = s.fingerprint
+
+    # rank-only change must NOT invalidate unchanged full prepared rows
+    s_rank = LoadStats()
+    load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache, rank_id=7, stats=s_rank)
+    assert s_rank.fingerprint == fp and s_rank.cache_hit is True
+    assert s_rank.parquet_rows_read == 0 and s_rank.tokenize_calls == 0
+
+    # tokenizer identity change invalidates
+    s_tok = LoadStats()
+    load_prepared(artifact, "cap16", tokenizer=TinyTokenizer(name="tiny-char-v2", revision="rev2"),
+                  cache_dir=cache, stats=s_tok)
+    assert s_tok.fingerprint != fp and s_tok.cache_hit is False and s_tok.tokenize_calls > 0
+
+    # context/crop policy change invalidates
+    s_ctx = LoadStats()
+    load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache, max_context=100, stats=s_ctx)
+    assert s_ctx.fingerprint != fp and s_ctx.cache_hit is False
+
+    # dataset content change invalidates
+    rows2 = tiny_rows() + [dict(task="mcq", question_id="mcq/2", source_index=2, type="mc",
+                               prompt="Q2? ", choices=["Q2? a", "Q2? b"], gold=0, full="",
+                               demo_ids=[], delimiter=" ")]
+    art2 = make_artifact(tmp_path / "art2", "cap16", 16, rows2, TINY_TASKS)
+    s_ds = LoadStats()
+    load_prepared(art2, "cap16", tokenizer=tok, cache_dir=cache, stats=s_ds)
+    assert s_ds.fingerprint != fp and s_ds.cache_hit is False and s_ds.parquet_rows_read == len(rows2)
+    # original artifact still hits its own cache
+    s_again = LoadStats()
+    load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache, stats=s_again)
+    assert s_again.cache_hit is True and s_again.fingerprint == fp
+
+
+# ---------------------------------------------------------------------------
+# Malformed / incomplete input rejection + cache invalidation
+# ---------------------------------------------------------------------------
+
+
+def _fix_trailer(raw: bytearray) -> bytearray:
+    raw[-32:] = hashlib.sha256(bytes(raw[:-32])).digest()
+    return raw
+
+
+def test_malformed_corebin_rejected(artifact, tok, tmp_path):
+    cache = tmp_path / "cache"
+    ds = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache)
+    cpath = next(cache.iterdir())
+    raw = bytearray(cpath.read_bytes())
+
+    def expect_error(b, why):
+        p = tmp_path / ("bad-%s.corebin" % hashlib.sha256(bytes(b)).hexdigest()[:8])
+        p.write_bytes(bytes(b))
+        with pytest.raises(DataError):
+            read_prepared(p, max_context=None)
+        return why
+
+    cases = []
+    cases.append(expect_error(raw[: len(raw) // 2], "truncated"))
+    cases.append(expect_error(raw[:47], "smaller than header"))
+    b = bytearray(raw); b[0] = ord("X"); cases.append(expect_error(b, "bad magic"))
+    b = bytearray(raw); b[8:12] = struct.pack("<I", 2); cases.append(expect_error(b, "bad version"))
+    b = bytearray(raw); b[20:24] = struct.pack("<I", 1); cases.append(expect_error(b, "reserved"))
+    b = bytearray(raw); b[40:48] = struct.pack("<Q", len(raw) + 8); cases.append(expect_error(_fix_trailer(b), "size mismatch"))
+    b = bytearray(raw); b[60] ^= 0xFF; cases.append(expect_error(b, "integrity"))
+    # score_start = 0 on row 0 (predictor would be -1)
+    off = 48 + 4 * ds._data.n_rows * 0  # compute section offset properly below
+    T = len(ds._data.token_ids); R = ds.n_rows
+    span_off = 48 + 4 * T + 8 * (R + 1) + 4 * R + 4 * R
+    b = bytearray(raw); b[span_off:span_off + 4] = struct.pack("<i", 0)
+    cases.append(expect_error(_fix_trailer(b), "score_start 0"))
+    # span beyond row length
+    b = bytearray(raw); b[span_off + 4:span_off + 8] = struct.pack("<i", 10_000)
+    cases.append(expect_error(_fix_trailer(b), "span OOB"))
+    # string index OOB
+    qoff = 48 + 4 * T + 8 * (R + 1)
+    b = bytearray(raw); b[qoff:qoff + 4] = struct.pack("<i", 999)
+    cases.append(expect_error(_fix_trailer(b), "string idx OOB"))
+    # cropped = 2
+    coff = 48 + 4 * T + 8 * (R + 1) + 4 * 5 * R
+    b = bytearray(raw); b[coff] = 2
+    cases.append(expect_error(_fix_trailer(b), "cropped=2"))
+    # negative token id
+    b = bytearray(raw); b[48:52] = struct.pack("<i", -5)
+    cases.append(expect_error(_fix_trailer(b), "negative token"))
+    # non-contiguous question ids: swap qid_idx of row 0 and the lm row (last)
+    b = bytearray(raw)
+    b[qoff:qoff + 4], b[qoff + 4 * (R - 1):qoff + 4 * R] = b[qoff + 4 * (R - 1):qoff + 4 * R], b[qoff:qoff + 4]
+    cases.append(expect_error(_fix_trailer(b), "non-contiguous qid"))
+    # non-utf8 string byte
+    soff = 48 + 4 * T + 8 * (R + 1) + 5 * R + R + 8 * (len(ds.strings) + 1)
+    b = bytearray(raw); b[soff] = 0xFF
+    cases.append(expect_error(_fix_trailer(b), "bad utf8"))
+    assert len(cases) == 14
+
+    # corrupt cache entry -> treated as miss, atomically re-prepared (invalidation)
+    cpath.write_bytes(b"garbage-not-a-corebin")
+    s = LoadStats()
+    ds2 = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache, stats=s)
+    assert s.invalid_cache_entries == 1 and s.cache_hit is False and s.cache_writes == 1
+    assert ds2.content_digest() == ds.content_digest()
+    assert cpath.read_bytes()[:8] == D.COREBIN_MAGIC
+
+
+# ---------------------------------------------------------------------------
+# Atomic writes + concurrent readers
+# ---------------------------------------------------------------------------
+
+
+def test_atomic_write_interrupted_and_concurrent(artifact, tok, tmp_path):
+    cache = tmp_path / "cache"
+    ds = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache)
+    cpath = next(cache.iterdir())
+    digest = ds.content_digest()
+
+    # interrupted write leaves only a .part temp file; the real entry stays valid
+    part = cpath.parent / (cpath.name + ".tmp-deadbeef.part")
+    part.write_bytes(cpath.read_bytes()[:100])
+    assert read_prepared(cpath).content_digest() == digest
+    part.unlink()
+
+    # concurrent readers while a writer atomically replaces the file
+    errors = []
+    stop = threading.Event()
+
+    def reader():
+        while not stop.is_set():
+            try:
+                if read_prepared(cpath).content_digest() != digest:
+                    errors.append("digest mismatch")
+            except Exception as e:  # noqa: BLE001
+                errors.append(repr(e))
+
+    threads = [threading.Thread(target=reader) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for _ in range(20):
+        write_corebin(cpath, ds._data)  # same content, atomic replace
+    stop.set()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert read_prepared(cpath).content_digest() == digest
+    # no leftover temp files after clean writes
+    assert [p.name for p in cache.iterdir()] == [cpath.name]
+
+
+# ---------------------------------------------------------------------------
+# Collation from flat records == layout collation (C3)
+# ---------------------------------------------------------------------------
+
+
+def test_flat_collation_matches_layout(artifact, tok, tmp_path):
+    cache = tmp_path / "cache"
+    ds = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache)
+    bos = tok.get_bos_token_id()
+    rows = ds.rows()
+    n = ds.n_rows
+    for start in range(0, n, 4):  # max_rows=4 per forward
+        idx = list(range(start, min(start + 4, n)))
+        flat = ds.batch(idx, pad_token_id=bos, max_rows=4, max_tokens=1024, max_context=258)
+        planned = plan_ordinary([rows[i] for i in idx], max_rows=4, max_tokens=1024,
+                                max_context=258, pad_token_id=bos)
+        assert len(planned) == 1
+        ref = planned[0]
+        assert torch.equal(flat.input_ids, ref.input_ids)
+        assert torch.equal(flat.positions, ref.positions)
+        assert torch.equal(flat.attention_mask, ref.attention_mask)
+        assert torch.equal(flat.score_spans, ref.score_spans)
+        assert flat.width == ref.width and flat.logical_tokens == ref.logical_tokens
+        assert flat.pad_token_id == bos  # stock pads with BOS
+        for a, b in zip(flat.row_meta, ref.row_meta):
+            assert (a.question_id, a.option, a.kind, a.gold, a.task, a.cropped,
+                    a.score_start, a.score_end, a.segment) == \
+                   (b.question_id, b.option, b.kind, b.gold, b.task, b.cropped,
+                    b.score_start, b.score_end, b.segment)
+
+
+# ---------------------------------------------------------------------------
+# Crop behavior + explicit unscorable spans (stock left-crop, keep tail)
+# ---------------------------------------------------------------------------
+
+
+def test_crop_and_unscorable(tmp_path):
+    long_stem = "L" + "q" * 40 + "? "
+    rows = [
+        dict(task="mcq", question_id="mcq/big", source_index=0, type="mc",
+             prompt=long_stem, choices=[long_stem + "a", long_stem + "bb"], gold=0,
+             full="", demo_ids=[], delimiter=" "),
+        # lm whose continuation alone is longer than max_context -> unscorable
+        dict(task="lmq", question_id="lmq/big", source_index=1, type="lm",
+             prompt="ctx", choices=[], gold=-1, full="ctx " + "z" * 40,
+             demo_ids=[], delimiter=" "),
+    ]
+    art = make_artifact(tmp_path / "art", "full", None, rows,
+                        [dict(task="mcq", type="mc", dataset_uri="m.jsonl", N_t=1, n_selected=1, random_baseline=0.5),
+                         dict(task="lmq", type="lm", dataset_uri="l.jsonl", N_t=1, n_selected=1, random_baseline=0.0)])
+    tok = TinyTokenizer()
+    mc_len = len(tok_ids(long_stem + "a"))  # > 8
+    s = LoadStats()
+    ds = load_prepared(art, "full", tokenizer=tok, cache_dir=tmp_path / "cache",
+                       max_context=8, stats=s)
+    r0, r1, r2 = ds.rows()
+    # mc rows: cropped to last 8 tokens, span shifted, score_start >= 1
+    assert r0.cropped and len(r0.token_ids) == 8
+    full_ids = tok_ids(long_stem + "a")
+    assert list(r0.token_ids) == full_ids[-8:]
+    shift = mc_len - 8
+    assert r0.score_start == max(len(tok_ids(long_stem)) - shift, 1)
+    assert r0.score_end == 8
+    assert r1.option == 1 and r1.cropped
+    # lm row: continuation (40+ z's) longer than max_context -> unscorable empty span
+    assert r2.cropped and r2.score_start == r2.score_end == 1 and not r2.scorable
+    assert r2.score_start >= 1
+    # and the prepared file is rejected when read with a smaller max_context
+    cpath = next((tmp_path / "cache").iterdir())
+    with pytest.raises(DataError):
+        read_prepared(cpath, max_context=4)
+
+
+# ---------------------------------------------------------------------------
+# Cap/config compatibility validation
+# ---------------------------------------------------------------------------
+
+
+def test_cap_config_validation(artifact, tok, tmp_path):
+    cache = tmp_path / "cache"
+    load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache)  # ok
+    with pytest.raises(DataError):  # artifact is cap16, asking for full
+        load_prepared(artifact, "full", tokenizer=tok, cache_dir=cache)
+    with pytest.raises(DataError):  # cap 500 incompatible with config cap16 (stock 16)
+        load_prepared(artifact, "cap16", tokenizer=tok, cap=500, cache_dir=cache)
+    with pytest.raises(DataError):  # unknown config
+        load_prepared(artifact, "cap999", tokenizer=tok, cache_dir=cache)
+    load_prepared(artifact, "cap16", tokenizer=tok, cap=16, cache_dir=cache)  # cap matches -> ok
+
+
+# ---------------------------------------------------------------------------
+# Hub snapshot guards (monkeypatched; no network): repo_type="dataset",
+# dataset APIs only (never model_info), exact immutable revision, path reuse
+# ---------------------------------------------------------------------------
+
+
+def test_hub_snapshot_guards(artifact, monkeypatch, tmp_path):
+    import huggingface_hub
+
+    calls = {"dataset_info": 0, "model_info": 0, "snapshot": []}
+    rev = "a" * 40
+
+    def fake_dataset_info(self, repo_id, revision=None, **kw):
+        calls["dataset_info"] += 1
+        assert revision == rev
+        return huggingface_hub.DatasetInfo(id=repo_id, sha=rev)
+
+    def fake_model_info(self, repo_id, revision=None, **kw):
+        calls["model_info"] += 1
+        raise AssertionError("model_info must never be used for datasets")
+
+    def fake_snapshot_download(repo_id=None, repo_type=None, revision=None, cache_dir=None, **kw):
+        calls["snapshot"].append(dict(repo_id=repo_id, repo_type=repo_type, revision=revision))
+        return str(artifact)
+
+    monkeypatch.setattr(huggingface_hub.HfApi, "dataset_info", fake_dataset_info)
+    monkeypatch.setattr(huggingface_hub.HfApi, "model_info", fake_model_info)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot_download)
+    monkeypatch.setattr(D, "_SNAPSHOT_PATHS", {})
+
+    ref = resolve_artifact("some-owner/core-dataset", "cap16", revision=rev)
+    assert ref.repo_type == "dataset" and ref.repo_id == "some-owner/core-dataset"
+    assert calls["snapshot"][0]["repo_type"] == "dataset"
+    assert calls["snapshot"][0]["revision"] == rev
+    assert calls["model_info"] == 0 and calls["dataset_info"] == 1
+    # snapshot path reused on second resolve (no second download)
+    ref2 = resolve_artifact("some-owner/core-dataset", "cap16", revision=rev)
+    assert ref2.root == ref.root and len(calls["snapshot"]) == 1
+
+    with pytest.raises(DataError):
+        resolve_artifact("some-owner/core-dataset", "cap16", revision="main")  # not immutable
+    with pytest.raises(DataError):
+        resolve_artifact("some-owner/core-dataset", "cap16")  # revision required
+
+
+# ---------------------------------------------------------------------------
+# Rust readers: same bytes, same semantics (CLI = Rust-invoked, extension =
+# Rust-importable), strict mode never silently falls back
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="session")
+def rust_bin():
+    if RUST_BIN.is_file():
+        return RUST_BIN
+    if shutil.which("cargo"):
+        env = dict(os.environ)
+        env["CARGO_TARGET_DIR"] = str(REPO / ".tmp/codex/d2/cargo-target")
+        subprocess.run(
+            ["cargo", "build", "--release", "--offline", "--manifest-path", str(REPO / "rust/corebin/Cargo.toml")],
+            env=env, check=True, capture_output=True, timeout=900,
+        )
+        if RUST_BIN.is_file():
+            return RUST_BIN
+    pytest.skip("Rust corebin-dump binary unavailable (cargo missing or build failed)")
+
+
+@pytest.fixture(scope="session")
+def rust_module():
+    """Build (if needed) and return the dir containing importable corebin_py."""
+    if RUST_MODULE_SO.is_file():
+        return Path(RUST_MODULE_DIR)
+    if shutil.which("cargo"):
+        env = dict(os.environ)
+        env["CARGO_TARGET_DIR"] = str(REPO / ".tmp/codex/d2/cargo-target-py")
+        env["PYO3_PYTHON"] = sys.executable
+        env["RUSTFLAGS"] = ("-C link-args=-undefined -C link-args=dynamic_lookup "
+                            "-C link-args=-Wl,-platform_version,macos,14.0,14.0")
+        try:
+            subprocess.run(
+                ["cargo", "build", "--release", "--offline", "--manifest-path",
+                 str(REPO / "rust/corebin_py/Cargo.toml")],
+                env=env, check=True, capture_output=True, timeout=900,
+            )
+            dylib = REPO / ".tmp/codex/d2/cargo-target-py/release/libcorebin_py.dylib"
+            if dylib.is_file():
+                shutil.copy(dylib, RUST_MODULE_SO)
+                return Path(RUST_MODULE_DIR)
+        except subprocess.CalledProcessError:
+            pass
+    pytest.skip("corebin_py extension not built (cargo/pyo3 unavailable)")
+
+
+def test_rust_cli_reads_same_bytes(rust_bin, artifact, tok, tmp_path):
+    cache = tmp_path / "cache"
+    ds = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache)
+    cpath = next(cache.iterdir())
+    out = subprocess.run([str(rust_bin), str(cpath)], capture_output=True, text=True, check=True)
+    payload = json.loads(out.stdout)
+    assert payload["ok"] is True
+    assert payload["n_rows"] == ds.n_rows
+    assert payload["file_sha256"] == ds.file_sha256()
+    assert payload["content_digest"] == ds.content_digest()  # same semantics, not just same bytes
+    assert payload["token_ids"] == ds._data.token_ids
+    assert payload["strings"] == ds.strings
+    for i, r in enumerate(payload["rows"]):
+        row = ds.row(i)
+        assert r["question_id"] == row.question_id and r["task"] == row.task
+        assert r["option"] == row.option and r["score_start"] == row.score_start
+        assert r["score_end"] == row.score_end and r["gold"] == row.gold
+        assert bool(r["cropped"]) == row.cropped and r["len"] == row.length
+    # via the Python wrapper (Rust-invoked path incl. conversion)
+    s = LoadStats()
+    ds_r = read_prepared_via_cli(rust_bin, cpath, max_context=258,
+                                 task_types={t["task"]: t["type"] for t in TINY_TASKS}, stats=s)
+    assert s.backend == "rust-cli" and s.rust_convert_seconds > 0
+    assert ds_r.content_digest() == ds.content_digest()
+    # malformed input rejected by Rust too
+    bad = tmp_path / "bad.corebin"
+    bad.write_bytes(cpath.read_bytes()[:50])
+    proc = subprocess.run([str(rust_bin), str(bad)], capture_output=True, text=True)
+    assert proc.returncode != 0
+
+
+def test_rust_module_reads_same_bytes(rust_module, artifact, tok, tmp_path, monkeypatch):
+    monkeypatch.setenv("CORE_EVAL_RUST_MODULE_DIR", str(rust_module))
+    cache = tmp_path / "cache"
+    ds = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache)
+    cpath = next(cache.iterdir())
+    task_types = {t["task"]: t["type"] for t in TINY_TASKS}
+    s = LoadStats()
+    ds_r = read_prepared_rust(cpath, max_context=258, task_types=task_types, stats=s)
+    assert s.backend == "rust" and s.rust_convert_seconds >= 0
+    assert ds_r.content_digest() == ds.content_digest()
+    assert [list(r.token_ids) for r in ds_r.rows()] == [list(r.token_ids) for r in ds.rows()]
+    # load_prepared with backend="rust" on a warm hit uses the extension
+    s2 = LoadStats()
+    ds2 = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache, backend="rust", stats=s2)
+    assert s2.cache_hit is True and s2.backend == "rust" and s2.tokenize_calls == 0
+    assert ds2.content_digest() == ds.content_digest()
+
+
+def test_strict_rust_never_silent_fallback(artifact, tok, tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    ds = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache)
+    cpath = next(cache.iterdir())
+
+    def boom():
+        raise ImportError("no rust module here")
+
+    monkeypatch.setattr(D, "_load_rust_module", boom)
+    with pytest.raises(RustUnavailableError):
+        read_prepared_rust(cpath, strict=True)
+    with pytest.raises(RustUnavailableError):
+        load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache, backend="rust", strict=True)
+    # non-strict falls back to the Python reference and records why
+    s = LoadStats()
+    ds2 = read_prepared_rust(cpath, strict=False, stats=s)
+    assert s.backend == "python" and "unavailable" in s.fallback_reason
+    assert ds2.content_digest() == ds.content_digest()
+
+
+# ---------------------------------------------------------------------------
+# Measured warm loader + collation on actual records (numbers reported, not
+# claimed as benchmarks): python vs rust-cli vs rust-module, incl. conversion
+# ---------------------------------------------------------------------------
+
+
+def test_warm_loader_and_collation_measured(tmp_path, rust_bin, rust_module, monkeypatch):
+    monkeypatch.setenv("CORE_EVAL_RUST_MODULE_DIR", str(rust_module))
+    # slightly larger deterministic artifact: 40 mc questions x 3 options + 10 lm
+    rows = []
+    for i in range(40):
+        rows.append(dict(task="mcq", question_id=f"mcq/{i}", source_index=i, type="mc",
+                         prompt=f"Question number {i} is? ",
+                         choices=[f"Question number {i} is? alpha {i}",
+                                  f"Question number {i} is? beta {i}",
+                                  f"Question number {i} is? gamma {i}"],
+                         gold=i % 3, full="", demo_ids=[], delimiter=" "))
+    for i in range(10):
+        rows.append(dict(task="lmq", question_id=f"lmq/{i}", source_index=i, type="lm",
+                         prompt=f"context {i}", choices=[], gold=-1,
+                         full=f"context {i} continuation {i}", demo_ids=[], delimiter=" "))
+    tasks = [dict(task="mcq", type="mc", dataset_uri="m.jsonl", N_t=40, n_selected=40, random_baseline=0.33),
+             dict(task="lmq", type="lm", dataset_uri="l.jsonl", N_t=10, n_selected=10, random_baseline=0.0)]
+    art = make_artifact(tmp_path / "art", "cap500", 500, rows, tasks)
+    tok = TinyTokenizer()
+    cache = tmp_path / "cache"
+    task_types = {t["task"]: t["type"] for t in tasks}
+
+    t0 = time.perf_counter()
+    s_cold = LoadStats()
+    ds = load_prepared(art, "cap500", tokenizer=tok, cache_dir=cache, stats=s_cold)
+    t_cold = time.perf_counter() - t0
+    assert s_cold.cache_hit is False and ds.n_rows == 40 * 3 + 10
+
+    t0 = time.perf_counter()
+    s_warm = LoadStats()
+    ds_w = load_prepared(art, "cap500", tokenizer=tok, cache_dir=cache, stats=s_warm)
+    t_warm = time.perf_counter() - t0
+    assert s_warm.cache_hit and s_warm.parquet_rows_read == 0 and s_warm.tokenize_calls == 0
+
+    cpath = next(cache.iterdir())
+    t0 = time.perf_counter()
+    s_cli = LoadStats()
+    ds_cli = read_prepared_via_cli(rust_bin, cpath, max_context=258, task_types=task_types, stats=s_cli)
+    t_cli = time.perf_counter() - t0  # subprocess + JSON conversion
+
+    t0 = time.perf_counter()
+    s_mod = LoadStats()
+    ds_mod = read_prepared_rust(cpath, max_context=258, task_types=task_types, stats=s_mod)
+    t_mod = time.perf_counter() - t0  # importable module incl. Rust->Python conversion
+
+    # warm loader + collation of ALL rows from the flat records
+    t0 = time.perf_counter()
+    batches = [ds_w.batch(list(range(a, min(a + 4, ds_w.n_rows))), pad_token_id=tok.get_bos_token_id())
+               for a in range(0, ds_w.n_rows, 4)]
+    t_collate = time.perf_counter() - t0
+    assert sum(b.n_rows for b in batches) == ds_w.n_rows
+    assert ds_cli.content_digest() == ds_mod.content_digest() == ds_w.content_digest()
+
+    print("\n[timing ms] cold prepare=%.2f warm load=%.2f rust-cli(total incl subprocess+convert)=%.2f "
+          "rust-module(incl convert)=%.2f warm load+collate all rows=%.2f rows=%d"
+          % (t_cold * 1e3, t_warm * 1e3, t_cli * 1e3, t_mod * 1e3, t_collate * 1e3, ds_w.n_rows))
+    print("[stats] cold: rows=%d tok_calls=%d seqs=%d | warm: rows=%d tok_calls=%d | rust-cli convert=%.2fms rust-mod convert=%.2fms"
+          % (s_cold.parquet_rows_read, s_cold.tokenize_calls, s_cold.tokenized_sequences,
+             s_warm.parquet_rows_read, s_warm.tokenize_calls,
+             s_cli.rust_convert_seconds * 1e3, s_mod.rust_convert_seconds * 1e3))

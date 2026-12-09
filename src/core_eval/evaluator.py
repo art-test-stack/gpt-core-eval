@@ -26,6 +26,7 @@ from .strategies import (LayoutStats, TaskTimer, aggregate, centered_result,
                          discover_rank_world, evaluate_task_batched,
                          evaluate_task_reference, plan_batches_for, reduce_correct_total,
                          score_batch_selected, score_batch_single_token, shard_indices)
+from . import stratified
 
 STRATEGIES = ("reference", "batched", "selected", "single_token", "packed")
 
@@ -35,7 +36,14 @@ class CoreEvaluator:
                  max_questions=None, token_budget=None, padded_width=None,
                  max_example_len=None, clamp_crop=False, max_rows=None,
                  bundle_url=None, dataset_dir=None, dataset_config=None,
-                 backend="torch", strict=False, task_labels=None):
+                 backend="torch", strict=False, task_labels=None,
+                 sampling="stock", ranks_path=None, alpha=0.0):
+        # sampling: "stock" (default, unchanged) or "stratified" — the opt-in
+        # embedding-based stratified protocol (core_eval.stratified; ranks are
+        # generated offline by dataset/ranks.py). Stratified requires a
+        # dataset_dir on a FULL (cap=-1) config plus ranks_path; max_per_task
+        # then acts as the nested rank cap n, applied AFTER the (cap-independent)
+        # prepared-cache lookup so tokenized records are reused across caps.
         self.data_dir = os.fspath(data_dir)
         self.bundle_dir = ensure_bundle(self.data_dir,
                                         url=bundle_url or "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip")
@@ -52,6 +60,21 @@ class CoreEvaluator:
             self.dataset_revision = _ds_rev(self.dataset_dir)
         if strategy not in STRATEGIES:
             raise ValueError(f"strategy must be one of {STRATEGIES}")
+        if sampling not in ("stock", "stratified"):
+            raise ValueError("sampling must be 'stock' or 'stratified'")
+        if sampling == "stratified":
+            if not dataset_dir or not ranks_path:
+                raise ValueError("sampling='stratified' requires dataset_dir and ranks_path")
+            from .dataset import load_manifest
+            manifest = load_manifest(dataset_dir)
+            cfg = dataset_config or next(iter(manifest["configs"]))
+            cap = manifest["configs"].get(cfg, {}).get("cap")
+            if cap != -1:
+                raise ValueError(f"sampling='stratified' requires a full (cap=-1) dataset "
+                                 f"config; {cfg!r} has cap={cap}")
+        self.sampling = sampling
+        self.ranks_path = os.fspath(ranks_path) if ranks_path else None
+        self.alpha = float(alpha)
         self.strategy = strategy
         self.max_questions = max_questions
         self.token_budget = token_budget
@@ -83,6 +106,23 @@ class CoreEvaluator:
             tasks = [t for t in tasks if task_meta_of(t)["label"] in self.task_labels]
         baselines = load_random_baselines(self.bundle_dir)
 
+        # opt-in stratified protocol: load + validate the rank sidecar against
+        # the actual dataset manifest (revision, bundle hash, full config)
+        ranks = None
+        ranks_sha = None
+        if self.sampling == "stratified":
+            ranks = stratified.load_ranks(self.ranks_path, expect_dataset=self.dataset_dir,
+                                          expect_config=self.dataset_config)
+            ranks_sha = stratified.sha256_file(self.ranks_path)
+            missing = [task_meta_of(t)["label"] for t in tasks
+                       if task_meta_of(t)["label"] not in ranks.tasks]
+            if missing:
+                raise ValueError(f"rank sidecar {self.ranks_path} has no entries for "
+                                 f"tasks {missing}")
+        # stratified always prepares the FULL task once (rank cap applied after
+        # the cache lookup), so prepared records are reused across caps/rank sets
+        cap_load = -1 if ranks is not None else max_per_task
+
         prep_cold_s = 0.0
         prep_warm_s = 0.0
         task_results = {}
@@ -93,7 +133,7 @@ class CoreEvaluator:
                 timer = TaskTimer()
                 meta = task_meta_of(task)
                 label = meta["label"]
-                data, full_len = load_task_data(self.bundle_dir, meta, max_per_task)
+                data, full_len = load_task_data(self.bundle_dir, meta, cap_load)
 
                 ds_rows = None
                 if self.dataset_dir:
@@ -109,10 +149,11 @@ class CoreEvaluator:
                 fp = None
                 prepared = None
                 if self.cache is not None:
-                    fp = fingerprint(self.bundle_dir, meta, max_per_task,
+                    fp = fingerprint(self.bundle_dir, meta, cap_load,
                                      tokenizer_fp, max_seq_len, self.clamp_crop,
                                      dataset_revision=self.dataset_revision,
-                                     dataset_config=self.dataset_config)
+                                     dataset_config=self.dataset_config,
+                                     sampling="stratified" if ranks is not None else None)
                     t0 = time.perf_counter()
                     prepared = self.cache.load(fp)
                     prep_warm_s += time.perf_counter() - t0
@@ -128,6 +169,10 @@ class CoreEvaluator:
                     prep_cold_s += time.perf_counter() - t0
                     if self.cache is not None:
                         self.cache.save(fp, meta["task_type"], prepared)
+                if ranks is not None:
+                    # nested rank cap over the FULL prepared task (post-cache, so
+                    # the tokenized records above are shared across caps)
+                    prepared = stratified.select_prepared(prepared, ranks, label, max_per_task)
                 crop_rec = {"rows_cropped": 0, "spans_shifted": 0, "spans_clamped": 0}
                 for p in prepared:
                     if p.info:
@@ -187,8 +232,28 @@ class CoreEvaluator:
                     for d in details:
                         d["task"] = label
                     task_results[label]["details"] = details
+                if ranks is not None:
+                    # stratified estimate attached alongside the stock diagnostics
+                    # (which are preserved untouched); any missing prediction for
+                    # a selected question invalidates the estimate explicitly
+                    correct_by_id = {int(p.idx): float(correct[pos])
+                                     for pos, p in enumerate(prepared)}
+                    task_results[label]["stratified"] = stratified.estimate_task(
+                        correct_by_id, label, ranks,
+                        max_per_task if (max_per_task and max_per_task > 0) else None)
 
         results = aggregate(task_results)
+        if ranks is not None:
+            # C_alpha overlay on top of the stock results (diagnostics preserved)
+            results = stratified.aggregate_stratified(
+                task_results,
+                {l: task_results[l]["num_examples_total"] for l in task_results},
+                baselines, alpha=self.alpha, base=results)
+            results["core/ranks_sha256"] = ranks_sha
+            results["core/ranks_model"] = ranks.provenance.get("model")
+            results["core/ranks_seed"] = ranks.provenance.get("seed")
+        else:
+            results["core/sampling_protocol"] = "stock"
         results["core/max_per_task"] = max_per_task
         results["core/strategy"] = self.strategy
         results["core/prep_cold_s"] = prep_cold_s

@@ -31,7 +31,7 @@ from .model import HFAdapter, HFTokenizerAdapter, inference_eval_mode
 from .evaluator import CoreEvaluator, evaluate_core, measure_slice, STRATEGIES
 from .strategies import (LayoutStats, discover_rank_world, reduce_correct_total,
                          shard_indices)
-from . import dataset, hopper, scoring
+from . import dataset, hopper, scoring, stratified
 from .dataset import (CONFIGS as DATASET_CONFIGS, build_hf_dataset,
                       load_dataset_rows, stock_parity_check)
 from .kernel_loader import capability_report as kernel_capability_report
@@ -45,7 +45,7 @@ __all__ = [
     "PreparedExample", "prepare_example", "prepare_task",
     "ensure_bundle", "EVAL_BUNDLE_URL", "EVAL_BUNDLE_SHA256",
     "LayoutStats", "discover_rank_world", "shard_indices", "reduce_correct_total",
-    "hopper", "scoring", "dataset", "DATASET_CONFIGS", "build_hf_dataset",
+    "hopper", "scoring", "dataset", "stratified", "DATASET_CONFIGS", "build_hf_dataset",
     "load_dataset_rows", "stock_parity_check",
     "hopper_ready", "load_fa3_varlen", "load_fa4_masked",
     "kernel_capability_report", "__version__",

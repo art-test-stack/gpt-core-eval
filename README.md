@@ -221,3 +221,18 @@ path lives in `rust/core_eval_dataloader/` (build: `benchmarks/build_dataloader.
 `core_eval/rust_loader.py` loads it when built and `core_eval.data.PreparedCache`
 falls back to the Python `torch.load` baseline otherwise — both are benchmarked in
 `benchmarks/step2_dataloading.py`.
+
+## Stratified CORE sampling (opt-in; stock CORE unchanged)
+
+`sampling="stratified"` on `CoreEvaluator` (with `dataset_dir` on a `full` config and
+`ranks_path`) selects, per task, the first min(n, N_t) entries of a nested rank sidecar
+instead of the stock cap slice. Ranks are generated offline, once, against an existing
+rendered dataset (never re-rendered per cap): `python dataset/ranks.py --bundle ... \
+--dataset-dir ... --name default [--embeddings emb.json | --embedding-model ...]`, writing
+`<dataset-dir>/ranks/<name>.json` (stable IDs `<label>::<idx>`, rank, stratum, population
+sizes, full provenance). Method: leakage-free question/context embeddings -> seeded k-means
+(K=8, cosine) -> seeded within-stratum shuffle -> proportional interleave. Estimation uses
+full-population stratum proportions, stock baseline centering, and C_alpha task weights over
+full N_t (alpha=0 default == stock full CORE at full coverage; changing alpha needs no new
+inference); per-stratum sample/population counts and finite-population uncertainty are
+reported, and invalid/incomplete estimates are explicit. Tests: `tests/test_stratified.py`.

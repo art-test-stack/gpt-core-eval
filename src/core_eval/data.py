@@ -425,7 +425,9 @@ def common_prefix_length(prepared):
 # -----------------------------------------------------------------------------
 
 def fingerprint(bundle_dir, task_meta, cap, tokenizer_fp, max_seq_len, clamp_crop=False,
-                dataset_revision=None, dataset_config=None):
+                dataset_revision=None, dataset_config=None, sampling=None):
+    # sampling (default None) is only set by the opt-in stratified protocol so
+    # its prepared caches never mix with stock keys.
     parts = {
         "bundle": bundle_sha256(bundle_dir),
         "data_sha256": data_file_sha256(bundle_dir, task_meta),
@@ -444,6 +446,8 @@ def fingerprint(bundle_dir, task_meta, cap, tokenizer_fp, max_seq_len, clamp_cro
     if dataset_revision is not None:
         parts["dataset_revision"] = dataset_revision
         parts["dataset_config"] = dataset_config
+    if sampling is not None:
+        parts["sampling"] = sampling
     blob = json.dumps(parts, sort_keys=True, default=str).encode()
     return hashlib.sha256(blob).hexdigest()
 

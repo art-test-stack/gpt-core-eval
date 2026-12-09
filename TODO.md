@@ -128,8 +128,8 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | L1 | P1 layout contract (C2/C3) | src/core_eval/layout.py, src/core_eval/attention.py (Torch oracle only), tests/test_layout.py | merged (PR #3, squash 3cdddea) |
 | A1 | P1 model contract (C4) | src/core_eval/model.py, benchmarks/gptlab.py, tests/test_model.py | merged (PR #5, squash 8bc3216) |
 | S1 | P1 scoring contract (C6) | src/core_eval/scoring.py, tests/test_scoring.py | merged (PR #4, squash 7c8ebdb) |
-| D2 | P1 data contract (C1/C2) | src/core_eval/data.py, rust/, tests/test_data.py | in_progress (worker d2, rewrite/d2) |
-| D3 | D1, D2 | data.py + dataset compatibility/integration tests by explicit handoff | pending |
+| D2 | P1 data contract (C1/C2) | src/core_eval/data.py, rust/, tests/test_data.py | merged (PR #8, squash ca0eec3) |
+| D3 | D1, D2 | data.py + dataset compatibility/integration tests by explicit handoff | in_progress (worker d3, rewrite/d3) |
 | E1 | D3, L1, A1, S1 | evaluator.py, tests/test_evaluator.py | pending |
 | E2 | E1 | evaluator.py, tests/test_evaluator.py; other module edits only via approved ownership handoff | pending |
 | K1 | L1, K0-FA4 | FA4-specific mask implementation/isolated tests in shared attention project | in_progress (worker k1, rewrite/k1) |

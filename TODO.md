@@ -137,9 +137,9 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | K2b | K1, K2a | FA4-specific sparse execution and same tests | pending |
 | K3a | L1, K0-FA3 | Read-only FA3 design checkpoint | done (design record below; K3b awaits user approval) |
 | K3b | K3a approved | FA3-specific source and isolated tests | pending |
-| K4a | L1, K0-METAL | Metal-specific source and isolated tests in kernels/shared_prefix_attn | in_progress (worker k4a, rewrite/k4a) |
+| K4a | L1, K0-METAL | Metal-specific source and isolated tests in kernels/shared_prefix_attn | merged (PR #9, squash c8df5cb; experimental, MPS correctness verified, AOT export pending K5) |
 | K4b | K4a, applicable local kernel build | Same Metal paths; isolated parity/benchmark evidence, serialized MPS time | pending |
-| S2a | S1 | CUDA output kernel candidate operation source/tests | pending |
+| S2a | S1 | CUDA output kernel candidate operation source/tests in kernels/output_scoring | in_progress (worker s2a, rewrite/s2a) |
 | S2b | S2a | Same output kernel files; exact/streaming operations | pending |
 | K5 | P1, relevant source task | Coordinator: shared bindings/build/lock/exports/loaders, per-backend small PRs | pending |
 | I1 | E2, relevant K5 | Coordinator: attention.py/model.py/evaluator.py integration, scoped tests | pending |

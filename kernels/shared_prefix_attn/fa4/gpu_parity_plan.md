@@ -94,3 +94,27 @@ executable proof.
 - SM90 only for this arm (cc 9.x); no Blackwell/SM100 claims.
 - bf16/fp16 Q/K/V only; head dim multiple of 8, ≤ 256; fp8 rejected (SM100-only).
 - fp32/other dtypes, non-CUDA devices, missing FA4 install → explicit errors.
+
+## K2a — sparse tile metadata (CPU-verified in this branch; GPU execution is K2b)
+
+`sparse_tiles.py` builds the compact `BlockSparseTensorsTorch` metadata for the
+same single packed sequence (b=1, `cu_seqlens=None`, fixed-length path):
+`mask_block_cnt (1,1,M)` / `mask_block_idx (1,1,M,E)` int32 (partial tiles, the
+kernel applies the K1 `branch_mask_mod` per element), `full_block_cnt` /
+`full_block_idx` (fully visible tiles, run with `mask_mod=None`),
+`block_size == (tile_m, tile_n)` (SM90: `block_size[1]==tile_n`,
+`block_size[0]` a multiple of `tile_m`; tile sizes from
+`interface.py::_tile_size_fwd_sm90` with causal/local forced off by `mask_mod`),
+head dim 1 (broadcast; required for `pack_gqa`, so GQA needs no per-head
+metadata), index lists ascending so the tail KV block gets the kernel's
+`mask_seqlen` masking, `cu_total_m_blocks`/`cu_block_idx_offsets` left `None`
+(varlen-only). CPU tests prove the expanded full/partial/skipped tiles equal
+the L1 `build_visibility` / K1 `expand_visibility` exactly (no allowed pair
+skipped, no forbidden pair admitted) across adversarial layouts, windows and
+tile sizes, and that metadata is compact vs a dense mask. Cached per
+(batch, tile, window) config via `SparseMetadataCache`, not per layer.
+
+K2b (pending GPU) should call the pinned `flash_attn_func` with
+`block_sparse_tensors=meta.as_block_sparse_tensors_torch()` **plus**
+`mask_mod=branch_mask_mod` (partial tiles still need the element predicate) and
+compare mask-only vs sparse vs the L1 oracle on H100/SM90.

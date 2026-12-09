@@ -1,13 +1,21 @@
-"""Output scoring at selected predictor positions.
+"""Output scoring — exactly two mathematical operations.
 
-Single-token questions on a shared prompt: one prompt row + one head row per
-question (score_single_token_batch), modes native / candidate_exact /
-candidate_rank (rank is a proxy, not an NLL — one shared full-vocab LSE per
-question row makes exact NLL = lse - cand). Multi-token/schema positions:
-score_positions (torch: streamed-LSE reference; cuda: the actual fused NLL
-kernel in one launch). Trimmed vocab, bias, softcap and the float32 loss
-upcast are preserved; unsupported heads/dtypes are rejected. The optional CUDA
-extension (_core_eval_output_scoring) is used only when built.
+  1. Exact conditional NLL at a predictor position: lse(full trimmed vocab) -
+     candidate logit, all loss math in float32 over logits rounded to the head
+     dtype (native projection rounding). Used for multi-token/schema positions
+     (score_positions) and as the "candidate_exact"/"native" modes of
+     score_single_token_batch.
+  2. Candidate-only ranking (-candidate logit) — ONLY for single-token options
+     sharing one prompt state, where the full-vocab normalizer is identical
+     across options, so argmin(-logit) == argmin(NLL). Never used across
+     different predictor states (multi-token/schema always get exact NLL), and
+     never computes the full-vocab LSE.
+
+Head behavior (weight/bias, trimmed vocab size, softcap) comes exclusively
+from the adapter's explicit head_metadata(); nothing is guessed from
+attribute names. The optional CUDA extension (_core_eval_output_scoring)
+implements the same dtype contract (fp32 accumulation, round to the head
+dtype, softcap + loss in fp32) and is used only when built.
 """
 
 import torch
@@ -46,45 +54,52 @@ SUPPORTED_HEAD_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 def _head_parts(adapter):
-    """The native lm_head weight/bias, validated: a 2-D weight in a supported
-    float dtype. Unsupported heads (non-2D, quantized, float64, ...) are
-    rejected with a clear error instead of being scored silently wrong."""
-    lm_head = getattr(adapter.model, "lm_head", None)
-    if lm_head is None:
-        raise AttributeError("fused scoring requires model.lm_head")
-    weight = getattr(lm_head, "weight", None)
+    """Validated (weight, bias, vocab, softcap) from the adapter's EXPLICIT
+    head_metadata() — head behavior is never guessed from attribute names.
+    A 2-D weight in a supported float dtype is required; unsupported heads
+    (non-2D, quantized, float64, ...) are rejected instead of scored wrong.
+    vocab is the TRIMMED vocab size (padded head rows beyond it are excluded
+    from the LSE); None means no trimming."""
+    meta_fn = getattr(adapter, "head_metadata", None)
+    if not callable(meta_fn):
+        raise AttributeError(
+            "scoring requires the adapter to declare head_metadata() "
+            "({weight, bias, vocab_size, softcap}); refusing to guess head "
+            "behavior from attribute names")
+    meta = meta_fn()
+    weight = meta.get("weight")
     if weight is None or weight.dim() != 2:
         raise RuntimeError(f"unsupported lm_head: weight must be 2-D (V, d), got "
                            f"{None if weight is None else tuple(weight.shape)}")
     if weight.dtype not in SUPPORTED_HEAD_DTYPES:
         raise RuntimeError(f"unsupported lm_head dtype {weight.dtype}; supported: "
                            f"{[str(d) for d in SUPPORTED_HEAD_DTYPES]}")
-    bias = getattr(lm_head, "bias", None)
+    bias = meta.get("bias")
     if bias is not None and bias.dim() != 1:
         raise RuntimeError("unsupported lm_head bias (must be (V,) or None)")
-    return weight, bias
+    vocab = meta.get("vocab_size")
+    if vocab is not None:
+        vocab = int(vocab)
+        if vocab <= 0 or vocab > weight.size(0):
+            raise RuntimeError(f"head_metadata vocab_size {vocab} outside weight rows "
+                               f"{weight.size(0)}")
+    softcap = meta.get("softcap")
+    return weight, bias, vocab, (float(softcap) if softcap else None)
 
 
-def _model_vocab(adapter):
-    model = adapter.model
-    return getattr(model, "vocab_size", None) or getattr(getattr(model, "config", None),
-                                                         "vocab_size", None)
-
-
-def _model_softcap(adapter):
-    model = adapter.model
-    sc = getattr(model, "logits_softcap", None)
-    if sc is None:
-        sc = getattr(getattr(model, "config", None), "logits_softcap", None)
-    return float(sc) if sc else None
+def _round_head(x, dtype):
+    """Native projection rounding: the lm_head matmul produces logits in the
+    head dtype, and the FP32 loss math (LSE/NLL) sees the fp32 upcast of those
+    ROUNDED logits. The CUDA kernels apply the identical rounding."""
+    return x.to(dtype).float()
 
 
 def _apply_logits_extras(logits, adapter, softcap=None):
     """Preserve native trimming (logits[..., :vocab_size]) and logits softcap."""
-    vocab = _model_vocab(adapter)
+    _, _, vocab, sc = _head_parts(adapter)
     if vocab is not None and logits.size(-1) > vocab:
         logits = logits[..., :vocab]
-    sc = softcap if softcap is not None else _model_softcap(adapter)
+    sc = softcap if softcap is not None else sc
     if sc is not None and sc > 0:
         logits = sc * torch.tanh(logits / sc)
     return logits
@@ -93,41 +108,44 @@ def _apply_logits_extras(logits, adapter, softcap=None):
 def fused_candidate_logits(adapter, hidden, targets, softcap=None):
     """Candidate-target logits only: (N, d) hidden x W[targets] -> (N,).
 
-    Preserves native bias, vocab trimming and logits softcap; float32 math for
-    the dot products matches the native float32 loss upcast (stock upcasts
-    logits to float32 before the loss).
+    Preserves the trimmed-vocab target bounds, native bias, logits softcap and
+    the native projection rounding (fp32 dot+bias rounded to the head dtype)
+    before the fp32 loss upcast.
     """
-    weight, bias = _head_parts(adapter)
+    weight, bias, vocab, sc = _head_parts(adapter)
     targets = targets.to(torch.long)
-    vocab = _model_vocab(adapter)
-    if vocab is not None and targets.numel():
-        if int(targets.min()) < 0 or int(targets.max()) >= vocab:
-            raise ValueError(f"targets out of bounds for vocab {vocab}")
-    w = weight[targets].float()                       # (N, d)
-    cand = (hidden.float() * w).sum(dim=-1)           # (N,)
+    V = weight.size(0) if vocab is None else vocab
+    if targets.numel() and (int(targets.min()) < 0 or int(targets.max()) >= V):
+        raise ValueError(f"targets out of bounds for trimmed vocab {V}")
+    w = weight[targets]                                  # (N, d) head dtype
+    acc = (hidden.float() * w.float()).sum(dim=-1)       # fp32 accumulation
     if bias is not None:
-        cand = cand + bias[targets].float()
-    sc = softcap if softcap is not None else _model_softcap(adapter)
+        acc = acc + bias[targets].float()
+    cand = _round_head(acc, weight.dtype)                # native projection rounding
+    sc = softcap if softcap is not None else sc
     if sc is not None and sc > 0:
         cand = sc * torch.tanh(cand / sc)
     return cand
 
 
 def streaming_lse(adapter, hidden, chunk=4096, softcap=None):
-    """Full-vocab log-sum-exp at the scored rows only, streamed in vocab chunks
-    (never materializes (N, V)). Returns (N,) float32."""
-    weight, bias = _head_parts(adapter)
+    """Full-TRIMMED-vocab log-sum-exp at the scored rows only, streamed in
+    vocab chunks (never materializes (N, V)); padded head rows beyond the
+    trimmed vocab are excluded. Each streamed logit is rounded to the head
+    dtype (native projection rounding) before the fp32 LSE. Returns (N,)."""
+    weight, bias, vocab, sc = _head_parts(adapter)
     N, d = hidden.shape
-    V = weight.size(0)
+    V = weight.size(0) if vocab is None else vocab
     h = hidden.float()
     m = torch.full((N,), float("-inf"), device=hidden.device, dtype=torch.float32)
     l = torch.zeros(N, device=hidden.device, dtype=torch.float32)
-    sc = softcap if softcap is not None else _model_softcap(adapter)
+    sc = softcap if softcap is not None else sc
     for v0 in range(0, V, chunk):
         v1 = min(V, v0 + chunk)
-        x = h @ weight[v0:v1].float().t()            # (N, C)
+        x = h @ weight[v0:v1].float().t()                # (N, C) fp32
         if bias is not None:
             x = x + bias[v0:v1].float()
+        x = _round_head(x, weight.dtype)                 # projection rounding
         if sc is not None and sc > 0:
             x = sc * torch.tanh(x / sc)
         m_chunk = x.max(dim=-1).values
@@ -160,37 +178,37 @@ def _expand_hidden_for_targets(hidden, targets):
 
 
 def _cuda_head_args(adapter, hidden, softcap):
-    """Validate the head for the CUDA kernels: CUDA tensors on the same device,
-    matching supported dtype, 2-D weight. Returns (weight, bias_f32_or_empty,
+    """Validate the head for the CUDA kernels and enforce the mixed-dtype
+    contract: hidden and weight must be CUDA tensors on the same device with
+    the SAME supported dtype; the kernels accumulate in fp32 and round the
+    logit to that dtype (native projection rounding), exactly like the
+    PyTorch reference. The weight is TRIMMED to the metadata vocab size, so
+    padded head rows never enter the LSE. Returns (weight_trimmed, bias_f32,
     softcap_float)."""
-    weight, bias = _head_parts(adapter)
+    weight, bias, vocab, sc = _head_parts(adapter)
     if not hidden.is_cuda:
         raise RuntimeError("CUDA scoring kernels require CUDA hidden states")
     if weight.device != hidden.device:
         raise RuntimeError(f"lm_head weight on {weight.device} but hidden on {hidden.device}")
     if weight.dtype != hidden.dtype:
-        # mixed precision is handled by float32 accumulation in the kernel, but
-        # the two operands must still be a supported float dtype pair
-        if weight.dtype not in SUPPORTED_HEAD_DTYPES or hidden.dtype not in SUPPORTED_HEAD_DTYPES:
-            raise RuntimeError(f"unsupported dtype pair hidden={hidden.dtype} weight={weight.dtype}")
-    b = bias.to(torch.float32).contiguous() if bias is not None else \
-        torch.empty(0, device=hidden.device, dtype=torch.float32)
-    sc = softcap if softcap is not None else _model_softcap(adapter)
+        raise RuntimeError(
+            f"CUDA scoring contract requires hidden and lm_head weight in the same dtype, "
+            f"got hidden={hidden.dtype} weight={weight.dtype} (fp32 accumulation + rounding "
+            f"happen inside the kernel)")
+    if vocab is not None:
+        weight = weight[:vocab]
+    b = bias[:vocab].to(torch.float32).contiguous() if (bias is not None and vocab is not None) \
+        else (bias.to(torch.float32).contiguous() if bias is not None else
+              torch.empty(0, device=hidden.device, dtype=torch.float32))
+    sc = softcap if softcap is not None else sc
     return weight.contiguous(), b, float(sc or 0.0)
-
-
-def fused_candidate_logits_cuda(adapter, hidden, targets, softcap=None):
-    """CUDA kernel: candidate logits only (projection onto candidate weight rows)."""
-    weight, bias, sc = _cuda_head_args(adapter, hidden, softcap)
-    return _cuda_out.candidate_logits(
-        _expand_hidden_for_targets(hidden, targets), weight,
-        targets.to(torch.long).to(hidden.device), bias, sc)
 
 
 def fused_candidate_nll_cuda(adapter, hidden, targets, softcap=None, exact=True):
     """CUDA kernel: the actual fused candidate scorer; exact=True streams the
     full-vocab LSE in the SAME kernel launch and returns lse - cand,
-    exact=False returns -cand (ranking proxy, shared normalizer)."""
+    exact=False returns -cand (candidate-only ranking, shared normalizer —
+    only valid for single-token options sharing one prompt state)."""
     weight, bias, sc = _cuda_head_args(adapter, hidden, softcap)
     return _cuda_out.fused_candidate_nll(
         _expand_hidden_for_targets(hidden, targets), weight,
@@ -261,21 +279,18 @@ def score_single_token_batch(adapter, prompts, targets_per_q, pad_token_id, devi
     else:
         hidden = adapter.hidden_at(ids, flat)                    # (E, d), projection skipped
         if be == "cuda":
-            cand_rows = []
             for e in range(E):
                 tg = torch.as_tensor(targets_per_q[e], dtype=torch.long, device=device)
-                if mode == "candidate_exact":
-                    nll_rows.append(fused_candidate_nll_cuda(adapter, hidden[e:e + 1], tg,
-                                                             exact=True).reshape(-1))
-                else:
-                    cand_rows.append(fused_candidate_logits_cuda(adapter, hidden[e:e + 1], tg))
-            if mode == "candidate_exact":
-                be_used, kind = "cuda", "nll"
-            else:
-                nll_rows = [-c for c in cand_rows]
-                be_used, kind = "cuda", "ranking_proxy"
+                # one fused launch per question: exact streams the shared LSE
+                # in-kernel; rank never touches the full vocab
+                nll_rows.append(fused_candidate_nll_cuda(
+                    adapter, hidden[e:e + 1], tg, exact=(mode == "candidate_exact")).reshape(-1))
+            be_used = "cuda"
+            kind = "nll" if mode == "candidate_exact" else "ranking_proxy"
         else:
-            lse = streaming_lse(adapter, hidden)                 # (E,) ONE LSE per question
+            # the shared full-vocab LSE is computed ONCE for all E question rows
+            # and ONLY for exact scoring — candidate_rank never computes it
+            lse = streaming_lse(adapter, hidden) if mode == "candidate_exact" else None
             for e in range(E):
                 tg = torch.as_tensor(targets_per_q[e], dtype=torch.long, device=device)
                 cand = fused_candidate_logits(adapter, hidden[e:e + 1], tg)
@@ -302,32 +317,31 @@ def score_single_token_batch(adapter, prompts, targets_per_q, pad_token_id, devi
 # -----------------------------------------------------------------------------
 
 def score_positions(adapter, input_ids, flat_positions, targets, backend="auto",
-                    exact=True, softcap=None):
-    """NLLs at selected predictor positions of a (possibly multi-token) batch.
+                    softcap=None):
+    """Exact conditional NLLs at selected predictor positions of a (possibly
+    multi-token) batch — the ONLY operation for arbitrary predictor states;
+    candidate-only ranking is never applied across different states.
 
     input_ids: (R, W) padded rows; flat_positions: flat indices into (R*W) of
     the predictor positions; targets: the (N,) next-token ids.
 
     torch backend: hidden states at the predictor positions (projection
-    skipped via the adapter capability), candidate logits + streamed full-vocab
-    LSE (the PyTorch reference composition of the fused kernel).
-    cuda backend: the ACTUAL fused CUDA NLL kernel (one launch, LSE streamed in
-    the same kernel) — not project_logits+CE and not separate candidate/LSE
-    calls. exact=False returns the ranking proxy -cand.
+    skipped via the adapter capability), candidate logits + streamed
+    full-trimmed-vocab LSE (the PyTorch reference composition of the fused
+    kernel). cuda backend: the ACTUAL fused CUDA NLL kernel (one launch, LSE
+    streamed in the same kernel) — not project_logits+CE and not separate
+    candidate/LSE calls.
 
-    Returns (nll (N,) float32 device tensor, kind).
+    Returns (nll (N,) float32 device tensor, kind, projection_skipped).
     """
     be = _resolve_backend(backend)
     flat = flat_positions.to(torch.long)
     tg = targets.to(torch.long)
     proj_skipped = bool(getattr(adapter, "hidden_at_skips_projection", False))
+    hidden = adapter.hidden_at(input_ids, flat)                 # projection skipped
     if be == "cuda":
-        hidden = adapter.hidden_at(input_ids, flat)             # projection skipped
-        nll = fused_candidate_nll_cuda(adapter, hidden, tg, softcap=softcap, exact=exact)
-        return nll.reshape(-1).float(), ("nll" if exact else "ranking_proxy"), proj_skipped
-    hidden = adapter.hidden_at(input_ids, flat)
+        nll = fused_candidate_nll_cuda(adapter, hidden, tg, softcap=softcap, exact=True)
+        return nll.reshape(-1).float(), "nll", proj_skipped
     cand = fused_candidate_logits(adapter, hidden, tg, softcap=softcap)
-    if not exact:
-        return (-cand).float(), "ranking_proxy", proj_skipped
     lse = streaming_lse(adapter, hidden, softcap=softcap)
     return exact_nll_from(cand, lse), "nll", proj_skipped

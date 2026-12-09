@@ -301,10 +301,6 @@ def dataset_revision(out_dir):
     return load_manifest(out_dir)["revision"]
 
 
-def config_revision(out_dir, config):
-    return load_manifest(out_dir)["configs"][config]["revision"]
-
-
 def config_cap(out_dir, config):
     """The stock cap a config was built with (-1 = full), from manifest metadata."""
     return load_manifest(out_dir)["configs"][config]["cap"]
@@ -492,13 +488,6 @@ def _read_text_blob_python(path):
 # -----------------------------------------------------------------------------
 # Preparation from dataset rows (tokenizer-only step; stock-identical)
 # -----------------------------------------------------------------------------
-
-def meta_from_row(row):
-    return {"task_type": row["task_type"], "dataset_uri": row["dataset_uri"],
-            "num_fewshot": row["num_fewshot"],
-            "continuation_delimiter": row["continuation_delimiter"],
-            "label": row["task_label"]}
-
 
 def prepare_from_rows(tokenizer, rows, max_seq_len=None, clamp_crop=False, track_crop=False):
     """Tokenize rendered options and derive spans/crops exactly like the stock

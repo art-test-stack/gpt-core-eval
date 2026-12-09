@@ -15,8 +15,16 @@
 //          vocabulary normalizer (shared across options of one prompt); exact
 //          NLL streams the full-vocab LSE in the same kernel. One block per row.
 //
-// hidden: (N, D) row-major; weight: (V, D) row-major (lm_head.weight);
-// targets: (N,) int64; bias: (V,) or empty. hidden/weight: fp16/bf16/fp32.
+// hidden: (N, D) row-major; weight: (V, D) row-major (lm_head.weight, already
+// TRIMMED to the metadata vocab size by the caller);
+// targets: (N,) int64; bias: (V,) or empty. hidden/weight: fp16/bf16/fp32 and
+// MUST share one dtype (mixed-precision contract, enforced host-side).
+//
+// Dtype contract (identical in the PyTorch reference, core_eval.scoring):
+// dot products accumulate in float32, the logit (dot + bias) is ROUNDED to
+// the operand dtype — the native projection rounding of the lm_head matmul —
+// then the softcap and the LSE/NLL loss math run in float32.
+//
 // Build: python -m core_eval.kernels.build_output --install (needs nvcc and a
 // CUDA-enabled torch; arch flags from TORCH_CUDA_ARCH_LIST, sm_90a included).
 // Compilation/execution/qualification is GPU-side only; on CPU/MPS hosts the
@@ -100,6 +108,7 @@ __global__ void candidate_logits_kernel(
     float total = block_sum(acc, sdata);
     if (threadIdx.x == 0) {
         if (bias != nullptr) total += bias[t];
+        total = (float)(scalar_t)total;  // native projection rounding to the head dtype
         out[n] = apply_softcap(total, softcap);
     }
 }
@@ -123,6 +132,7 @@ __global__ void streaming_lse_kernel(
         float x = 0.f;
         for (int i = 0; i < D; i++) x += (float)h[i] * (float)w[i];
         if (bias != nullptr) x += bias[v];
+        x = (float)(scalar_t)x;  // native projection rounding to the head dtype
         x = apply_softcap(x, softcap);
         float m_new = fmaxf(m, x);
         l = l * lse_rescale(m, m_new) + (x == -INFINITY ? 0.0f : expf(x - m_new));
@@ -160,6 +170,7 @@ __global__ void fused_candidate_nll_kernel(
     float cand = block_sum(acc, sdata);
     if (threadIdx.x == 0) {
         if (bias != nullptr) cand += bias[t];
+        cand = (float)(scalar_t)cand;  // native projection rounding to the head dtype
         cand = apply_softcap(cand, softcap);
         if (!exact) out[n] = -cand;
     }
@@ -171,6 +182,7 @@ __global__ void fused_candidate_nll_kernel(
         float x = 0.f;
         for (int i = 0; i < D; i++) x += (float)h[i] * (float)w[i];
         if (bias != nullptr) x += bias[v];
+        x = (float)(scalar_t)x;  // native projection rounding to the head dtype
         x = apply_softcap(x, softcap);
         float m_new = fmaxf(m, x);
         l = l * lse_rescale(m, m_new) + (x == -INFINITY ? 0.0f : expf(x - m_new));

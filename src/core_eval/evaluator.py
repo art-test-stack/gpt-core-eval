@@ -207,10 +207,10 @@ class CoreEvaluator:
                 shard = [prepared[i] for i in shard_pos]
 
                 if self.strategy == "packed":
-                    _, details = self._evaluate_packed(
+                    details = self._evaluate_packed(
                         adapter, shard, pad_token_id, device, stats=layout_stats)
                 else:
-                    _, details = self._evaluate_rows(
+                    details = self._evaluate_rows(
                         adapter, shard, pad_token_id, device, stats=layout_stats)
 
                 correct = torch.zeros(len(prepared), dtype=torch.float32)
@@ -262,7 +262,8 @@ class CoreEvaluator:
         """Packed shared-prefix strategy through the public evaluator: plan batches
         bounded by token_budget (default: max_seq_len * max_rows when both are set,
         which bounds the packed input width on laptop runs), build the packed layout
-        per batch and score it with the configured attention backend."""
+        per batch and score it with the configured attention backend.
+        Returns the per-question details; the caller computes accuracy."""
         from . import hopper
 
         token_budget = self.token_budget
@@ -270,7 +271,6 @@ class CoreEvaluator:
             token_budget = adapter.max_seq_len * self.max_rows  # bound packed width
         batches = plan_batches_for(prepared_list, token_budget=token_budget,
                                    padded_width=self.padded_width)
-        correct = torch.zeros(len(prepared_list), dtype=torch.float32)
         details = []
         notes = []
         layer_params = None
@@ -286,16 +286,15 @@ class CoreEvaluator:
                                           backend=self.backend, strict=self.strict,
                                           layer_params=layer_params, notes=notes)
             for qi, res in zip(batch_indices, results):
-                correct[qi] = float(res["correct"])
                 details.append({"idx": prepared_list[qi].idx, **res})
-        accuracy = correct.mean().item() if len(correct) else 0.0
         self._packed_notes = notes
-        return accuracy, details
+        return details
 
     def _evaluate_rows(self, adapter, prepared_list, pad_token_id, device, stats=None):
         """One loop over planned batches for every row-based strategy.
         reference = full-projection scorer with single-question batches (stock);
-        batched/selected/single_token = their scorer under the batch plan."""
+        batched/selected/single_token = their scorer under the batch plan.
+        Returns the per-question details; the caller computes accuracy."""
         if self.strategy == "reference":
             scorer, mq = score_batch_batched, 1
         elif self.strategy == "batched":
@@ -312,7 +311,6 @@ class CoreEvaluator:
         # reference/batched always use the model's full projection
         head_kwargs = {} if scorer is score_batch_batched else {
             "score_mode": self.score_mode, "score_backend": self.score_backend}
-        correct = torch.zeros(len(prepared_list), dtype=torch.float32)
         details = []
         for batch_indices in batches:
             batch = [local[i] for i in batch_indices]
@@ -320,7 +318,5 @@ class CoreEvaluator:
                              padded_width=self.padded_width, stats=stats, max_rows=self.max_rows,
                              **head_kwargs)
             for qi, res in zip(batch_indices, results):
-                correct[qi] = float(res["correct"])
                 details.append({"idx": local[qi].idx, **res})
-        accuracy = correct.mean().item() if len(correct) else 0.0
-        return accuracy, details
+        return details

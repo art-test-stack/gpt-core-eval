@@ -162,6 +162,29 @@ def test_first_argmin_tie():
     assert first_argmin(torch.tensor([2.0, 1.0, 1.0])) == 1
 
 
+def test_common_length_and_spans():
+    toks = [[1, 2, 3, 4], [1, 2, 3, 5], [1, 2, 9, 9]]
+    assert find_common_length(toks, "left") == 2
+    assert find_common_length(toks, "right") == 0
+    assert find_common_length([[1, 2], [1, 2]], "left") == 2
+
+
+def test_batching_plan_token_budget():
+    prepared = [
+        PreparedExample("multiple_choice", [[1] * 10, [1] * 12], [1, 1], [2, 2], 0, i)
+        for i in range(6)
+    ]
+    batches = plan_batches_for(prepared, token_budget=2 * 12 + 1)  # fits one question (2 rows x 12)
+    assert all(len(b) == 1 for b in batches)
+    batches = plan_batches_for(prepared, max_questions=3)
+    assert [len(b) for b in batches] == [3, 3]
+    batches = plan_batches_for(prepared, token_budget=4 * 12, max_questions=4)
+    assert [len(b) for b in batches] == [2, 2, 2]  # 2 questions fit (4 rows x 12 = 48 <= 48)
+    # short final batch
+    batches = plan_batches_for(prepared, max_questions=4)
+    assert [len(b) for b in batches] == [4, 2]
+
+
 def test_cache_roundtrip(tmp=None):
     with tempfile.TemporaryDirectory() as d:
         cache = PreparedCache(d)
@@ -556,7 +579,8 @@ def test_prefix_prefill_batched_suffix_real():
     import sys as _sys
     _sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "benchmarks"))
     from common import ByteTokenizer
-    from core_eval.hopper import prefix_prefill_score_hf, build_layout, score_packed
+    from core_eval.hopper import build_layout, score_packed
+    from prefix_prefill import prefix_prefill_score_hf  # benchmark-only comparator
     from core_eval.strategies import score_batch_batched, LayoutStats
 
     adapter = _tiny_hf_model()

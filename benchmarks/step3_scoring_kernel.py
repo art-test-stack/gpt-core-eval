@@ -142,7 +142,7 @@ def main():
                     # the actual fused CUDA kernel: ONE launch streams the full-vocab
                     # LSE in-kernel (not project_logits+CE, not separate cand/LSE calls)
                     losses, kind, proj = scoring.score_positions(
-                        adapter, ids, flat, tgts, backend="cuda", exact=True)
+                        adapter, ids, flat, tgts, backend="cuda")
                     assert kind == "nll" and proj
                 means = []
                 i = 0

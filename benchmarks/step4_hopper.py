@@ -27,9 +27,10 @@ import torch
 from core_eval import data as bundle_mod
 from core_eval.data import PreparedExample, prepare_task
 from core_eval import hopper as hopper_mod
-from core_eval.hopper import (build_layout, hopper_capabilities, prefix_prefill_score_hf,
+from core_eval.hopper import (build_layout, hopper_capabilities,
                               score_packed, check_rope_scaling, resolve_backend,
                               classify_fallback)
+from prefix_prefill import prefix_prefill_score_hf  # benchmark-only comparator
 from gptlab_packed import score_packed_gptlab
 from core_eval.strategies import score_batch_batched
 from step2_batching import compare_details

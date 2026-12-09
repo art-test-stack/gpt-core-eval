@@ -111,6 +111,25 @@ class HFAdapter:
     def loss_from_logits(self, logits, targets):
         return self._loss_from_logits(logits, targets, "none").view(-1)
 
+    def head_metadata(self):
+        """Explicit output-head metadata for core_eval.scoring — never guessed
+        from attribute names: the native lm_head weight/bias, the TRIMMED vocab
+        size the model actually scores over (HF trims logits[..., :vocab_size];
+        the head weight may have more padded rows), and the logits softcap.
+
+        Returns {"weight": (V_pad, d) tensor, "bias": (V_pad,) | None,
+                 "vocab_size": int | None, "softcap": float | None}.
+        """
+        lm_head = getattr(self.model, "lm_head", None)
+        if lm_head is None:
+            raise AttributeError("HFAdapter.head_metadata requires hf_model.lm_head")
+        cfg = getattr(self.model, "config", None)
+        vocab = getattr(cfg, "vocab_size", None)
+        softcap = getattr(cfg, "logits_softcap", None)
+        return {"weight": lm_head.weight, "bias": getattr(lm_head, "bias", None),
+                "vocab_size": int(vocab) if vocab is not None else None,
+                "softcap": float(softcap) if softcap else None}
+
     # ------------------------------------------------------------------
     # Packed shared-prefix capabilities (used by core_eval.hopper.score_packed)
     # ------------------------------------------------------------------

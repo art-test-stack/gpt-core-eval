@@ -288,9 +288,6 @@ class PreparedExample:
     def num_options(self):
         return len(self.tokens)
 
-    def answer_lengths(self):
-        return [e - s for s, e in zip(self.starts, self.ends)]
-
     def row_lengths(self):
         return [len(t) for t in self.tokens]
 

@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 
+import pytest
 import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -14,12 +15,29 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "benchmarks"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from test_core_eval import DummyLM, ToyTokenizer, _make_bundle
+from gptlab_glue import GPTLabAdapter
 
 from core_eval.data import (PreparedCache, PreparedExample,
                             derive_tokenizer_fingerprint)
 from core_eval.strategies import (discover_rank_world, reduce_correct_total,
                                   score_batch_batched, shard_indices)
 from core_eval import scoring
+
+
+@pytest.fixture
+def bundle_dir(tmp_path):
+    """data_dir (the parent of eval_bundle) with the synthetic bundle built."""
+    _make_bundle(str(tmp_path / "eval_bundle"))
+    return str(tmp_path)
+
+
+@pytest.fixture
+def adapter():
+    """Seeded DummyLM behind the benchmarks-side GPT-Lab adapter."""
+    torch.manual_seed(0)
+    a = GPTLabAdapter(DummyLM().eval())
+    a.max_seq_len = 64
+    return a
 
 
 # -----------------------------------------------------------------------------
@@ -89,51 +107,44 @@ def _dist_eval_worker(rank, world, store, data_dir, cache_dir, out_q):
         dist.destroy_process_group()
 
 
-def test_evaluator_two_rank_matches_single_rank():
+def test_evaluator_two_rank_matches_single_rank(bundle_dir, adapter, tmp_path):
     """End-to-end 2-rank Gloo evaluation (cap=3 -> uneven shards 2/1) must give
     the same accuracy/core as a single-rank run; also exercises concurrent
     cache creation from two processes."""
     import torch.multiprocessing as mp
-    with tempfile.TemporaryDirectory() as d:
-        _make_bundle(os.path.join(d, "eval_bundle"))
-        data_dir = d
-        cache_dir = os.path.join(d, "cache")
-        # single-rank reference
-        from core_eval import CoreEvaluator
-        from gptlab_glue import GPTLabAdapter
-        torch.manual_seed(0)
-        model = DummyLM().eval()
-        adapter = GPTLabAdapter(model)
-        adapter.max_seq_len = 64
-        ev1 = CoreEvaluator(data_dir, cache_dir=os.path.join(d, "cache1"), strategy="reference",
-                            task_labels={"mc_task"})
-        r1 = ev1.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=3,
-                          tokenizer_fp="toy")
-        # two ranks, separate processes, shared cache dir (concurrent creation)
-        store = os.path.join(d, "store")
-        ctx = mp.get_context("spawn")
-        q = ctx.Queue()
-        procs = [ctx.Process(target=_dist_eval_worker,
-                             args=(r, 2, store, data_dir, cache_dir, q)) for r in range(2)]
-        for p in procs:
-            p.start()
-        got = [q.get(timeout=180) for _ in range(2)]
-        for p in procs:
-            p.join(timeout=180)
-            assert p.exitcode == 0, f"rank exited {p.exitcode}"
-        accs = {rank: acc for rank, acc, *_ in got}
-        assert len(set(accs.values())) == 1  # both ranks agree after reduction
-        assert abs(accs[0] - r1["core/accuracy"]) < 1e-12, (accs, r1["core/accuracy"])
-        cores = {rank: core for rank, _, core, *_ in got}
-        assert abs(cores[0] - r1["core/core"]) < 1e-12
-        assert all(w == 2 for *_, w, _n in [(g[0], g[1], g[2], g[3], g[4]) for g in got])
-        # num_examples is the FULL task length on every rank (not the shard size)
-        assert all(n == 3 for *_, n in [(g[4],) for g in got])
-        # the shared cache dir holds exactly one intact entry per fingerprint
-        entries = [f for f in os.listdir(cache_dir) if f.endswith(".pt")]
-        assert len(entries) == 1
-        loaded = PreparedCache(cache_dir).load(entries[0][len("prepared-"):-len(".pt")])
-        assert loaded is not None and len(loaded) == 3
+    from core_eval import CoreEvaluator
+    data_dir = bundle_dir
+    cache_dir = str(tmp_path / "cache")
+    # single-rank reference
+    ev1 = CoreEvaluator(data_dir, cache_dir=str(tmp_path / "cache1"), strategy="reference",
+                        task_labels={"mc_task"})
+    r1 = ev1.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=3,
+                      tokenizer_fp="toy")
+    # two ranks, separate processes, shared cache dir (concurrent creation)
+    store = str(tmp_path / "store")
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    procs = [ctx.Process(target=_dist_eval_worker,
+                         args=(r, 2, store, data_dir, cache_dir, q)) for r in range(2)]
+    for p in procs:
+        p.start()
+    got = [q.get(timeout=180) for _ in range(2)]
+    for p in procs:
+        p.join(timeout=180)
+        assert p.exitcode == 0, f"rank exited {p.exitcode}"
+    accs = {rank: acc for rank, acc, *_ in got}
+    assert len(set(accs.values())) == 1  # both ranks agree after reduction
+    assert abs(accs[0] - r1["core/accuracy"]) < 1e-12, (accs, r1["core/accuracy"])
+    cores = {rank: core for rank, _, core, *_ in got}
+    assert abs(cores[0] - r1["core/core"]) < 1e-12
+    assert all(w == 2 for *_, w, _n in [(g[0], g[1], g[2], g[3], g[4]) for g in got])
+    # num_examples is the FULL task length on every rank (not the shard size)
+    assert all(n == 3 for *_, n in [(g[4],) for g in got])
+    # the shared cache dir holds exactly one intact entry per fingerprint
+    entries = [f for f in os.listdir(cache_dir) if f.endswith(".pt")]
+    assert len(entries) == 1
+    loaded = PreparedCache(cache_dir).load(entries[0][len("prepared-"):-len(".pt")])
+    assert loaded is not None and len(loaded) == 3
 
 
 def test_compare_details_rejects_structural_problems():
@@ -199,37 +210,29 @@ def test_compare_details_rejects_structural_problems():
     assert require_identical_examples("x", [p0], [p0])
 
 
-def test_details_report_token_nlls_decisions_and_per_task_core():
+def test_details_report_token_nlls_decisions_and_per_task_core(bundle_dir, adapter, tmp_path):
     from core_eval import CoreEvaluator
-    from gptlab_glue import GPTLabAdapter
-    with tempfile.TemporaryDirectory() as d:
-        _make_bundle(os.path.join(d, "eval_bundle"))
-        data_dir = d
-        torch.manual_seed(0)
-        model = DummyLM().eval()
-        adapter = GPTLabAdapter(model)
-        adapter.max_seq_len = 64
-        ev = CoreEvaluator(data_dir, cache_dir=os.path.join(d, "c"), strategy="selected",
-                           task_labels={"mc_task"})
-        res = ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
-                          tokenizer_fp="toy")
-        tr = res["all_core_results"]["mc_task"]
-        assert "centered_result" in tr and "accuracy" in tr  # per-task CORE
-        assert res["core/core"] == sum(v["centered_result"] for v in
-                                       res["all_core_results"].values()) / len(res["all_core_results"])
-        det = tr["details"]
-        assert det and all("token_nlls" in x and "winner" in x and "correct" in x for x in det)
-        for x in det:
-            assert len(x["token_nlls"]) == len(x["mean_nll"])
-            for row, m in zip(x["token_nlls"], x["mean_nll"]):
-                assert len(row) >= 1 and abs(sum(row) / len(row) - m) < 1e-5
+    ev = CoreEvaluator(bundle_dir, cache_dir=str(tmp_path / "c"), strategy="selected",
+                       task_labels={"mc_task"})
+    res = ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
+                      tokenizer_fp="toy")
+    tr = res["all_core_results"]["mc_task"]
+    assert "centered_result" in tr and "accuracy" in tr  # per-task CORE
+    assert res["core/core"] == sum(v["centered_result"] for v in
+                                   res["all_core_results"].values()) / len(res["all_core_results"])
+    det = tr["details"]
+    assert det and all("token_nlls" in x and "winner" in x and "correct" in x for x in det)
+    for x in det:
+        assert len(x["token_nlls"]) == len(x["mean_nll"])
+        for row, m in zip(x["token_nlls"], x["mean_nll"]):
+            assert len(row) >= 1 and abs(sum(row) / len(row) - m) < 1e-5
 
 
 # -----------------------------------------------------------------------------
 # Area 2: cache-first, manifest metadata, fingerprints, integrity, concurrency
 # -----------------------------------------------------------------------------
 
-def test_tokenizer_fingerprint_derive_and_reject():
+def test_tokenizer_fingerprint_derive_and_reject(bundle_dir, adapter, tmp_path):
     # ToyTokenizer exposes nothing hashable -> None
     assert derive_tokenizer_fingerprint(ToyTokenizer()) is None
 
@@ -261,101 +264,81 @@ def test_tokenizer_fingerprint_derive_and_reject():
 
     # evaluator rejects an unknown fingerprint when caching
     from core_eval import CoreEvaluator
-    with tempfile.TemporaryDirectory() as d:
-        _make_bundle(os.path.join(d, "eval_bundle"))
-        data_dir = d
-        from gptlab_glue import GPTLabAdapter
-        torch.manual_seed(0)
-        adapter = GPTLabAdapter(DummyLM().eval())
-        adapter.max_seq_len = 64
-        ev = CoreEvaluator(data_dir, cache_dir=os.path.join(d, "c"), strategy="reference",
-                           task_labels={"mc_task"})
-        try:
-            ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4)
-            raise AssertionError("unknown tokenizer_fp + cache must be rejected")
-        except ValueError as e:
-            assert "unknown" in str(e)
-        # without a cache, unknown is allowed but recorded
-        ev2 = CoreEvaluator(data_dir, strategy="reference", task_labels={"mc_task"})
-        r = ev2.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
-                         tokenizer_fp="unknown")
-        assert r["core/tokenizer_fp"] == "unknown"
+    ev = CoreEvaluator(bundle_dir, cache_dir=str(tmp_path / "c"), strategy="reference",
+                       task_labels={"mc_task"})
+    try:
+        ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4)
+        raise AssertionError("unknown tokenizer_fp + cache must be rejected")
+    except ValueError as e:
+        assert "unknown" in str(e)
+    # without a cache, unknown is allowed but recorded
+    ev2 = CoreEvaluator(bundle_dir, strategy="reference", task_labels={"mc_task"})
+    r = ev2.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
+                     tokenizer_fp="unknown")
+    assert r["core/tokenizer_fp"] == "unknown"
 
 
-def test_warm_run_never_reads_raw_jsonl_or_rows():
-    """Cache-first: a warm evaluate must not open eval_data JSONL (bundle path)
-    nor the dataset blobs (dataset path); prep_cold stays 0."""
+def test_warm_run_never_reads_raw_jsonl_or_rows(bundle_dir, adapter, tmp_path):
+    """Cache-first: a warm evaluate must not open eval_data JSONL (bundle path);
+    prep_cold stays 0."""
     from core_eval import CoreEvaluator
-    from gptlab_glue import GPTLabAdapter
-    with tempfile.TemporaryDirectory() as d:
-        _make_bundle(os.path.join(d, "eval_bundle"))
-        data_dir = d
-        torch.manual_seed(0)
-        adapter = GPTLabAdapter(DummyLM().eval())
-        adapter.max_seq_len = 64
-        cache_dir = os.path.join(d, "c")
-        ev = CoreEvaluator(data_dir, cache_dir=cache_dir, strategy="reference",
-                           task_labels={"mc_task"})
-        r_cold = ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
+    cache_dir = str(tmp_path / "c")
+    ev = CoreEvaluator(bundle_dir, cache_dir=cache_dir, strategy="reference",
+                       task_labels={"mc_task"})
+    r_cold = ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
+                         tokenizer_fp="toy")
+    assert r_cold["core/prep_cold_s"] > 0
+    # now make the raw JSONL unreadable; the warm run must still succeed
+    jsonl = os.path.join(bundle_dir, "eval_bundle", "eval_data", "t", "mc.jsonl")
+    os.rename(jsonl, jsonl + ".hidden")
+    opened = []
+    real_open = open
+
+    def spy_open(file, *a, **k):
+        if "eval_data" in str(file):
+            opened.append(str(file))
+        return real_open(file, *a, **k)
+
+    import builtins
+    builtins.open = spy_open
+    try:
+        r_warm = ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
                              tokenizer_fp="toy")
-        assert r_cold["core/prep_cold_s"] > 0
-        # now make the raw JSONL unreadable; the warm run must still succeed
-        jsonl = os.path.join(d, "eval_bundle", "eval_data", "t", "mc.jsonl")
-        os.rename(jsonl, jsonl + ".hidden")
-        opened = []
-        real_open = open
-
-        def spy_open(file, *a, **k):
-            if "eval_data" in str(file):
-                opened.append(str(file))
-            return real_open(file, *a, **k)
-
-        import builtins
-        builtins.open = spy_open
-        try:
-            r_warm = ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
-                                 tokenizer_fp="toy")
-        finally:
-            builtins.open = real_open
-        assert opened == [], opened  # no raw JSONL opened on the warm path
-        assert r_warm["core/prep_cold_s"] == 0.0 and r_warm["core/prep_warm_s"] > 0
-        assert r_warm["core/accuracy"] == r_cold["core/accuracy"]
-        os.rename(jsonl + ".hidden", jsonl)
+    finally:
+        builtins.open = real_open
+    assert opened == [], opened  # no raw JSONL opened on the warm path
+    assert r_warm["core/prep_cold_s"] == 0.0 and r_warm["core/prep_warm_s"] > 0
+    assert r_warm["core/accuracy"] == r_cold["core/accuracy"]
+    os.rename(jsonl + ".hidden", jsonl)
 
 
-def test_dataset_path_warm_run_needs_no_bundle_and_checks_cap():
+def test_dataset_path_warm_run_needs_no_bundle_and_checks_cap(bundle_dir, adapter, tmp_path):
     import core_eval.dataset as DS
     from core_eval import CoreEvaluator
-    from gptlab_glue import GPTLabAdapter
-    with tempfile.TemporaryDirectory() as d:
-        bundle = _make_bundle(os.path.join(d, "eval_bundle"))
-        ds_dir = os.path.join(d, "ds")
-        DS.build_hf_dataset(bundle, ds_dir, configs={"cap4": 4})
-        torch.manual_seed(0)
-        adapter = GPTLabAdapter(DummyLM().eval())
-        adapter.max_seq_len = 64
-        ev = CoreEvaluator(d, cache_dir=os.path.join(d, "c"), strategy="reference",
-                           dataset_dir=ds_dir, dataset_config="cap4",
-                           task_labels={"mc_task"})
-        r1 = ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
-                         tokenizer_fp="toy")
-        assert r1["core/prep_cold_s"] > 0
-        assert r1["core/dataset"]["revision"] == DS.dataset_revision(ds_dir)
-        # warm run: no bundle at all (point data_dir at an empty dir's parent is
-        # not possible since bundle is under d; instead remove the bundle)
-        import shutil
-        shutil.rmtree(os.path.join(d, "eval_bundle"))
-        r2 = ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
-                         tokenizer_fp="toy")
-        assert r2["core/prep_cold_s"] == 0.0 and r2["core/prep_warm_s"] > 0
-        assert r2["core/accuracy"] == r1["core/accuracy"]
-        # cap mismatch between config and max_per_task is rejected
-        try:
-            ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=3,
-                        tokenizer_fp="toy")
-            raise AssertionError("cap mismatch must be rejected")
-        except ValueError as e:
-            assert "cap" in str(e)
+    bundle = os.path.join(bundle_dir, "eval_bundle")
+    ds_dir = str(tmp_path / "ds")
+    DS.build_hf_dataset(bundle, ds_dir, configs={"cap4": 4})
+    ev = CoreEvaluator(bundle_dir, cache_dir=str(tmp_path / "c"), strategy="reference",
+                       dataset_dir=ds_dir, dataset_config="cap4",
+                       task_labels={"mc_task"})
+    r1 = ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
+                     tokenizer_fp="toy")
+    assert r1["core/prep_cold_s"] > 0
+    assert r1["core/dataset"]["revision"] == DS.dataset_revision(ds_dir)
+    # warm run: no bundle at all (remove it; the dataset path needs only the manifest)
+    import shutil
+    shutil.rmtree(bundle)
+    r2 = ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
+                     tokenizer_fp="toy")
+    assert r2["core/prep_cold_s"] == 0.0 and r2["core/prep_warm_s"] > 0
+    assert r2["core/accuracy"] == r1["core/accuracy"]
+    # cap mismatch between config and max_per_task is rejected
+    try:
+        ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=3,
+                    tokenizer_fp="toy")
+        raise AssertionError("cap mismatch must be rejected")
+    except ValueError as e:
+        assert "cap" in str(e)
 
 
 def test_manifest_metadata_and_integrity():
@@ -537,8 +520,8 @@ def test_single_token_batch_one_head_row_per_question():
 
 
 def test_score_positions_multi_token_matches_forward_selected():
-    """Multi-token/schema positions: the fused (streamed-LSE) path matches the
-    native selected CE; ranking proxy flips nothing here but is labelled."""
+    """Multi-token/schema positions: score_positions computes EXACT conditional
+    NLL only (no ranking-proxy mode) and matches the native selected CE."""
     from gptlab_glue import GPTLabAdapter
     torch.manual_seed(1)
     model = DummyLM().eval()
@@ -551,16 +534,13 @@ def test_score_positions_multi_token_matches_forward_selected():
     flat = torch.tensor([r * width + c for r in range(2)
                          for c in range(starts[r] - 1, ends[r] - 1)])
     tgts = ids.view(-1)[flat + 1].contiguous()
+    import inspect as _inspect
+    assert "exact" not in _inspect.signature(scoring.score_positions).parameters
     with torch.inference_mode():
         ref_losses, _ = adapter.forward_selected(ids, flat)
-        nll, kind, proj = scoring.score_positions(adapter, ids, flat, tgts, backend="torch",
-                                                  exact=True)
-        nll_rank, kind_r, _ = scoring.score_positions(adapter, ids, flat, tgts, backend="torch",
-                                                       exact=False)
-    assert kind == "nll" and kind_r == "ranking_proxy" and proj is True
+        nll, kind, proj = scoring.score_positions(adapter, ids, flat, tgts, backend="torch")
+    assert kind == "nll" and proj is True
     assert torch.allclose(nll, ref_losses, atol=1e-5), (nll, ref_losses)
-    assert torch.allclose(nll_rank, -scoring.fused_candidate_logits(
-        adapter, adapter.hidden_at(ids, flat), tgts), atol=1e-5)
 
 
 def test_scoring_head_validation_and_extras():
@@ -621,44 +601,23 @@ def test_scoring_head_validation_and_extras():
     model.vocab_size = 64
 
 
-def test_strict_cuda_backend_rejected_without_kernel():
-    from gptlab_glue import GPTLabAdapter
-    torch.manual_seed(0)
-    adapter = GPTLabAdapter(DummyLM().eval())
-    if not torch.cuda.is_available():
-        assert scoring.cuda_output_kernel_available() is False
-        try:
-            scoring.score_positions(adapter, torch.randint(2, 100, (1, 6)),
-                                    torch.tensor([0]), torch.tensor([5]), backend="cuda")
-            raise AssertionError("strict cuda must raise without the kernel")
-        except RuntimeError as e:
-            assert "not built" in str(e)
-
-
-def test_evaluator_score_modes_integrated():
+def test_evaluator_score_modes_integrated(bundle_dir, adapter, tmp_path):
     """CoreEvaluator integrates the scoring modes (not just step3)."""
     from core_eval import CoreEvaluator
-    from gptlab_glue import GPTLabAdapter
-    with tempfile.TemporaryDirectory() as d:
-        _make_bundle(os.path.join(d, "eval_bundle"))
-        data_dir = d
-        torch.manual_seed(0)
-        adapter = GPTLabAdapter(DummyLM().eval())
-        adapter.max_seq_len = 64
-        base = None
-        for strategy, mode in (("reference", "native"), ("selected", "native"),
-                               ("selected", "candidate_exact"),
-                               ("single_token", "native"),
-                               ("single_token", "candidate_exact")):
-            ev = CoreEvaluator(data_dir, cache_dir=os.path.join(d, "c"), strategy=strategy,
-                               score_mode=mode, task_labels={"mc_task"})
-            r = ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
-                            tokenizer_fp="toy")
-            assert r["core/score_mode"] == mode
-            if base is None:
-                base = r
-            assert abs(r["core/accuracy"] - base["core/accuracy"]) < 1e-9, (strategy, mode)
-            assert abs(r["core/core"] - base["core/core"]) < 1e-9
+    base = None
+    for strategy, mode in (("reference", "native"), ("selected", "native"),
+                           ("selected", "candidate_exact"), ("selected", "candidate_rank"),
+                           ("single_token", "native"), ("single_token", "candidate_exact"),
+                           ("single_token", "candidate_rank")):
+        ev = CoreEvaluator(bundle_dir, cache_dir=str(tmp_path / "c"), strategy=strategy,
+                           score_mode=mode, task_labels={"mc_task"})
+        r = ev.evaluate(adapter, ToyTokenizer(), torch.device("cpu"), max_per_task=4,
+                        tokenizer_fp="toy")
+        assert r["core/score_mode"] == mode
+        if base is None:
+            base = r
+        assert abs(r["core/accuracy"] - base["core/accuracy"]) < 1e-9, (strategy, mode)
+        assert abs(r["core/core"] - base["core/core"]) < 1e-9
 
 
 # -----------------------------------------------------------------------------
@@ -759,8 +718,4 @@ def test_rope_scaling_rejected_when_dynamic():
 
 
 if __name__ == "__main__":
-    fns = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
-    for n, f in fns:
-        f()
-        print("ok", n)
-    print("all review-fix tests passed")
+    raise SystemExit(pytest.main([__file__, "-q"]))

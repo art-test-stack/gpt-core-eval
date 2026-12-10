@@ -724,6 +724,26 @@ def test_shard_validation(big_prepared, model, tok):
         shard_question_ids(["a"], rank_id=-1, world_size=1)
 
 
+@pytest.mark.parametrize("other_alpha", [None, 1.0])
+def test_strict_combine_rejects_mixed_weighting(big_prepared, model, tok, other_alpha):
+    ranks = [evaluate(model, tok, big_prepared, device="cpu", rank_id=r, world_size=2, alpha=alpha)
+             for r, alpha in enumerate((0.0, other_alpha))]
+    for ordered in (ranks, ranks[::-1]):
+        with pytest.raises(EvaluatorError, match="weight"):
+            combine_results(ordered)
+
+
+def test_weighted_combine_accepts_empty_first_rank(prepared, model, tok):
+    ranks = [evaluate(model, tok, prepared, device="cpu", rank_id=r, world_size=5, alpha=0.5)
+             for r in range(5)]
+    assert ranks[-1].per_task == {} and ranks[-1].weighted["alpha"] == 0.5
+    result = combine_results(ranks[::-1])
+    full = evaluate(model, tok, prepared, device="cpu", alpha=0.5)
+    assert result.core == full.core
+    assert result.weighted["C_alpha"] == pytest.approx(full.weighted["C_alpha"])
+    assert result.weighted["weights"] == pytest.approx(full.weighted["weights"])
+
+
 def test_strict_combine_requires_complete_consistent_ranks(big_prepared, model, tok):
     import dataclasses
 
@@ -2425,19 +2445,21 @@ def test_combine_results_merges_scoring_backend_evidence(big_prepared, model, to
         combine_results([ranks[0], fake])
 
 
-def test_r2_task_membership_matches_prepared_population(strat_artifact, tok, model):
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("case", ["cross_task", "missing_id"])
+def test_r2_task_membership_matches_prepared_population(strat_artifact, tok, model, strict, case):
     rows = [dict(row) for row in STRAT_RANK_ROWS]
     mc = next(row for row in rows if row["question_id"] == "mcq/0")
-    schema = next(row for row in rows if row["question_id"] == "schemaq/0")
-    mc["question_id"], schema["question_id"] = schema["question_id"], mc["question_id"]
-    make_rank_sidecar(strat_artifact, "swapped", rows,
+    if case == "cross_task":
+        schema = next(row for row in rows if row["question_id"] == "schemaq/0")
+        mc["question_id"], schema["question_id"] = schema["question_id"], mc["question_id"]
+    else:
+        mc["question_id"] = "mcq/missing"
+    make_rank_sidecar(strat_artifact, "invalid", rows,
                       manifest=D.load_manifest(strat_artifact, "full"))
     with pytest.raises(EvaluatorError, match="task/question.*coverage"):
         evaluate(model, tok, (strat_artifact, "full"), device="cpu",
-                 ranks="swapped", stratified_cap=4, strict=True)
-    result = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
-                      ranks="swapped", stratified_cap=4, strict=False)
-    assert any("task/question" in warning for warning in result.warnings)
+                 ranks="invalid", stratified_cap=4, strict=strict)
 
 
 # Stratum tuples contain population, selected count, evaluated count, and correct count.

@@ -1303,7 +1303,6 @@ def evaluate(
             "tasks": ds.task_table,
         }
         sidecar = D.load_rank_sidecar(rank_path, manifest=manifest_view, config="full")
-        sel = sidecar.select(stratified_cap)
         rank_pairs = {(task, q) for task, qmap in sidecar.by_task.items() for q in qmap}
         data_pairs = set(zip(ds.tasks, ds.question_ids))
         if data_pairs != rank_pairs:
@@ -1314,9 +1313,8 @@ def evaluate(
                 f"{len(miss)} rank pairs missing from data (e.g. {miss[:3]}), "
                 f"{len(extra)} data pairs not in ranks (e.g. {extra[:3]})"
             )
-            if strict:
-                raise EvaluatorError(msg)
-            warnings.append(msg)
+            raise EvaluatorError(msg)
+        sel = sidecar.select(stratified_cap)
         task_order = [str(t["task"]) for t in ds.task_table] or sorted(sidecar.by_task)
         selected_order = [q for t in task_order for q in sel.get(t, [])]
         stratified_proto = {
@@ -1610,6 +1608,11 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
         raise EvaluatorError("combine_results needs at least one EvalResult")
     base = results[0]
     for r in results:
+        if strict:
+            if (r.weighted is None) != (base.weighted is None):
+                raise EvaluatorError("cannot combine results with differing weighting presence")
+            if r.weighted is not None and r.weighted["alpha"] != base.weighted["alpha"]:
+                raise EvaluatorError("cannot combine results with differing weighting alpha")
         for f in ("config", "strategy", "attention_backend", "scoring", "scoring_backend", "world_size", "selection"):
             if getattr(r, f) != getattr(base, f):
                 raise EvaluatorError(

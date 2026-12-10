@@ -149,7 +149,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | Q-METAL | I1 Metal, B1 applicable arms | Local qualification only; no source edits during timing | pending |
 | Q-H100 | Relevant I1/I2, B1 arms; authorization for execution only | Prepared qualification commands; execute only when authorized | pending |
 | R1 | D1 | Separate worktree: dataset/rank.py, tests/test_rank.py | merged (PR #7, squash 9d27117) |
-| R2 | R1, E2, D3 (all merged) | data.py/evaluator.py, tests/test_evaluator.py by exclusive handoff | in_progress (worker r2, rewrite/r2) |
+| R2 | R1, E2, D3 (all merged) | data.py/evaluator.py, tests/test_evaluator.py by exclusive handoff | merged (PR #21, squash 01f3eba) |
 | R3 | R2, B1 and suitable checkpoints | benchmarks/run.py by exclusive handoff or analysis using existing outputs | pending |
 
 Dependencies mean reviewed merged code, except read-only/design tasks. K0 is the group of the three read-only inspections. K2 is K2a+K2b, K3 is K3a+K3b, K4 is K4a+K4b, S2 is S2a+S2b. K5/I1/I2/B1 are incremental: do not wait for all hardware backends. K5 can establish approved shared project configuration before backend implementation if needed to compile locally; serialize common file ownership. A proven upstream limitation may block one backend without blocking others. Q-H100 is not a dependency of any unrelated source task. R2 must not edit runtime files concurrently with E2/I1/I2; R1 can proceed in parallel with them. B1 only adds applicable arms, not another runner. A task family shares its test module; if separate isolated test paths are necessary, coordinator approves those in the handoff.

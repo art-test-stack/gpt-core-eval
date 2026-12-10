@@ -694,7 +694,7 @@ def _run_batches(
         # builds its op once per batch here — its op factory validates and
         # transfers the compact segments/positions to the device exactly once
         # per batch and reuses them for every layer of this forward.
-        if attn_backend.name == "metal":
+        if attn_backend.name in ("metal", "fa4-mask", "fa4-sparse"):
             if packed:
                 op = attn_backend.op_for_batch(
                     segments=batch.segments, positions=batch.positions.reshape(-1),
@@ -1147,13 +1147,15 @@ def evaluate(
     """
     if strategy not in ("ordinary", "packed"):
         raise EvaluatorError(f"strategy must be 'ordinary' or 'packed', got {strategy!r}")
-    if attention_backend not in ("torch", "native", "metal"):
+    if attention_backend not in ("torch", "native", "metal", "fa4-mask", "fa4-sparse"):
         raise EvaluatorError(
-            f"attention_backend must be 'torch', 'native' or 'metal', got {attention_backend!r}"
+            "attention_backend must be 'torch', 'native', 'metal', 'fa4-mask' or "
+            f"'fa4-sparse', got {attention_backend!r}"
         )
     if strategy == "packed" and attention_backend == "native":
         raise EvaluatorError(
-            "strategy='packed' requires attention_backend='torch' or 'metal': the model's "
+            "strategy='packed' requires a C5 segments-aware attention_backend "
+            "('torch', 'metal', 'fa4-mask', 'fa4-sparse'): the model's "
             "native attention call cannot express branch isolation over a contiguous packed "
             "buffer (sibling branches would leak into each other); only a C5 "
             "segments-aware op is correct for packed batches"

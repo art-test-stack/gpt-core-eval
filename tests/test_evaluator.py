@@ -454,15 +454,11 @@ def test_limits_rejected_never_silent(prepared, model, tok):
 
 def test_fa4_backend_names_route_through_the_attention_dispatch(prepared, model, tok):
     """I1 follow-up: the B1 runner arms packed-fa4-mask / packed-fa4-sparse use
-    attention_backend="fa4-mask" / "fa4-sparse".  The dispatch evaluate()
-    delegates to (get_attention_backend) now ACCEPTS the names and is strict on
-    this CPU host: UnsupportedBackendError with the ORIGINAL device error
-    chained — exactly like the metal arm off-MPS (no silent fallback, never
-    faked).  On this base the evaluator's own name allow-list (evaluator.py,
-    outside this task's owned paths) still lists {torch, native, metal}, so
-    evaluate() itself rejects the fa4 names there with EvaluatorError before
-    reaching the dispatch — recorded unsupported until the evaluator-owned
-    allow-list admits them; the dispatch-level behavior is pinned here."""
+    attention_backend="fa4-mask" / "fa4-sparse".  The evaluator allow-list and
+    the dispatch (get_attention_backend) both ACCEPT the names now and are
+    strict on this CPU host: UnsupportedBackendError with the ORIGINAL device
+    error chained — exactly like the metal arm off-MPS (no silent fallback,
+    never faked)."""
     # the dispatch evaluate() delegates to: names accepted, strict + chained on CPU
     for name in ("fa4-mask", "fa4-sparse"):
         with pytest.raises(UnsupportedBackendError, match="CUDA SM90") as ei:
@@ -472,13 +468,11 @@ def test_fa4_backend_names_route_through_the_attention_dispatch(prepared, model,
     # metal arm on the same CPU host, for comparison: also strict UnsupportedBackendError
     with pytest.raises(UnsupportedBackendError, match="MPS"):
         get_attention_backend("metal", device=torch.device("cpu"))
-    # through the public evaluate() on this base: evaluator-owned allow-list
-    # still rejects the fa4 names (EvaluatorError is a ValueError) — unsupported,
-    # never faked; the metal arm passes the allow-list and fails strict at the
-    # dispatch instead
-    with pytest.raises(EvaluatorError, match="attention_backend"):
+    # through the public evaluate(): allow-list admits the fa4 names; strict
+    # failure happens at the dispatch (original error chained), same as metal
+    with pytest.raises(UnsupportedBackendError, match="CUDA SM90"):
         evaluate(model, tok, prepared, device="cpu", attention_backend="fa4-mask")
-    with pytest.raises(EvaluatorError, match="attention_backend"):
+    with pytest.raises(UnsupportedBackendError, match="CUDA SM90"):
         evaluate(model, tok, prepared, device="cpu", strategy="packed", attention_backend="fa4-sparse")
     with pytest.raises(UnsupportedBackendError, match="MPS"):
         evaluate(model, tok, prepared, device="cpu", attention_backend="metal")

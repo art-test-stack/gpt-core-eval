@@ -23,6 +23,8 @@ from typing import Callable, Optional, Protocol, Sequence
 
 import torch
 
+from .layout import _default_positions, _default_segments
+
 
 class UnsupportedModelError(ValueError):
     """Raised before any forward when the wrapped model uses unsupported semantics."""
@@ -145,15 +147,6 @@ class ModelBackend(Protocol):
         ...
 
     def restore_attention(self, model, handle) -> None: ...
-
-
-def _default_segments(B: int, T: int, device) -> torch.Tensor:
-    # Ordinary batch: each row is an isolated segment with no shared prefix.
-    return torch.tensor([[i * T, (i + 1) * T, 0] for i in range(B)], dtype=torch.int32, device=device)
-
-
-def _default_positions(B: int, T: int, device) -> torch.Tensor:
-    return torch.arange(T, dtype=torch.int64, device=device).repeat(B)
 
 
 class ModelAdapter:

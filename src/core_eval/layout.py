@@ -26,6 +26,15 @@ MAX_LOGICAL_CONTEXT = 258
 KINDS = ("mc", "schema", "lm")
 
 
+def _default_segments(B: int, T: int, device=None) -> torch.Tensor:
+    """Ordinary rows are isolated segments with no shared prefix."""
+    return torch.tensor([[i * T, (i + 1) * T, 0] for i in range(B)], dtype=torch.int32, device=device)
+
+
+def _default_positions(B: int, T: int, device=None) -> torch.Tensor:
+    return torch.arange(T, dtype=torch.int64, device=device).repeat(B)
+
+
 class LayoutError(ValueError):
     """Rows or limits violate the layout contract."""
 

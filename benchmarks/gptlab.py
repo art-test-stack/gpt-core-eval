@@ -145,6 +145,9 @@ class GPTLabBackend:
 
     # -- trunk / head / loss ------------------------------------------- #
 
+    def compute_dtype(self, model) -> torch.dtype:
+        return model.pe_cache.dtype
+
     @staticmethod
     def _rope_cache(model, positions: Optional[torch.Tensor], T: int) -> torch.Tensor:
         pe = model.pe_cache

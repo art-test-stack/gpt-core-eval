@@ -638,9 +638,11 @@ def test_hf_rejects_registry_bypass_before_returning_packed_states(monkeypatch, 
 
 def test_gptlab_autocast_bf16_dtype_parity():
     adapter, model = make_gptlab_adapter()
+    assert adapter.compute_dtype == torch.float32
     ids = _ids(2, 6, adapter.vocab_size)
     select = _select(2, 6, [1, 4])
     with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert adapter.compute_dtype == torch.bfloat16
         ref = model(ids, labels=ids)  # labels path keeps autocast compute dtype
         assert ref.logits.dtype == torch.bfloat16
         out = adapter.forward_selected(ids, select=select)
@@ -659,9 +661,11 @@ def test_gptlab_autocast_bf16_dtype_parity():
 
 def test_hf_autocast_bf16_dtype_parity():
     adapter, model = make_hf_adapter()
+    assert adapter.compute_dtype == torch.float32
     ids = _ids(2, 6, adapter.vocab_size)
     select = _select(2, 6, [2, 5])
     with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert adapter.compute_dtype == torch.bfloat16
         ref = model(input_ids=ids)
         assert ref.logits.dtype == torch.bfloat16
         out = adapter.forward_selected(ids, select=select)

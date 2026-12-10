@@ -248,6 +248,55 @@ def stock_reference(model, tok, ds):
 
 
 @pytest.mark.parametrize("strategy", ["ordinary", "packed"])
+def test_gptlab_bf16_native_tie_uses_activation_precision(tmp_path, tok, monkeypatch, strategy):
+    from test_model import make_gptlab_model
+
+    model, _ = make_gptlab_model(n_kv_heads=1, softcap=12.0)
+    model._enforce_precision(torch.bfloat16)
+    prompt = "Q0? "
+    targets = [tok._id("-"), tok._id("X")]
+    ids = torch.tensor([tok_ids(prompt)])
+    hidden = []
+    hook = model.lm_head.register_forward_pre_hook(lambda module, args: hidden.append(args[0].detach()))
+    with torch.no_grad():
+        model(ids)
+    hook.remove()
+    state = hidden[0][0, -1]
+    coord = int(state.abs().argmax())
+    sign = float(state[coord].sign())
+    with torch.no_grad():
+        model.lm_head.weight[targets, :] = 0
+        model.lm_head.weight[targets[0], coord] = sign
+        model.lm_head.weight[targets[1], coord] = 1.003 * sign
+        native_logits = model(ids).logits[0, -1]
+    assert next(model.parameters()).dtype == model.lm_head.weight.dtype == torch.float32
+    assert state.dtype == torch.bfloat16
+    assert native_logits[targets[0]] == native_logits[targets[1]]
+    rows = [dict(task="mcq", question_id="mcq/0", source_index=0, type="mc", prompt=prompt,
+                 choices=[prompt + "-", prompt + "X"], gold=0, full="", demo_ids=[], delimiter=" ")]
+    tasks = [dict(task="mcq", type="mc", dataset_uri="mcq.jsonl", N_t=1,
+                  n_selected=1, random_baseline=0.5)]
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
+    dtypes = []
+    native_backend = evaluator_mod.get_attention_backend
+
+    def recording_backend(*args, **kwargs):
+        dtypes.append(kwargs["dtype"])
+        return native_backend(*args, **kwargs)
+
+    monkeypatch.setattr(evaluator_mod, "get_attention_backend", recording_backend)
+    result = evaluate(gptlab_glue.gptlab_adapter(model, tok), None, ds, device="cpu",
+                      strategy=strategy, attention_backend="torch", audit=True)
+    record = result.audit[0]
+    assert record.winner == 0 and record.correct
+    assert record.option_scores[0] == record.option_scores[1]
+    assert dtypes == [torch.bfloat16]
+    expected_nlls = torch.logsumexp(native_logits.float(), dim=-1) - native_logits[targets].float()
+    assert record.option_scores == pytest.approx(expected_nlls.tolist(), abs=1e-5)
+
+
+@pytest.mark.parametrize("strategy", ["ordinary", "packed"])
 def test_source_preparation_respects_model_capacity(tmp_path, tok, strategy):
     model = make_model(max_pos=3)
     rows = [

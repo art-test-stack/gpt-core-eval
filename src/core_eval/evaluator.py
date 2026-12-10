@@ -1324,7 +1324,7 @@ def evaluate(
     packed_width = ctx if strategy == "packed" else 0
 
     bos = D.get_bos_token_id(tokenizer)
-    compute_dtype = next(adapter.model.parameters()).dtype
+    compute_dtype = adapter.compute_dtype
 
     # -- I1: resolve the attention backend ONCE per evaluate() call ---------- #
     # "torch" -> L1 oracle op, "native" -> no override, "metal" -> the K4a

@@ -150,6 +150,10 @@ class ModelBackend(Protocol):
 
     def capabilities(self, model) -> Capabilities: ...
 
+    def compute_dtype(self, model) -> torch.dtype:
+        """Native trunk/projection dtype outside autocast."""
+        ...
+
     def trunk(self, model, input_ids: torch.Tensor, positions: Optional[torch.Tensor]) -> torch.Tensor:
         """One native trunk forward -> (B, T, D) hidden states; never calls the LM head."""
         ...
@@ -199,6 +203,13 @@ class ModelAdapter:
     @property
     def device(self) -> torch.device:
         return next(self.model.parameters()).device
+
+    @property
+    def compute_dtype(self) -> torch.dtype:
+        device_type = self.device.type
+        if torch.is_autocast_enabled(device_type):
+            return torch.get_autocast_dtype(device_type)
+        return self.backend.compute_dtype(self.model)
 
     @property
     def vocab_size(self) -> int:
@@ -466,6 +477,9 @@ class HFBackend:
         )
 
     # -- trunk / head / loss ------------------------------------------- #
+
+    def compute_dtype(self, model) -> torch.dtype:
+        return model.lm_head.weight.dtype
 
     def trunk(self, model, input_ids: torch.Tensor, positions: Optional[torch.Tensor]) -> torch.Tensor:
         kwargs = dict(input_ids=input_ids, attention_mask=None, use_cache=False)

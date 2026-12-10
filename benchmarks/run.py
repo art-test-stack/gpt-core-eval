@@ -1095,6 +1095,12 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
             failures.append(f"arm {name}: duplicate question IDs in audit: {dup[:5]}")
         evaluated = set(ids)
         skipped = {s["question_id"] for s in res.skipped}
+        if not evaluated:
+            failures.append(f"arm {name}: no evaluated questions")
+        elif not math.isfinite(res.core) or any(
+            not math.isfinite(task.c_t) for task in res.per_task.values() if task.n_evaluated
+        ):
+            failures.append(f"arm {name}: nonfinite aggregate CORE")
         unexpected = sorted((evaluated | skipped) - set(qids))
         overlap = sorted(evaluated & skipped)
         if unexpected or overlap:
@@ -1261,6 +1267,8 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
     if len(args.arms) > 1 and len(results) != len(args.arms):
         failures.append("comparison incomplete: every requested arm must run")
     base = audits[baseline]
+    if not base:
+        return parity
     for name, res in results.items():
         if name == baseline:
             continue

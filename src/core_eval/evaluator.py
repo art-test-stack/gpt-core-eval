@@ -1213,8 +1213,12 @@ def evaluate(
     if tokenizer is None:
         raise EvaluatorError("a tokenizer is required")
     dev = torch.device(device)
-    if adapter.device != dev:
-        adapter.model.to(dev)  # explicit device request
+    model_device = adapter.device
+    if dev.type != model_device.type or (
+        dev.type != "cpu" and dev.index is not None and dev.index != model_device.index
+    ):
+        raise EvaluatorError(f"requested device {dev} differs from model device {model_device}")
+    dev = model_device
 
     # -- context bound: laptop limit and actual model capacity ---------------- #
     model_cap = int(adapter.capabilities.max_context)
@@ -1343,28 +1347,23 @@ def evaluate(
     head = _native_head(adapter, compute_dtype)
 
     # -- run with eval mode set and state restored on normal/exceptional exit - #
-    was_training = adapter.model.training
-    try:
-        adapter.model.eval()
-        with torch.no_grad():
-            (
-                option_records,
-                lm_records,
-                skipped,
-                cropped,
-                counts,
-                audit_parts,
-                batch_logits,
-                qindex,
-                batches,
-            ) = _run_batches(
-                adapter, head, rows,
-                device=dev, max_rows=max_rows, max_context=ctx, max_width=packed_width or ctx,
-                pad_token_id=bos, strategy=strategy,
-                attn_backend=attn_backend, sc_backend=sc_backend, audit=audit,
-            )
-    finally:
-        adapter.model.train(was_training)
+    with adapter.eval_mode(), torch.no_grad():
+        (
+            option_records,
+            lm_records,
+            skipped,
+            cropped,
+            counts,
+            audit_parts,
+            batch_logits,
+            qindex,
+            batches,
+        ) = _run_batches(
+            adapter, head, rows,
+            device=dev, max_rows=max_rows, max_context=ctx, max_width=packed_width or ctx,
+            pad_token_id=bos, strategy=strategy,
+            attn_backend=attn_backend, sc_backend=sc_backend, audit=audit,
+        )
     backend_detail = attn_backend.stats()
     scoring_detail = sc_backend.stats()
     scoring_detail["requested"] = scoring_backend  # actual used backend is scoring_detail["backend"]

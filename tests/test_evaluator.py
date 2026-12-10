@@ -772,13 +772,16 @@ def test_audit_records_and_normal_mode(prepared, model, tok):
 # --------------------------------------------------------------------------- #
 
 
-def test_state_restored_normal_and_exceptional(prepared, model, tok):
+def test_state_restored_normal_and_exceptional(prepared, model, tok, monkeypatch):
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
     model.train()  # trainer mode
+    model.model.layers[0].eval()
+    states = [m.training for m in model.modules()]
     p0 = next(model.parameters()).detach().clone()
     res = evaluate(model, tok, prepared, device="cpu", attention_backend="torch")
     assert model.training is True  # restored after normal exit
+    assert [m.training for m in model.modules()] == states
     assert not dict(ALL_ATTENTION_FUNCTIONS._local_mapping)  # attention override restored
     assert torch.equal(p0, next(model.parameters()).detach())  # no training-side effects
     assert res.counts.forwards > 0
@@ -792,6 +795,42 @@ def test_state_restored_normal_and_exceptional(prepared, model, tok):
     adapter = ModelAdapter(model, tok)
     res2 = evaluate(adapter, None, prepared, device="cpu", attention_backend="native")
     assert res2.counts.questions_evaluated == 4
+    assert [m.training for m in model.modules()] == states
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("batch failure")
+
+    monkeypatch.setattr(evaluator_mod, "_run_batches", boom)
+    with pytest.raises(RuntimeError, match="batch failure"):
+        evaluate(adapter, None, prepared, device="cpu")
+    assert [m.training for m in model.modules()] == states
+
+
+def test_device_mismatch_rejected_without_moving_model(prepared, model, tok, monkeypatch):
+    def unexpected_move(*args, **kwargs):
+        pytest.fail("evaluation moved the caller's model")
+
+    monkeypatch.setattr(model, "to", unexpected_move)
+    with pytest.raises(EvaluatorError, match="device"):
+        evaluate(model, tok, prepared, device="meta")
+    assert next(model.parameters()).device == torch.device("cpu")
+    assert evaluate(model, tok, prepared, device="cpu:0").counts.questions_evaluated == 4
+
+
+def test_cuda_shorthand_matches_existing_device_without_move(prepared, model, tok, monkeypatch):
+    adapter = ModelAdapter(model, tok)
+    monkeypatch.setattr(ModelAdapter, "device", property(lambda self: torch.device("cuda:1")))
+
+    def unexpected_move(*args, **kwargs):
+        pytest.fail("evaluation moved the caller's model")
+
+    def reached_loader(*args, **kwargs):
+        raise RuntimeError("device check accepted")
+
+    monkeypatch.setattr(model, "to", unexpected_move)
+    monkeypatch.setattr(evaluator_mod, "_load_dataset", reached_loader)
+    with pytest.raises(RuntimeError, match="device check accepted"):
+        evaluate(adapter, None, prepared, device="cuda")
 
 
 # --------------------------------------------------------------------------- #
@@ -967,6 +1006,10 @@ def test_gptlab_window_sizes_through_packed_path(tmp_path, tok):
     )
     model = DenseTransformer(cfg).to("cpu")
     model.init_weights()
+    with torch.no_grad():
+        for block in model.blocks:
+            block.attention.o_proj.weight.normal_(0, 0.1)
+        model.lm_head.weight.normal_(0, 0.1)
     model.eval()
     assert model.window_sizes == [(4, 0), (-1, 0)]
 
@@ -978,15 +1021,18 @@ def test_gptlab_window_sizes_through_packed_path(tmp_path, tok):
     calls = adapter.stats.attention_calls
     # raw native windows kept as provenance; the C5 op got the normalized left-only int
     assert {tuple(c["window"]) for c in calls} == {(4, 0), (-1, 0)}
-    assert {c["window_c5"] for c in calls} == {4, None}
+    assert {c["window_c5"] for c in calls} == {5, None}
     assert all(c["window_c5"] is None or isinstance(c["window_c5"], int) for c in calls)
     assert all(c["Hq"] == 2 and c["Hkv"] == 1 for c in calls)  # GQA shapes
 
     # independent ordinary teacher-forced rows (native attention, 1 row/forward)
     ro = evaluate(adapter, None, ds, device="cpu", strategy="ordinary", attention_backend="native",
                   max_rows=1, audit=True)
+    multi = evaluate(adapter, None, ds, device="cpu", strategy="ordinary",
+                     attention_backend="native", max_rows=4, audit=True)
     ap = {a.question_id: a for a in rp.audit}
     ao = {a.question_id: a for a in ro.audit}
+    _compare_audits({a.question_id: a for a in multi.audit}, ao, tol=1e-5, label="GPT-Lab padded rows")
     assert set(ap) == set(ao)
     max_d = 0.0
     for q in ap:

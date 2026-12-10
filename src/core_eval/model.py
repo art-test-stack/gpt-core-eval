@@ -244,6 +244,17 @@ class ModelAdapter:
     # ------------------------------------------------------------------ #
 
     @contextlib.contextmanager
+    def eval_mode(self):
+        """Temporarily evaluate while preserving every module's training flag."""
+        states = [(module, module.training) for module in self.model.modules()]
+        try:
+            self.model.eval()
+            yield
+        finally:
+            for module, training in states:
+                module.training = training
+
+    @contextlib.contextmanager
     def attention_override(self, op: AttentionOp, *, segments: Optional[torch.Tensor] = None,
                            positions: Optional[torch.Tensor] = None, stats: Optional[ForwardStats] = None):
         """Substitute every native attention call with `op` (C5 signature).
@@ -254,14 +265,12 @@ class ModelAdapter:
         if not callable(op):
             raise TypeError("attention op must be callable with the C5 signature")
         stats = stats if stats is not None else self.stats
-        was_training = self.model.training
         handle = self.backend.install_attention(self.model, op, segments, positions, stats)
         try:
-            self.model.eval()
-            yield self
+            with self.eval_mode():
+                yield self
         finally:
             self.backend.restore_attention(self.model, handle)
-            self.model.train(was_training)
 
     # ------------------------------------------------------------------ #
     # forwards                                                            #
@@ -287,12 +296,8 @@ class ModelAdapter:
             with self.attention_override(attention_op, segments=segments, positions=positions, stats=stats):
                 hidden = self.backend.trunk(self.model, input_ids, positions)
         else:
-            was_training = self.model.training
-            try:
-                self.model.eval()
+            with self.eval_mode():
                 hidden = self.backend.trunk(self.model, input_ids, positions)
-            finally:
-                self.model.train(was_training)
         stats.trunk_calls = 1
         self.stats.merge(stats)
         return TrunkOutput(hidden=hidden, stats=stats)

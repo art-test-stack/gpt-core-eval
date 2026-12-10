@@ -81,7 +81,7 @@ def torch_shared_prefix_attn(q, k, v, *, segments, positions, scale, softcap=Non
         # int = LEFT-only logical window; right is always 0 (adapters reject
         # right != 0 before the op is called).
         left = int(window)
-        causal &= pos[None, :] >= (pos[:, None] - left)
+        causal &= pos[None, :] > (pos[:, None] - left)
     mask = visible & causal
     scores = torch.einsum("qhd,khd->hqk", q.float(), k.float()) * scale
     if softcap is not None:
@@ -350,7 +350,15 @@ def test_gptlab_injected_attention_ordinary_parity_and_scale():
     ref = model(ids, labels=ids).logits[select[:, 0], select[:, 1]]
 
     orig = [b.attention.flash_attn.flash_attn_func for b in model.blocks]
-    out = adapter.forward_selected(ids, select=select, attention_op=torch_shared_prefix_attn)
+    metadata = []
+
+    def checked_op(q, k, v, **kwargs):
+        assert q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
+        metadata.append((kwargs["segments"], kwargs["positions"]))
+        return torch_shared_prefix_attn(q, k, v, **kwargs)
+
+    out = adapter.forward_selected(ids, select=select, attention_op=checked_op)
+    assert metadata[0][0] is metadata[1][0] and metadata[0][1] is metadata[1][1]
     # one injected call per layer, flattened (B*T, H, D), actual scale = 1/sqrt(d_head) (native supplies None)
     assert len(out.stats.attention_calls) == 2
     for call in out.stats.attention_calls:
@@ -366,6 +374,10 @@ def test_gptlab_injected_attention_ordinary_parity_and_scale():
 
 def test_gptlab_injected_attention_window_and_gqa():
     adapter, model = make_gptlab_adapter(n_kv_heads=1, window_pattern="SS", window_size=3, max_context=16)
+    with torch.no_grad():
+        for block in model.blocks:
+            block.attention.o_proj.weight.normal_(0, 0.1)
+        model.lm_head.weight.normal_(0, 0.1)
     ids = _ids(1, 6, adapter.vocab_size, seed=11)
     select = _select(1, 6, [2, 4, 5])
     ref = model(ids, labels=ids).logits[select[:, 0], select[:, 1]]
@@ -403,6 +415,8 @@ def test_attention_override_restored_on_exception_gptlab():
     ids = _ids(1, 5, adapter.vocab_size)
     orig = [block.attention.flash_attn.flash_attn_func for block in model.blocks]
     model.train()  # adapter must restore train state too
+    model.blocks[0].eval()
+    states = [m.training for m in model.modules()]
     assert model.training
 
     calls = {"n": 0}
@@ -419,6 +433,7 @@ def test_attention_override_restored_on_exception_gptlab():
     for block, o in zip(model.blocks, orig):
         assert block.attention.flash_attn.flash_attn_func is o   # original callable restored
     assert model.training is True                                 # train state restored
+    assert [m.training for m in model.modules()] == states
 
 
 def test_attention_override_restored_on_exception_hf():
@@ -426,6 +441,8 @@ def test_attention_override_restored_on_exception_hf():
     adapter, model = make_hf_adapter()
     ids = _ids(1, 5, adapter.vocab_size)
     model.train()
+    model.model.layers[0].eval()
+    states = [m.training for m in model.modules()]
     reg = ALL_ATTENTION_FUNCTIONS
     assert "sdpa" not in reg._local_mapping
 
@@ -436,16 +453,28 @@ def test_attention_override_restored_on_exception_hf():
         adapter.forward_hidden(ids, attention_op=boom)
     assert "sdpa" not in reg._local_mapping      # local registry entry removed
     assert model.training is True
+    assert [m.training for m in model.modules()] == states
 
 
-def test_eval_train_state_restored_normal_exit():
+def test_eval_train_state_restored_normal_exit(monkeypatch):
     adapter, model = make_gptlab_adapter()
     model.train()
+    model.blocks[0].eval()
+    states = [m.training for m in model.modules()]
     ids = _ids(1, 4, adapter.vocab_size)
     adapter.forward_hidden(ids)
     assert model.training is True
+    assert [m.training for m in model.modules()] == states
     adapter.forward_hidden(ids, attention_op=torch_shared_prefix_attn)
     assert model.training is True
+    assert [m.training for m in model.modules()] == states
+    with monkeypatch.context() as patch:
+        def boom(*args, **kwargs):
+            raise RuntimeError("native trunk failure")
+        patch.setattr(adapter.backend, "trunk", boom)
+        with pytest.raises(RuntimeError, match="native trunk failure"):
+            adapter.forward_hidden(ids)
+        assert [m.training for m in model.modules()] == states
     model.eval()
     adapter.forward_hidden(ids)
     assert model.training is False

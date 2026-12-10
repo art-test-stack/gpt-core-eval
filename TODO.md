@@ -147,10 +147,10 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | B0 | E1 (merged) | benchmarks/run.py, optional reference.py | merged (PR #19, squash f2d4d7a) |
 | B1 | B0, E2 (both merged) | Same benchmark paths (benchmarks/run.py), add reviewed arms incrementally | merged (PR #20, squash 9b6281f; packed arm run CPU/MPS, GPU arms prepared) |
 | Q-METAL | I1 Metal (merged), B1 arms (merged) | Local qualification only; no source edits during timing | merged (PR #23, squash e598222; M2 passed: parity 9.5e-7, CORE identical, real kernel dispatch; AOT arm pending toolchain) |
-| Q-H100 | Relevant I1/I2, B1 arms; authorization for execution only | Prepared qualification commands; execute only when authorized | pending |
+| Q-H100 | Relevant I1/I2, B1 arms; authorization for execution only | Prepared qualification commands; execute only when authorized | in_progress (worker qh100, rewrite/qh100; PREP ONLY, no execution) |
 | R1 | D1 | Separate worktree: dataset/rank.py, tests/test_rank.py | merged (PR #7, squash 9d27117) |
 | R2 | R1, E2, D3 (all merged) | data.py/evaluator.py, tests/test_evaluator.py by exclusive handoff | merged (PR #21, squash 01f3eba) |
-| R3 | R2, B1 and suitable checkpoints | benchmarks/run.py by exclusive handoff or analysis using existing outputs | pending |
+| R3 | R2, B1 and suitable checkpoints (merged) | benchmarks/run.py by exclusive handoff or analysis using existing outputs | in_progress (worker r3, rewrite/r3) |
 
 Dependencies mean reviewed merged code, except read-only/design tasks. K0 is the group of the three read-only inspections. K2 is K2a+K2b, K3 is K3a+K3b, K4 is K4a+K4b, S2 is S2a+S2b. K5/I1/I2/B1 are incremental: do not wait for all hardware backends. K5 can establish approved shared project configuration before backend implementation if needed to compile locally; serialize common file ownership. A proven upstream limitation may block one backend without blocking others. Q-H100 is not a dependency of any unrelated source task. R2 must not edit runtime files concurrently with E2/I1/I2; R1 can proceed in parallel with them. B1 only adds applicable arms, not another runner. A task family shares its test module; if separate isolated test paths are necessary, coordinator approves those in the handoff.
 

@@ -159,6 +159,15 @@ def shared_prefix_attn(
         return q.clone()
 
     vis = build_visibility(segments, positions, window=window).to(q.device)
+    if q.device.type == "cpu" and q.dtype == torch.bfloat16 and softcap is None:
+        # Match native CPU BF16 SDPA arithmetic, including its fused accumulation.
+        out = torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0),
+            v.transpose(0, 1).unsqueeze(0), attn_mask=vis, scale=scale,
+            enable_gqa=Hq != Hkv,
+        )
+        return out.squeeze(0).transpose(0, 1)
+
     g = Hq // Hkv
     out = torch.empty_like(q)
     for h in range(Hq):

@@ -542,3 +542,23 @@ def test_attention_rejections():
         shared_prefix_attn(q, k[:, :, :4], v, **kw)
     with pytest.raises(ValueError):
         shared_prefix_attn(q.double(), k, v, **kw)
+
+
+@pytest.mark.parametrize("kv_heads", [1, 2])
+@pytest.mark.parametrize("window", [None, 2])
+def test_cpu_bf16_oracle_matches_native_sdpa(kv_heads, window):
+    generator = torch.Generator().manual_seed(125)
+    q = torch.randn(7, 2, 8, generator=generator).bfloat16()
+    k = torch.randn(7, kv_heads, 8, generator=generator).bfloat16()
+    v = torch.randn(7, kv_heads, 8, generator=generator).bfloat16()
+    segments = torch.tensor([[0, 3, 0], [3, 5, 3], [5, 7, 3]], dtype=torch.int32)
+    positions = torch.tensor([0, 1, 2, 3, 4, 3, 4], dtype=torch.int32)
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0),
+        v.transpose(0, 1).unsqueeze(0),
+        attn_mask=build_visibility(segments, positions, window=window),
+        scale=0.17, enable_gqa=kv_heads != 2,
+    ).squeeze(0).transpose(0, 1)
+    actual = shared_prefix_attn(q, k, v, segments=segments, positions=positions,
+                                scale=0.17, window=window)
+    assert torch.equal(actual, expected)

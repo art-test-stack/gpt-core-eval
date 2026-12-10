@@ -145,8 +145,11 @@ protocol is UNCHANGED unless opted in):
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
+from collections import Counter
 from dataclasses import dataclass
 from typing import Mapping, Optional, Sequence
 
@@ -1263,21 +1266,24 @@ def evaluate(
 
     # -- strict coverage checks on the full prepared dataset ----------------- #
     all_qids = _question_order(ds)
-    if strict and len(set(all_qids)) != len(all_qids):
-        dup = sorted({q for q in all_qids if all_qids.count(q) > 1})
-        raise EvaluatorError(f"duplicate question IDs in prepared dataset: {dup[:5]}")
-    row_tasks_all: list[str] = []
-    for t in ds.tasks:
-        if t not in row_tasks_all:
-            row_tasks_all.append(t)
+    question_tasks: dict[str, str] = {}
+    question_options: set[tuple[str, int]] = set()
+    for q, task, option in zip(ds.question_ids, ds.tasks, ds.options):
+        if strict:
+            if q in question_tasks and question_tasks[q] != task:
+                raise EvaluatorError(f"question ID {q!r} belongs to multiple tasks")
+            if (q, option) in question_options:
+                raise EvaluatorError(f"duplicate question option {q!r}/{option}")
+            question_options.add((q, option))
+        question_tasks[q] = task
     if strict and ds.task_table:
-        selected = {
-            str(t["task"]) for t in ds.task_table if int(t.get("n_selected", 1)) > 0
-        }
-        missing_rows = sorted(selected - set(row_tasks_all))
-        if missing_rows:
+        actual = Counter(question_tasks.values())
+        expected = {str(t["task"]): int(t["n_selected"]) for t in ds.task_table}
+        if len(expected) != len(ds.task_table):
+            raise EvaluatorError("duplicate tasks in manifest task table")
+        if any(actual[t] != n for t, n in expected.items()) or set(actual) - set(expected):
             raise EvaluatorError(
-                f"manifest tasks with selected rows missing from prepared data: {missing_rows}"
+                f"prepared question group counts {dict(actual)} != manifest selected counts {expected}"
             )
 
     # -- rank shard: disjoint stable question IDs ----------------------------- #
@@ -1286,10 +1292,27 @@ def evaluate(
     shard = shard_question_ids(shard_source, rank_id, world_size)
     shard_set = set(shard)
     rows = [ds.row(i) for i in range(ds.n_rows) if ds.question_ids[i] in shard_set]
+    load["task_table"] = [dict(t) for t in ds.task_table]
+    load["selected_counts"] = dict(Counter(question_tasks[q] for q in shard_source))
+    if world_size > 1:
+        load["shard_questions"] = {q: question_tasks[q] for q in shard}
+        # Hash the current encoded data, including supplied/mutable prepared inputs.
+        identity = hashlib.sha256(json.dumps([
+            ds.question_ids, ds.tasks, ds.options,
+            [ds.kind_of(i) for i in range(ds.n_rows)],
+            ds.manifest_fingerprint, ds.manifest_content_sha256,
+        ], separators=(",", ":")).encode())
+        for name in ("token_ids", "row_offsets", "score_start", "score_end", "gold", "cropped"):
+            values = getattr(ds, name).numpy()
+            identity.update(name.encode())
+            identity.update(str(values.shape).encode())
+            identity.update(values.astype(values.dtype.newbyteorder("<"), copy=False).tobytes())
+        load["prepared_sha256"] = identity.hexdigest()
 
     # -- context bound: laptop limit and actual model capacity ---------------- #
     model_cap = int(adapter.capabilities.max_context)
     ctx = min(int(max_context), model_cap)  # crops are recorded, never silent
+    load["effective_context"] = ctx
     # packed physical width budget: must fit actual model capacity (C4 check_batch
     # rejects T > max_context anyway); recorded separately from logical context
     packed_width = ctx if strategy == "packed" else 0
@@ -1387,6 +1410,15 @@ def evaluate(
                     outcomes[q] = (m.task, m.kind, m.gold, bool(lm_ok[qi]), -1)
 
     counts.questions_evaluated = len(outcomes)
+    for entry in skipped:
+        entry["task"] = question_tasks[entry["question_id"]]
+    if strict:
+        skipped_ids = [s["question_id"] for s in skipped]
+        skipped_set = set(skipped_ids)
+        outcome_ids = set(outcomes)
+        if (len(skipped_set) != len(skipped_ids) or outcome_ids & skipped_set
+                or outcome_ids | skipped_set != shard_set):
+            raise EvaluatorError("evaluated and skipped question coverage does not match rank shard")
     per_task = _aggregate(outcomes, ds, warnings, strict)
     core = _core(per_task)
 
@@ -1515,7 +1547,7 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
         raise EvaluatorError("combine_results needs at least one EvalResult")
     base = results[0]
     for r in results:
-        for f in ("config", "strategy", "attention_backend", "scoring", "scoring_backend", "world_size"):
+        for f in ("config", "strategy", "attention_backend", "scoring", "scoring_backend", "world_size", "selection"):
             if getattr(r, f) != getattr(base, f):
                 raise EvaluatorError(
                     f"cannot combine results with differing {f}: "
@@ -1525,6 +1557,61 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
         ranks = sorted(r.rank_id for r in results)
         if len(set(ranks)) != len(ranks):
             raise EvaluatorError(f"duplicate rank_id in results: {ranks}")
+        if ranks != list(range(base.world_size)):
+            raise EvaluatorError(f"incomplete rank set {ranks}; expected 0..{base.world_size - 1}")
+        covered_ids: set[str] = set()
+        shard_totals: Counter = Counter()
+        table = {str(t["task"]): t for t in base.load.get("task_table", [])}
+        for r in results:
+            for f in ("prepared_sha256", "effective_context", "task_table", "selected_counts"):
+                if r.load.get(f) != base.load.get(f):
+                    raise EvaluatorError(f"cannot combine results with differing {f}")
+            if base.world_size > 1 and not r.load.get("prepared_sha256"):
+                raise EvaluatorError("strict distributed aggregation requires prepared identity")
+            if "selected_counts" not in r.load:
+                raise EvaluatorError("strict aggregation requires question coverage counts")
+            shard_questions = r.load.get("shard_questions")
+            if base.world_size > 1:
+                if shard_questions is None:
+                    raise EvaluatorError("strict distributed aggregation requires shard question coverage")
+                if covered_ids.intersection(shard_questions):
+                    raise EvaluatorError("overlapping rank question coverage")
+                covered_ids.update(shard_questions)
+            shard_counts = (Counter(shard_questions.values()) if shard_questions is not None
+                            else Counter(r.load["selected_counts"]))
+            skipped_ids: set[str] = set()
+            skips: Counter = Counter()
+            for entry in r.skipped:
+                q, task = entry.get("question_id"), entry.get("task")
+                if (q is None or task not in table or q in skipped_ids
+                        or (shard_questions is not None and shard_questions.get(q) != task)):
+                    raise EvaluatorError("invalid or duplicate skipped question coverage")
+                skipped_ids.add(q)
+                skips[task] += 1
+            for task, ta in r.per_task.items():
+                metadata = table.get(task)
+                if metadata is None or (ta.task, ta.kind, ta.b_t, ta.N_t, ta.n_selected) != (
+                    task, metadata["type"], float(metadata["random_baseline"]),
+                    int(metadata["N_t"]), int(metadata["n_selected"]),
+                ):
+                    raise EvaluatorError(f"inconsistent task metadata for {task!r}")
+                if not 0 <= ta.n_correct <= ta.n_evaluated:
+                    raise EvaluatorError(f"invalid evaluated question counts for {task!r}")
+            actual = Counter({t: ta.n_evaluated for t, ta in r.per_task.items()}) + skips
+            if (actual != shard_counts
+                    or sum(ta.n_evaluated for ta in r.per_task.values()) != r.counts.questions_evaluated
+                    or len(r.skipped) != r.counts.questions_skipped):
+                raise EvaluatorError(f"evaluated and skipped question coverage mismatch on rank {r.rank_id}")
+            if r.audit is not None:
+                ids = [a.question_id for a in r.audit]
+                audit_ids = set(ids)
+                if (len(audit_ids) != len(ids) or audit_ids & skipped_ids
+                        or (shard_questions is not None and audit_ids | skipped_ids != set(shard_questions))
+                        or len(ids) != r.counts.questions_evaluated):
+                    raise EvaluatorError(f"audit question coverage mismatch on rank {r.rank_id}")
+            shard_totals.update(shard_counts)
+        if shard_totals != Counter(base.load["selected_counts"]):
+            raise EvaluatorError("combined rank question coverage != selected question counts")
 
     counts = ExecutionCounts()
     for r in results:

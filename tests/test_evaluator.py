@@ -471,6 +471,63 @@ def test_shard_validation(big_prepared, model, tok):
         shard_question_ids(["a"], rank_id=-1, world_size=1)
 
 
+def test_strict_combine_requires_complete_consistent_ranks(big_prepared, model, tok):
+    import dataclasses
+
+    ranks = [evaluate(model, tok, big_prepared, device="cpu", rank_id=r, world_size=2)
+             for r in range(2)]
+    with pytest.raises(EvaluatorError, match="rank"):
+        combine_results(ranks[:1])
+    with pytest.raises(EvaluatorError, match="rank"):
+        combine_results([ranks[0], dataclasses.replace(ranks[1], rank_id=2)])
+    with pytest.raises(EvaluatorError, match="context"):
+        other = evaluate(model, tok, big_prepared, device="cpu", max_context=32,
+                         rank_id=1, world_size=2)
+        combine_results([ranks[0], other])
+    changed = dict(ranks[1].per_task)
+    changed["mcq"] = dataclasses.replace(changed["mcq"], b_t=0.66)
+    with pytest.raises(EvaluatorError, match="metadata"):
+        combine_results([ranks[0], dataclasses.replace(ranks[1], per_task=changed)])
+    big_prepared.token_ids[1] += 1
+    other = evaluate(model, tok, big_prepared, device="cpu", rank_id=1, world_size=2)
+    assert ranks[0].load["prepared_sha256"] != other.load["prepared_sha256"]
+    with pytest.raises(EvaluatorError, match="prepared"):
+        combine_results([ranks[0], other])
+
+
+def test_strict_rejects_missing_question_group(tmp_path, model, tok):
+    rows = [r for r in big_rows() if r["question_id"] != "mcq/0"]
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, BIG_TASKS)
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
+    with pytest.raises(EvaluatorError, match="question.*count"):
+        evaluate(model, tok, ds, device="cpu")
+
+
+def test_strict_combine_reconciles_skips_and_empty_ranks(tmp_path, model, tok):
+    rows = [
+        dict(task="lmq", question_id=f"lmq/{i}", source_index=i, type="lm",
+             prompt=p, choices=[], gold=-1, full=p + a, demo_ids=[], delimiter=" ")
+        for i, (p, a) in enumerate((("p" * 20, "a" * 10), ("ctx", "a")))
+    ]
+    tasks = [dict(task="lmq", type="lm", dataset_uri="lm.jsonl", N_t=2,
+                  n_selected=2, random_baseline=0.0)]
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache",
+                       max_context=8)
+    single = evaluate(model, tok, ds, device="cpu", audit=True)
+    assert "shard_questions" not in single.load and "prepared_sha256" not in single.load
+    assert combine_results([single]).core == single.core
+    ranks = [evaluate(model, tok, ds, device="cpu", rank_id=r, world_size=3, audit=True)
+             for r in range(3)]
+    combined = combine_results(ranks)
+    assert combined.counts.questions_evaluated == len(combined.audit) == 1
+    assert [s["question_id"] for s in combined.skipped] == ["lmq/0"]
+    assert not ranks[2].per_task and not ranks[2].skipped
+    ranks[0].skipped.clear()
+    with pytest.raises(EvaluatorError, match="coverage"):
+        combine_results(ranks)
+
+
 # --------------------------------------------------------------------------- #
 # 4. bound enforcement, crops/skips reporting, instrumented counts           #
 # --------------------------------------------------------------------------- #

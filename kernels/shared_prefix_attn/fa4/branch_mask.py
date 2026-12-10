@@ -496,6 +496,18 @@ def _require_sm90_cuda(q: torch.Tensor) -> None:
         )
 
 
+def _softcap_with_aux_scalars(softcap):
+    from flash_attn.cute.utils import create_softcap_scoremod
+
+    native = create_softcap_scoremod(softcap)
+
+    @cute.jit
+    def score_mod(scores, batch, head, q_idx, kv_idx, seqlen_info, aux_tensors, aux_scalars):
+        return native(scores, batch, head, q_idx, kv_idx, seqlen_info, aux_tensors)
+
+    return score_mod
+
+
 def _fa4_invoke(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -528,13 +540,15 @@ def _fa4_invoke(
     flash_attn_func = _load_fa4_flash_attn_func()
     kwargs = dict(
         softmax_scale=scale,
-        softcap=softcap,
+        softcap=None,
         causal=False,
         pack_gqa=None,
         mask_mod=mask_mod,
         aux_tensors=list(aux_tensors),
         aux_scalars=tuple(aux_scalars),
     )
+    if softcap is not None:
+        kwargs["score_mod"] = _softcap_with_aux_scalars(softcap)
     if block_sparse_tensors is not None:
         kwargs["block_sparse_tensors"] = block_sparse_tensors
     # (1, T, H, D) views of the original contiguous unique Q/K/V — no copy.

@@ -73,46 +73,42 @@ for _p in (_REPO, os.path.join(_REPO, "src")):
 
 from core_eval.attention import build_visibility, shared_prefix_attn  # noqa: E402
 from core_eval.layout import Row, pack_shared_prefix  # noqa: E402
-from kernels.shared_prefix_attn.fa4.branch_mask import (  # noqa: E402
-    AUX_POSITIONS,
-    AUX_SEG_ID,
-    AUX_SEG_PREFIX_LEN,
-    DAO_FLASH_ATTENTION_PIN,
-    FA4_HUB_REV,
-    FA4_VERSION,
-    KERNELS_COMMUNITY_PIN,
-    NO_WINDOW,
-    BranchMaskMetadata,
-    branch_mask_mod,
-    build_metadata,
-    expand_visibility,
-    expand_visibility_from_metadata,
-    fa4_available,
-    shared_prefix_attn_fa4,
-    visibility_element,
-    window_scalar,
-)
-from kernels.shared_prefix_attn.fa4 import branch_mask as bm_module  # noqa: E402
-from kernels.shared_prefix_attn.fa4 import sparse_attn  # noqa: E402
-from kernels.shared_prefix_attn.fa4.sparse_attn import (  # noqa: E402
-    DeviceMetadataCache,
-    get_device_metadata,
-    prepared_tile_metrics,
-    shared_prefix_attn_fa4_sparse,
-    validate_sparse_for_invocation,
-)
-from kernels.shared_prefix_attn.fa4.sparse_tiles import (  # noqa: E402
-    BlockSparseTensorsTorchView,
-    SparseMetadataCache,
-    SparseTileMetadata,
-    build_sparse_metadata,
-    classify_tiles,
-    expand_sparse_visibility,
-    get_sparse_metadata,
-    sm90_fwd_tile_size,
-    tile_stats,
-    validate_sparse_metadata,
-)
+from core_eval.attention import _import_fa4_glue
+
+bm_module, sparse_attn = _import_fa4_glue()
+sparse_tiles = sys.modules["sparse_tiles"]
+AUX_POSITIONS = bm_module.AUX_POSITIONS
+AUX_SEG_ID = bm_module.AUX_SEG_ID
+AUX_SEG_PREFIX_LEN = bm_module.AUX_SEG_PREFIX_LEN
+DAO_FLASH_ATTENTION_PIN = bm_module.DAO_FLASH_ATTENTION_PIN
+FA4_HUB_REV = bm_module.FA4_HUB_REV
+FA4_VERSION = bm_module.FA4_VERSION
+KERNELS_COMMUNITY_PIN = bm_module.KERNELS_COMMUNITY_PIN
+NO_WINDOW = bm_module.NO_WINDOW
+BranchMaskMetadata = bm_module.BranchMaskMetadata
+branch_mask_mod = bm_module.branch_mask_mod
+build_metadata = bm_module.build_metadata
+expand_visibility = bm_module.expand_visibility
+expand_visibility_from_metadata = bm_module.expand_visibility_from_metadata
+fa4_available = bm_module.fa4_available
+shared_prefix_attn_fa4 = bm_module.shared_prefix_attn_fa4
+visibility_element = bm_module.visibility_element
+window_scalar = bm_module.window_scalar
+DeviceMetadataCache = sparse_attn.DeviceMetadataCache
+get_device_metadata = sparse_attn.get_device_metadata
+prepared_tile_metrics = sparse_attn.prepared_tile_metrics
+shared_prefix_attn_fa4_sparse = sparse_attn.shared_prefix_attn_fa4_sparse
+validate_sparse_for_invocation = sparse_attn.validate_sparse_for_invocation
+BlockSparseTensorsTorchView = sparse_tiles.BlockSparseTensorsTorchView
+SparseMetadataCache = sparse_tiles.SparseMetadataCache
+SparseTileMetadata = sparse_tiles.SparseTileMetadata
+build_sparse_metadata = sparse_tiles.build_sparse_metadata
+classify_tiles = sparse_tiles.classify_tiles
+expand_sparse_visibility = sparse_tiles.expand_sparse_visibility
+get_sparse_metadata = sparse_tiles.get_sparse_metadata
+sm90_fwd_tile_size = sparse_tiles.sm90_fwd_tile_size
+tile_stats = sparse_tiles.tile_stats
+validate_sparse_metadata = sparse_tiles.validate_sparse_metadata
 
 WINDOWS = [None, 1, 2, 3, 7, 100]
 
@@ -889,6 +885,7 @@ def captured_fa4_call(monkeypatch):
 
     monkeypatch.setattr(bm_module, "_require_sm90_cuda", lambda q: None)
     monkeypatch.setattr(bm_module, "_load_fa4_flash_attn_func", lambda: fake_flash_attn_func)
+    monkeypatch.setattr(bm_module, "_softcap_with_aux_scalars", lambda cap: cap)
     return captured
 
 
@@ -932,7 +929,7 @@ def test_k2b_sparse_invocation_selects_block_sparse_tensors_plus_mask_mod(captur
     assert kw["mask_mod"] is bm_module.branch_mask_mod
     # native parameters preserved
     assert kw["causal"] is False and kw["pack_gqa"] is None
-    assert kw["softmax_scale"] == 0.17 and kw["softcap"] == 30.0
+    assert kw["softmax_scale"] == 0.17 and kw["softcap"] is None and kw["score_mod"] == 30.0
     # K1 batch aux tensors + per-layer window aux scalar
     md = build_metadata(segs, pos)
     assert len(kw["aux_tensors"]) == 3
@@ -958,7 +955,7 @@ def test_k2b_mask_only_arm_shares_path_without_block_sparse_tensors(captured_fa4
     assert "block_sparse_tensors" not in kw
     assert kw["mask_mod"] is bm_module.branch_mask_mod
     assert kw["causal"] is False and kw["pack_gqa"] is None
-    assert kw["softmax_scale"] == 0.17 and kw["softcap"] == 30.0
+    assert kw["softmax_scale"] == 0.17 and kw["softcap"] is None and kw["score_mod"] == 30.0
     assert tuple(kw["aux_scalars"]) == (window_scalar(3),)
     assert len(kw["aux_tensors"]) == 3
 
@@ -1201,3 +1198,21 @@ def test_fa4_sparse_gpu_parity_prepared():
     out1 = shared_prefix_attn_fa4_sparse(q, k, v2, segments=segs, positions=pos,
                                          sparse_metadata=meta, mask_metadata=md)
     assert torch.allclose(out0[q0], out1[q0], atol=1e-5, rtol=1e-5)
+
+
+def test_softcap_callback_accepts_mask_aux_scalars(monkeypatch):
+    import types
+
+    def native_factory(cap):
+        def native(scores, batch, head, q_idx, kv_idx, seqlen, aux_tensors):
+            return cap * torch.tanh(scores / cap)
+        return native
+
+    utils = types.ModuleType("flash_attn.cute.utils")
+    utils.create_softcap_scoremod = native_factory
+    monkeypatch.setitem(sys.modules, "flash_attn.cute.utils", utils)
+    monkeypatch.setattr(bm_module, "cute", types.SimpleNamespace(jit=lambda fn: fn), raising=False)
+    scores = torch.tensor([-2., 0., 3.])
+    callback = bm_module._softcap_with_aux_scalars(2.)
+    assert torch.equal(callback(scores, 0, 0, 0, 0, None, [], (7,)),
+                       native_factory(2.)(scores, 0, 0, 0, 0, None, []))

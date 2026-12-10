@@ -1,9 +1,9 @@
-"""B0 — minimal common benchmark runner (TODO §13 B0; AGENTS.md).
+"""B1 — incremental experiment arms in the ONE benchmark runner (TODO §13 B1; builds on B0).
 
-ONE runner with configurable arms/caps/model/device/row+token budget/warm
-repeats/audit+timing mode — no file per experiment.  All artifacts, caches and
-result JSON stay under the git-ignored ``.tmp/`` workdir; only this file (with
-the reproduction commands below) is committed.
+Same single runner as B0 (configurable arms/caps/model/device/row+token
+budget/warm repeats/audit+timing mode — no file per experiment).  All
+artifacts, caches and result JSON stay under the git-ignored ``.tmp/``
+workdir; only this file (with the reproduction commands below) is committed.
 
 What it does (tiny, deterministic, CPU-smoke by default):
 
@@ -13,53 +13,90 @@ What it does (tiny, deterministic, CPU-smoke by default):
 2. Builds a tiny HF-style causal LM in-code (bench extra ``transformers``)
    inside the laptop limits (<=2 layers, d_model/depth <= 32, <=2 query heads,
    logical context <= 258, <= 4 rows/forward incl. expanded options) and
-   hands the already-in-memory model to the E1 evaluator.
-3. Loads the prepared dataset through the D2/D3 cache-first loader, timing
-   COLD (fresh empty cache dir: parquet parse + tokenize + cache write) vs
-   WARM (populated cache: verified hit, ``parquet_rows_read == 0`` and
-   ``tokenize_calls == 0``) with matched repetitions; reader backend
-   (python/rust) is auto-detected and the ACTUAL backend is recorded — no
-   silent fallback claim (``--reader rust`` is strict).
-4. Runs the arms through the single E1 ``evaluate()`` (``strategy="ordinary"``):
+   hands the already-in-memory model (wrapped once in the C4
+   ``ModelAdapter``) to the E1/E2 evaluator.
+3. PREPARED LOADING arms (D2/D3 cache-first loader), timed COLD (fresh empty
+   cache dir: parquet parse + tokenize + cache write) vs WARM (populated
+   cache: verified hit, ``parquet_rows_read == 0`` and ``tokenize_calls == 0``)
+   with matched repetitions; READER arms python vs rust: the backend is
+   auto-detected and the ACTUAL backend is recorded — no silent fallback claim
+   (``--reader rust`` is strict and fails loudly if not importable).
+4. EVALUATOR arms through the single E1/E2 ``evaluate()`` on identical
+   inputs (same artifact/fingerprint, cap, model, precision, crop policy):
    ``reference`` = stock one-question-per-batch reference (world_size sharding
-   so each rank evaluates exactly one question per batch, combined with
-   ``combine_results``); ``ordinary`` = cross-question batching at
-   ``--max-rows``; ``torch-oracle`` = same batching with the L1 torch attention
-   backend (``attention_backend="torch"``) vs ``native``; ``rank`` =
-   ``scoring="rank"`` (E1 supports exact only — recorded as unsupported, never
-   faked).
-5. AUDIT pass (``audit=True``, kept separate from all timed runs) validates
+   + ``combine_results``); ``ordinary`` = cross-question batching at
+   ``--max-rows`` with native attention; ``torch-oracle`` = same ordinary
+   batching with the L1 torch attention backend (``attention_backend="torch"``);
+   ``packed`` = E2 ``strategy="packed"`` with the Torch oracle
+   (``attention_backend="torch"`` — the only backend the C7 contract allows
+   for packed, since native attention over a contiguous packed buffer would
+   leak across sibling branches) — reported against ``ordinary`` for UNIQUE
+   vs ORDINARY token counts, forwards, NLL drift, winner/LM agreement and
+   per-task CORE; ``rank`` = ``scoring="rank"`` — NOT enabled by the C7
+   evaluator yet (only ``exact`` is wired in E1/E2; the S1 rank proxy exists at
+   ``scoring.score_questions(mode="rank")`` level), so it is recorded as
+   unsupported/prepared, never faked.
+5. PREPARED (never executed here) GPU-only comparator arms — FA3/FA4 gathered
+   varlen, stock paged shared-prefix FA3, the original PR #63 paged prototype,
+   prefix-prefill + parallel teacher-forced suffix, direct FA4 mask-only /
+   sparse, direct FA3, direct Metal (Q-METAL), custom output-scoring kernels —
+   are listed in ``PREPARED_ARMS`` with exact reproduction commands, status
+   ``prepared-not-run`` and ``timings: None``.  No CUDA device exists on this
+   Mac and no H100 authorization is given (TODO §13 Q-H100), so NO timings are
+   fabricated for them.
+6. AUDIT pass (``audit=True``, kept separate from all timed runs) validates
    ACTUAL token IDs, logical positions and score spans against the re-planned
-   layout and the prepared rows, checks question-ID completeness/uniqueness
-   (missing/duplicate IDs FAIL the audit), and checks cross-arm parity:
-   winner/LM-decision agreement, per-option NLL drift, per-task counts, CORE.
-6. TIMING pass (``audit=False``): device synchronized at every measurement
-   boundary, setup/JIT (artifact build, model build, warm cache load, one
-   warmup pass over all arms) separated from timed runs, then
-   ``--repeats`` matched repetitions interleaved arm-outer-free
-   (repetition-outer, arm-inner — no cold-first-vs-warm-second arm bias);
-   reports median AND individuals per arm and per cold/warm load.
+   layout (``plan_ordinary`` for ordinary arms, ``plan_packed`` for the packed
+   arm: branch-local positions, compact segments, exact score maps, physical
+   width vs logical context bounds) and the prepared rows, checks
+   question-ID completeness/uniqueness (missing/duplicate IDs FAIL the
+   audit), and checks cross-arm parity: winner/LM-decision agreement,
+   per-option NLL drift, per-task counts, CORE drift, plus unique-vs-ordinary
+   token and forward-count accounting for the packed arm.
+7. TIMING pass (``audit=False`` — no per-token host sync in the timed path):
+   device synchronized at every measurement boundary, setup/JIT (artifact
+   build, model build, warm cache load, ``--warmups`` untimed passes over all
+   arms) separated from timed runs, then ``--repeats`` matched repetitions
+   interleaved repetition-outer/arm-inner (no cold-first-vs-warm-second arm
+   bias); reports median AND individuals per arm and per cold/warm load, plus
+   actual executed counts (forwards, head calls, attention-op calls and their
+   query-token volume, rows, unique/logical tokens, max width, crops/skips).
+
+Measurement contract (TODO §13 B1): matched checkpoint/inputs/cap/precision,
+device sync at boundaries, setup separated from warm, interleaved matched
+repetitions, median+individuals, actual forward/head/token/tile counts,
+crops/skips recorded, results under ``.tmp/`` only, audit separate from
+timed.
 
 Reproduction commands (run from the repo root; results land in the git-ignored
 workdir, nothing is checked in):
 
     # tiny CPU smoke, Python prepared-reader (default auto)
     <venv-with-torch+transformers+pyarrow+datasets>/bin/python benchmarks/run.py \
-        --workdir .tmp/codex/b0/run-cpu --device cpu --config cap16 --repeats 3
+        --workdir .tmp/codex/b1/run-cpu --device cpu --config cap16 --repeats 3
 
-    # same, exercising the Rust prepared-reader (read-only reuse of an
+    # same, exercising the Rust prepared-reader strictly (read-only reuse of an
     # already-built corebin_py extension; auto mode records whichever backend
     # actually ran, --reader rust fails loudly if it is not importable)
     CORE_EVAL_RUST_MODULE_DIR=<dir-containing-corebin_py.so> \
-        <venv>/bin/python benchmarks/run.py --workdir .tmp/codex/b0/run-rust \
-        --device cpu --reader auto
+        <venv>/bin/python benchmarks/run.py --workdir .tmp/codex/b1/run-rust \
+        --device cpu --reader rust
 
-    # tiny MPS check (only where torch.backends.mps.is_available(); serialized)
-    <venv>/bin/python benchmarks/run.py --workdir .tmp/codex/b0/run-mps \
+    # tiny MPS run for the arms that work there (serialized; only where
+    # torch.backends.mps.is_available())
+    <venv>/bin/python benchmarks/run.py --workdir .tmp/codex/b1/run-mps \
         --device mps --repeats 2
 
+    # prepared (NOT run here) GPU-only comparator qualification, only with
+    # explicit H100 authorization (TODO §13 Q-H100) — see PREPARED_ARMS below:
+    #   <cuda venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q
+    #   <cuda venv>/bin/python -m pytest kernels/output_scoring/tests/test_output_scoring.py -q
+    #   <venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_metal_attn.py -q   # MPS, serialized
+
 Exit code is 0 only if every audit check passed (missing/duplicate question
-IDs, token/span/position mismatch, parity drift beyond tolerance all fail).
+IDs, token/span/position/score-map mismatch, parity drift beyond tolerance
+all fail).  Unsupported arms (e.g. ``rank``) are recorded, never counted as
+runs and never timed.
 """
 
 from __future__ import annotations
@@ -85,7 +122,14 @@ import torch  # noqa: E402
 from core_eval import data as D  # noqa: E402
 from core_eval.data import CONFIG_CAPS, LoadStats  # noqa: E402
 from core_eval.evaluator import combine_results, evaluate  # noqa: E402
-from core_eval.layout import MAX_LOGICAL_CONTEXT, MAX_ROWS_PER_FORWARD, plan_ordinary  # noqa: E402
+from core_eval.layout import (  # noqa: E402
+    MAX_LOGICAL_CONTEXT,
+    MAX_ROWS_PER_FORWARD,
+    PackedBatch,
+    plan_ordinary,
+    plan_packed,
+)
+from core_eval.model import ModelAdapter  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # Laptop limits (AGENTS.md) — enforced, never silently relaxed                  #
@@ -266,16 +310,88 @@ def sync_device(device: torch.device) -> None:
 # --------------------------------------------------------------------------- #
 
 # name -> params.  ``reference`` is the stock one-question-per-batch reference
-# realized through the public E1 evaluator by sharding with world_size =
+# realized through the public E1/E2 evaluator by sharding with world_size =
 # n_questions (each rank evaluates exactly one question per batch) and
-# combining with combine_results — no second evaluator.
+# combining with combine_results — no second evaluator.  ``packed`` is the E2
+# shared-prefix packed strategy with the Torch oracle — the ONLY backend the
+# C7 contract allows for packed (native attention over the contiguous packed
+# buffer would leak across sibling branches; evaluate() rejects it).
 ARM_SPECS = {
-    "reference": {"kind": "reference", "attention_backend": "native", "scoring": "exact"},
-    "ordinary": {"kind": "ordinary", "attention_backend": "native", "scoring": "exact"},
-    "torch-oracle": {"kind": "ordinary", "attention_backend": "torch", "scoring": "exact"},
-    "rank": {"kind": "ordinary", "attention_backend": "native", "scoring": "rank",
-             "expect_unsupported": True},  # E1 supports exact only
+    "reference": {"kind": "reference", "strategy": "ordinary", "attention_backend": "native", "scoring": "exact"},
+    "ordinary": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "native", "scoring": "exact"},
+    "torch-oracle": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "torch", "scoring": "exact"},
+    "packed": {"kind": "packed", "strategy": "packed", "attention_backend": "torch", "scoring": "exact"},
+    "rank": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "native", "scoring": "rank",
+             "expect_unsupported": True},  # C7 evaluate() enables scoring="exact" only (E1/E2)
 }
+
+# GPU-only / not-yet-wired comparator arms: PREPARED ONLY — explicit
+# reproduction commands, status "prepared-not-run", timings None.  Never
+# fabricated: no CUDA device exists on this Mac and no H100 authorization is
+# given (TODO §13 Q-H100); Metal direct needs the I1 integration first
+# (Q-METAL is a separate serialized MPS experiment, not compared to H100).
+PREPARED_ARMS = [
+    {"name": "gathered-varlen-fa3",
+     "hypothesis": "Prompt computed once, branch K/V gathered via varlen FA3 — a comparator, NOT the direct custom attention.",
+     "requires": "CUDA SM90 + flash-attn>=3.0 (hopper extra) + I1 wiring of a gathered-varlen backend name",
+     "command": "<cuda venv with flash-attn>/bin/python benchmarks/run.py --device cuda --arms ordinary,packed-gathered-fa3 --repeats 5  # after I1 merges the backend (TODO §13 Q-H100, authorization required)",
+     "status": "prepared-not-run", "blocker": "no CUDA device on this Mac; no H100 authorization", "timings": None},
+    {"name": "gathered-varlen-fa4",
+     "hypothesis": "Prompt computed once, branch K/V gathered via varlen FA4 (DSL JIT — JIT time disclosed separately from warm).",
+     "requires": "CUDA SM90 + pinned flash-attn4 @ kernels/shared_prefix_attn/fa4 + I1 wiring",
+     "command": "<cuda venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q  # GPU parity tests are prepared-skipped without CUDA; run on authorized H100",
+     "status": "prepared-not-run", "blocker": "no CUDA device on this Mac; no H100 authorization", "timings": None},
+    {"name": "stock-paged-fa3",
+     "hypothesis": "Stock paged shared-prefix FA3 via the PUBLIC flash_attn_with_kvcache API (page_table + cache_seqlens, complete prompt-page sharing, partial-boundary copies) — comparator, not a private launcher.",
+     "requires": "CUDA SM90 + flash-attn>=3.0; public API only (K0-FA3 verified cu_seqlens_k+page_table is rejected by the stable API)",
+     "command": "<cuda venv with flash-attn>/bin/python benchmarks/run.py --device cuda --arms ordinary,paged-fa3 --repeats 5  # after the paged comparator arm is wired (Q-H100)",
+     "status": "prepared-not-run", "blocker": "no CUDA device on this Mac; no H100 authorization", "timings": None},
+    {"name": "pr63-paged-prototype",
+     "hypothesis": "Original GPT-Lab PR #63 paged prototype — distinct historical approach; run only if recovered and qualified, never silently replaced.",
+     "requires": "recovered PR #63 artifact + qualification + explicit user approval",
+     "command": "<cuda venv>/bin/python benchmarks/run.py --device cuda --arms ordinary,pr63-paged --repeats 5  # only after the prototype is recovered/qualified (TODO §13 B1)",
+     "status": "prepared-not-run", "blocker": "prototype not recovered/qualified on greenfield master", "timings": None},
+    {"name": "prefix-prefill",
+     "hypothesis": "One prompt prefill + batched teacher-forced suffix branches (bounded chunks, temporary K/V discarded) — count ALL prefill/suffix forwards incl. repeated projection.",
+     "requires": "CUDA or MPS + a dedicated comparator implementation (not in E2)",
+     "command": "<venv>/bin/python benchmarks/run.py --device cuda --arms ordinary,prefix-prefill --repeats 5  # after the comparator is implemented and reviewed",
+     "status": "prepared-not-run", "blocker": "comparator not implemented; no CUDA authorization", "timings": None},
+    {"name": "direct-fa4-mask",
+     "hypothesis": "Direct FA4 mask-only over original contiguous Q/K/V + branch metadata (may still execute masked tiles).",
+     "requires": "CUDA SM90 + K1 merged source + K5 local build + I1 wiring of attention_backend='fa4-mask'",
+     "command": "<cuda venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k gpu  # on authorized H100; then benchmarks/run.py --device cuda --arms ordinary,packed-fa4-mask",
+     "status": "prepared-not-run", "blocker": "no CUDA device on this Mac; K5 build/loading + I1 wiring pending; no H100 authorization", "timings": None},
+    {"name": "direct-fa4-sparse",
+     "hypothesis": "Direct FA4 block-sparse: same unique tensors, wholly masked tiles skipped (K2b); executed tile counts vs theoretical allowed pairs reported.",
+     "requires": "CUDA SM90 + K2b merged source + K5 build + I1 wiring of attention_backend='fa4-sparse'",
+     "command": "<cuda venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k 'gpu and sparse'  # on authorized H100; then benchmarks/run.py --device cuda --arms packed,packed-fa4-sparse",
+     "status": "prepared-not-run", "blocker": "no CUDA device on this Mac; GPU parity pending; no H100 authorization", "timings": None},
+    {"name": "direct-fa3",
+     "hypothesis": "Direct FA3 two-range branch tile traversal over original contiguous K/V (K3a option A, pending user approval for K3b).",
+     "requires": "user approval of K3a option A + SM90a + K3b implementation",
+     "command": "<cuda venv>/bin/python benchmarks/run.py --device cuda --arms packed,packed-fa3-direct --repeats 5  # only after K3b is approved+merged and H100 is authorized",
+     "status": "prepared-not-run", "blocker": "K3b awaits user approval of the K3a design record; no CUDA device", "timings": None},
+    {"name": "metal-direct",
+     "hypothesis": "Direct native Metal shared-prefix attention (K4a source merged, MPS correctness verified) — independent M2 experiment, NEVER compared against H100.",
+     "requires": "MPS + K5 local Metal build + I1 wiring; serialized quiet timing slot (Q-METAL)",
+     "command": "<venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_metal_attn.py -q  # MPS, serialized; then benchmarks/run.py --device mps --arms ordinary,packed-metal",
+     "status": "prepared-not-run", "blocker": "K5 Metal build artifact + I1 wiring pending (Q-METAL reserved slot)", "timings": None},
+    {"name": "output-kernel-candidate",
+     "hypothesis": "Candidate-only output projection (S2a): candidate weight rows only, no full-vocab LSE — rank-only proxy; winner agreement + additive-invariant margins, never absolute NLL drift.",
+     "requires": "CUDA + S2a/S2b merged source + K5 build + I2 wiring of a rank scoring mode",
+     "command": "<cuda venv>/bin/python -m pytest kernels/output_scoring/tests/test_output_scoring.py -q  # GPU checks pending; then benchmarks/run.py --device cuda --arms ordinary,rank-kernel",
+     "status": "prepared-not-run", "blocker": "no CUDA device; I2 wiring pending", "timings": None},
+    {"name": "output-kernel-exact",
+     "hypothesis": "Exact streamed/selected full-vocab LSE per unique predictor state (S2b), one trunk pass, LM argmax without repeat trunk.",
+     "requires": "CUDA + S2b + K5 build + I2 wiring",
+     "command": "<cuda venv>/bin/python -m pytest kernels/output_scoring/tests/test_output_scoring.py -q -k exact  # on authorized H100",
+     "status": "prepared-not-run", "blocker": "no CUDA device; I2 wiring pending", "timings": None},
+    {"name": "scoring-rank-evaluator",
+     "hypothesis": "Rank-only shared-state proxy through the PUBLIC evaluator: S1 score_questions(mode='rank') exists and is tested, but C7 evaluate() enables scoring='exact' only in E1/E2 — wiring is an I2 follow-up.",
+     "requires": "I2 wiring of scoring='rank' for shared-state single-token options",
+     "command": "<venv>/bin/python benchmarks/run.py --device cpu --arms ordinary,rank  # arm stays 'unsupported' until I2 wires rank mode; never faked",
+     "status": "prepared-not-run", "blocker": "C7 evaluate() rejects scoring='rank' in E1/E2 by contract", "timings": None},
+]
 
 
 # --------------------------------------------------------------------------- #
@@ -294,6 +410,7 @@ class Runner:
         self.cap_arg = -1 if self.cap is None else int(self.cap)
         self.tok = TinyTokenizer(vocab=args.vocab)
         self.failures: list[str] = []
+        self.arm_attention: dict[str, dict] = {}  # per-arm actual attention-op instrumentation
 
     # -- setup (never timed as part of an arm) ------------------------------ #
 
@@ -308,10 +425,19 @@ class Runner:
         if self.device.type != "cpu":
             self.model.to(self.device)
         t2 = time.perf_counter()
-        self.setup_seconds = {"artifact_build": t1 - t0, "model_build": t2 - t1}
+        # one C4 adapter around the already-in-memory model; evaluate() accepts
+        # it directly, and adapter.stats gives actual per-call attention
+        # instrumentation (host-side list only — no device sync in timed path)
+        self.adapter = ModelAdapter(self.model, self.tok, max_rows=a.max_rows)
+        t3 = time.perf_counter()
+        self.setup_seconds = {"artifact_build": t1 - t0, "model_build": t2 - t1,
+                              "adapter_wrap": t3 - t2}
         print(f"[setup] model: layers={a.layers} d_model={a.d_model} heads={a.heads} "
               f"kv_heads={a.kv_heads} head_dim={a.head_dim} vocab={a.vocab} "
-              f"max_pos={a.max_context} device={self.device}", flush=True)
+              f"max_pos={a.max_context} device={self.device} "
+              f"attn_impl={self.adapter.capabilities.attn_impl} "
+              f"gqa={self.adapter.capabilities.gqa} "
+              f"max_context_cap={self.adapter.capabilities.max_context}", flush=True)
         # reader backend: auto-detect; record the ACTUAL backend, never claim silently
         if a.reader == "auto":
             self.backend = "rust" if D.rust_module_available() else "python"
@@ -391,13 +517,15 @@ class Runner:
     def run_arm(self, name: str, ds, *, audit: bool):
         a = self.args
         spec = ARM_SPECS[name]
-        ctx = min(a.max_context, int(self.model.config.max_position_embeddings))
+        ctx = min(a.max_context, int(self.adapter.capabilities.max_context))
         common = dict(
-            model=self.model, tokenizer=self.tok, dataset=ds, device=self.device,
+            model=self.adapter, tokenizer=self.tok, dataset=ds, device=self.device,
             cap=self.cap_arg, max_rows=a.max_rows, max_context=ctx,
-            strategy="ordinary", attention_backend=spec["attention_backend"],
+            strategy=spec["strategy"], attention_backend=spec["attention_backend"],
             scoring=spec["scoring"], strict=True, audit=audit,
         )
+        # actual substituted-attention call instrumentation (host-side only)
+        attn_before = len(self.adapter.stats.attention_calls)
         if spec["kind"] == "reference":
             qids, seen = [], set()
             for q in ds.question_ids:
@@ -408,14 +536,25 @@ class Runner:
             results = [
                 evaluate(**{**common, "rank_id": r, "world_size": W}) for r in range(W)
             ]
-            return combine_results(results, strict=True)
-        return evaluate(**common)
+            res = combine_results(results, strict=True)
+        else:
+            res = evaluate(**common)
+        calls = self.adapter.stats.attention_calls[attn_before:]
+        self.arm_attention[name] = {
+            "op_calls": len(calls),  # substituted C5 op invocations (layers x batches)
+            "query_tokens_executed": sum(int(c["T"]) for c in calls),
+            # torch oracle executes a dense (T, T) per call — that is the
+            # executed-tile volume of the ORACLE, not of a sparse kernel
+            "tile_note": ("torch oracle: dense (T,T) mask per call; sparse-kernel "
+                          "tile counts are only measured by the prepared FA4/FA3 arms"),
+        }
+        return res
 
     # -- audit pass: run every arm once with audit=True and validate -------- #
 
     def audit_pass(self, ds):
         a = self.args
-        ctx = min(a.max_context, int(self.model.config.max_position_embeddings))
+        ctx = min(a.max_context, int(self.adapter.capabilities.max_context))
         bos = int(self.tok.get_bos_token_id())
         results, statuses = {}, {}
         for name in a.arms:
@@ -476,6 +615,7 @@ class Runner:
                     for t, ta in res.per_task.items()
                 }
                 entry["counts"] = asdict(res.counts)
+                entry["attention"] = self.arm_attention.get(name)
                 entry["skipped"] = res.skipped
                 entry["cropped"] = res.cropped
                 entry["load"] = res.load
@@ -483,6 +623,35 @@ class Runner:
                 entry["timing_seconds"] = self.timing[name]
                 entry["timed_counts"] = self.timed_counts[name]
             arms[name] = entry
+        # packed-vs-ordinary accounting on identical inputs (same logical tokens)
+        packing = {}
+        ord_arms = [n for n in self.args.arms
+                    if n in self.audit_results and ARM_SPECS[n]["kind"] == "ordinary"]
+        pack_arms = [n for n in self.args.arms
+                     if n in self.audit_results and ARM_SPECS[n]["kind"] == "packed"]
+        for pn in pack_arms:
+            pc = self.audit_results[pn].counts
+            for on in ord_arms:
+                oc = self.audit_results[on].counts
+                packing[f"{pn}_vs_{on}"] = {
+                    "unique_tokens_packed": pc.unique_tokens,
+                    "unique_tokens_ordinary": oc.unique_tokens,
+                    "logical_tokens_packed": pc.logical_tokens,
+                    "logical_tokens_ordinary": oc.logical_tokens,
+                    "logical_tokens_equal_same_inputs": pc.logical_tokens == oc.logical_tokens,
+                    "token_saving_ratio": (1.0 - pc.unique_tokens / oc.unique_tokens)
+                                          if oc.unique_tokens else None,
+                    "forwards_packed": pc.forwards, "forwards_ordinary": oc.forwards,
+                    "attention_op_calls_packed": pc.attention_calls,
+                    "attention_op_calls_ordinary": oc.attention_calls,
+                    "head_calls_packed": pc.head_calls, "head_calls_ordinary": oc.head_calls,
+                    "projected_states_packed": pc.projected_states,
+                    "projected_states_ordinary": oc.projected_states,
+                    "max_width_packed": pc.max_width, "max_width_ordinary": oc.max_width,
+                    "cropped_rows_packed": pc.cropped_rows, "cropped_rows_ordinary": oc.cropped_rows,
+                    "questions_skipped_packed": pc.questions_skipped,
+                    "questions_skipped_ordinary": oc.questions_skipped,
+                }
         git = {}
         try:
             git = {
@@ -495,7 +664,7 @@ class Runner:
             pass
         return {
             "runner": "benchmarks/run.py",
-            "task": "B0 minimal common benchmark runner",
+            "task": "B1 incremental experiment arms in the ONE benchmark runner",
             "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "git": git,
             "args": vars(self.args),
@@ -503,6 +672,21 @@ class Runner:
                 "max_layers": MAX_LAYERS, "max_dmodel_over_depth": MAX_DMODEL_OVER_DEPTH,
                 "max_heads": MAX_HEADS, "max_rows_per_forward": MAX_ROWS_PER_FORWARD,
                 "max_logical_context": MAX_LOGICAL_CONTEXT,
+            },
+            "measurement_contract": {
+                "matched": "same artifact/fingerprint, config/cap, model seed+weights, device, "
+                           "precision (compute dtype from the model), crop policy, answer order",
+                "device_sync": "sync_device() at every measurement boundary (cuda/mps synchronize)",
+                "setup_vs_warm": "artifact build, model build, adapter wrap, warm cache load and "
+                                 "--warmups untimed passes all precede timed runs",
+                "interleaving": "repetition-outer / arm-inner matched repeats (no cold-first bias)",
+                "report": "median AND individuals per arm and per cold/warm load",
+                "actual_counts": "forwards, head_calls, attention op calls + query tokens, rows, "
+                                 "unique vs logical tokens, max width, crops/skips (res.counts + "
+                                 "adapter.stats); oracle tiles are dense (T,T) per call — sparse "
+                                 "kernel tile counts only from the prepared FA4/FA3 arms",
+                "no_per_token_sync_timed": "audit=False in all timed runs; only final aggregates sync",
+                "results_location": "git-ignored .tmp workdir only; nothing checked in",
             },
             "setup_seconds": self.setup_seconds,
             "artifact": {
@@ -512,6 +696,8 @@ class Runner:
             },
             "load": self.load_report,
             "arms": arms,
+            "packing": packing,
+            "prepared_arms": PREPARED_ARMS,  # status prepared-not-run, timings None — never faked
             "parity": self.parity,
             "failures": self.failures,
         }
@@ -526,7 +712,7 @@ class Runner:
         outdir = self.workdir / "results"
         outdir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        out = outdir / f"b0-{self.config}-{self.device.type}-{stamp}.json"
+        out = outdir / f"b1-{self.config}-{self.device.type}-{stamp}.json"
         out.write_text(json.dumps(rep, indent=2, default=_jsonable) + "\n")
         print(f"[done] report written to {out} (git-ignored under .tmp/)", flush=True)
         print("[summary] arm statuses: " + json.dumps(self.arm_status), flush=True)
@@ -537,8 +723,9 @@ class Runner:
             for f in self.failures:
                 print("  - " + f, flush=True)
             return 1
-        print("[PASS] all audit checks passed (IDs complete+unique, token IDs/spans/positions "
-              "validated, cross-arm parity within tolerance)", flush=True)
+        print("[PASS] all audit checks passed (IDs complete+unique, token IDs/spans/positions/"
+              "score-maps validated for ordinary AND packed layouts, cross-arm parity within "
+              "tolerance incl. per-task CORE)", flush=True)
         return 0
 
 
@@ -620,9 +807,63 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         checks.setdefault("token_span_audit", {})[name] = {
             "questions_token_mismatch": bad_tok, "questions_span_mismatch": bad_span}
 
-    # -- logical positions + planned layout bounds (non-sharded ordinary arms) -- #
+    # -- logical positions + planned layout bounds (non-sharded arms) -------- #
     for name, res in results.items():
         spec = ARM_SPECS[name]
+        if spec["kind"] == "packed":
+            # re-plan with the SAME limits evaluate() used and audit the actual
+            # packed layout: bounds, branch-local positions, segments, score map
+            batches = plan_packed(rows, max_rows=args.max_rows, max_context=ctx, max_width=ctx)
+            pos_bad = bound_bad = trace_bad = sm_bad = 0
+            widths, prefixes = [], []
+            for b in batches:
+                assert isinstance(b, PackedBatch)
+                widths.append(b.physical_width)
+                prefixes.append(b.prefix_len)
+                if b.n_rows > args.max_rows or b.physical_width > ctx or b.logical_context > ctx:
+                    bound_bad += 1
+                for s, e, pl in b.segments.tolist():
+                    # branch-local logical positions reset after the shared prefix
+                    if b.positions[s:e].tolist() != list(range(pl, pl + (e - s))):
+                        pos_bad += 1
+                    # sharing branches must start at/after the shared prefix (no leak)
+                    if pl > 0 and s < b.prefix_len:
+                        pos_bad += 1
+                for r, m in enumerate(b.row_meta):
+                    s, e, pl = (int(x) for x in b.segments[m.segment])
+                    row_toks = (b.input_ids[:pl].tolist() + b.input_ids[s:e].tolist()) \
+                        if pl > 0 else b.input_ids[s:e].tolist()
+                    span_js = []
+                    for p, t in b.score_map[r].tolist():
+                        j = int(b.positions[t])  # row-local logical index of the target
+                        span_js.append(j)
+                        # predictor of token j is j-1, packed; target token matches the row
+                        if int(b.positions[p]) != j - 1 or int(b.input_ids[t]) != row_toks[j]:
+                            sm_bad += 1
+                    if sorted(span_js) != list(range(m.score_start, m.score_end)):
+                        sm_bad += 1  # score map covers exactly the declared span
+            for qid, rec in audits[name].items():
+                for k, (bi, r) in enumerate(rec.batch_rows):
+                    b = batches[bi]
+                    m = b.row_meta[r]
+                    s, e, pl = (int(x) for x in b.segments[m.segment])
+                    toks = (b.input_ids[:pl].tolist() + b.input_ids[s:e].tolist()) \
+                        if pl > 0 else b.input_ids[s:e].tolist()
+                    if toks != rec.token_ids[k]:
+                        trace_bad += 1
+                    if tuple(rec.score_spans[k]) != (m.score_start, m.score_end):
+                        trace_bad += 1
+            if pos_bad or bound_bad or trace_bad or sm_bad:
+                failures.append(
+                    f"arm {name}: packed layout validation failed (positions_bad={pos_bad}, "
+                    f"bound_violations={bound_bad}, trace_mismatches={trace_bad}, "
+                    f"score_map_bad={sm_bad})")
+            checks.setdefault("packed_layout_audit", {})[name] = {
+                "batches": len(batches), "physical_widths": widths, "prefix_lens": prefixes,
+                "positions_bad": pos_bad, "bound_violations": bound_bad,
+                "trace_mismatches": trace_bad, "score_map_bad": sm_bad,
+            }
+            continue
         if spec["kind"] != "ordinary":
             continue
         batches = plan_ordinary(rows, max_rows=args.max_rows, max_context=ctx, pad_token_id=bos)
@@ -688,12 +929,38 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
             == (res.per_task[t].n_evaluated, res.per_task[t].n_correct)
             for t in results[baseline].per_task if t in res.per_task
         }
+        # per-task centered CORE drift (per-task c_t, not only the mean)
+        task_core_drift = max(
+            (abs(results[baseline].per_task[t].c_t - res.per_task[t].c_t)
+             for t in results[baseline].per_task
+             if t in res.per_task and results[baseline].per_task[t].n_evaluated > 0
+             and res.per_task[t].n_evaluated > 0),
+            default=0.0,
+        )
+        # actual execution counts of this arm vs the baseline (unique vs
+        # ordinary tokens, forwards, head/attention calls, crops/skips)
+        bc, cc = results[baseline].counts, res.counts
+        counts_cmp = {
+            f: {"this": getattr(cc, f), "baseline": getattr(bc, f)}
+            for f in ("batches", "forwards", "head_calls", "attention_calls",
+                      "projected_states", "rows", "unique_tokens", "logical_tokens",
+                      "max_width", "cropped_rows", "questions_skipped", "questions_evaluated")
+        }
+        # same inputs => same logical (ordinary) token count across strategies
+        logical_equal = bc.logical_tokens == cc.logical_tokens
+        if not logical_equal:
+            failures.append(
+                f"parity {baseline} vs {name}: logical token counts differ on identical inputs "
+                f"({bc.logical_tokens} vs {cc.logical_tokens})")
         if agreement < WINNER_AGREEMENT_FAIL:
             failures.append(f"parity {baseline} vs {name}: winner agreement {agreement} < 1.0")
         if lm_total and lm_agreement < 1.0:
             failures.append(f"parity {baseline} vs {name}: LM decision agreement {lm_agreement} < 1.0")
         if core_drift > CORE_DRIFT_FAIL:
             failures.append(f"parity {baseline} vs {name}: CORE drift {core_drift} > {CORE_DRIFT_FAIL}")
+        if task_core_drift > CORE_DRIFT_FAIL:
+            failures.append(
+                f"parity {baseline} vs {name}: per-task CORE drift {task_core_drift} > {CORE_DRIFT_FAIL}")
         if max_nll > NLL_DRIFT_FAIL:
             failures.append(f"parity {baseline} vs {name}: option NLL drift {max_nll} > {NLL_DRIFT_FAIL}")
         if not all(task_counts_equal.values()):
@@ -701,7 +968,10 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         parity["per_arm"][name] = {
             "winner_agreement": agreement, "lm_decision_agreement": lm_agreement,
             "max_option_nll_drift": max_nll, "core_drift": core_drift,
+            "per_task_core_drift": task_core_drift,
             "per_task_counts_equal": all(task_counts_equal.values()) if task_counts_equal else False,
+            "logical_tokens_equal": logical_equal,
+            "counts_vs_baseline": counts_cmp,
         }
     return parity
 
@@ -714,10 +984,10 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         prog="benchmarks/run.py",
-        description="B0 minimal common benchmark runner (tiny CPU smoke by default; "
-                    "results stay under the git-ignored .tmp workdir).",
+        description="B1 incremental experiment arms in the ONE benchmark runner "
+                    "(tiny CPU smoke by default; results stay under the git-ignored .tmp workdir).",
     )
-    p.add_argument("--workdir", default=str(REPO / ".tmp" / "codex" / "b0" / "run1"),
+    p.add_argument("--workdir", default=str(REPO / ".tmp" / "codex" / "b1" / "run1"),
                    help="disposable workdir (git-ignored .tmp) for bundle/artifact/cache/results")
     p.add_argument("--device", default="cpu", choices=["cpu", "mps"],
                    help="cpu default; mps only where available and serialized; no CUDA without authorization")
@@ -726,7 +996,7 @@ def parse_args(argv=None):
     p.add_argument("--max-context", type=int, default=MAX_LOGICAL_CONTEXT, help="token/logical-context budget")
     p.add_argument("--repeats", type=int, default=3, help="matched warm repetitions per arm/load")
     p.add_argument("--warmups", type=int, default=1, help="untimed warmup passes per arm (setup/JIT separation)")
-    p.add_argument("--arms", default="reference,ordinary,torch-oracle,rank",
+    p.add_argument("--arms", default="reference,ordinary,torch-oracle,packed,rank",
                    help="comma-separated subset of: " + ",".join(ARM_SPECS))
     p.add_argument("--reader", default="auto", choices=["auto", "python", "rust"],
                    help="prepared-reader backend; auto records the actual backend, rust is strict")

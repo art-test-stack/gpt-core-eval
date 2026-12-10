@@ -392,65 +392,10 @@ EXPECTED = json.loads(r"""
     ],
     "delimiter": "\nAnswer: "
    },
-   {
-    "task": "schema_task",
-    "question_id": "schema_task/0",
-    "source_index": 0,
-    "type": "schema",
-    "prompt": " mat.",
-    "choices": [
-     "The cat sat on the mat.",
-     "The cat sat under the mat."
-    ],
-    "gold": 0,
-    "full": "",
-    "demo_ids": [],
-    "delimiter": " "
-   },
-   {
-    "task": "schema_task",
-    "question_id": "schema_task/1",
-    "source_index": 1,
-    "type": "schema",
-    "prompt": " south.",
-    "choices": [
-     "Birds fly south.",
-     "Worms crawl south."
-    ],
-    "gold": 1,
-    "full": "",
-    "demo_ids": [],
-    "delimiter": " "
-   },
-   {
-    "task": "schema_task",
-    "question_id": "schema_task/2",
-    "source_index": 2,
-    "type": "schema",
-    "prompt": " E",
-    "choices": [
-     "A B E",
-     "C D E"
-    ],
-    "gold": 0,
-    "full": "",
-    "demo_ids": [],
-    "delimiter": " "
-   },
-   {
-    "task": "lm_task",
-    "question_id": "lm_task/1",
-    "source_index": 1,
-    "type": "lm",
-    "prompt": "Line one\nLine two Line three\n\nOnce upon a time",
-    "choices": [],
-    "gold": -1,
-    "full": "Line one\nLine two Line three\n\nOnce upon a time there was a dragon.",
-    "demo_ids": [
-     "lm_task/3"
-    ],
-    "delimiter": " "
-   },
+   "schema_task/0",
+   "schema_task/1",
+   "schema_task/2",
+   "lm_task/1",
    {
     "task": "lm_task",
     "question_id": "lm_task/0",
@@ -479,30 +424,8 @@ EXPECTED = json.loads(r"""
     ],
     "delimiter": " "
    },
-   {
-    "task": "lm2_task",
-    "question_id": "lm2_task/0",
-    "source_index": 0,
-    "type": "lm",
-    "prompt": "Who wrote Hamlet?\nAnswer:",
-    "choices": [],
-    "gold": -1,
-    "full": "Who wrote Hamlet?\nAnswer: Shakespeare",
-    "demo_ids": [],
-    "delimiter": "\nAnswer: "
-   },
-   {
-    "task": "lm2_task",
-    "question_id": "lm2_task/1",
-    "source_index": 1,
-    "type": "lm",
-    "prompt": "Largest planet?\nAnswer:",
-    "choices": [],
-    "gold": -1,
-    "full": "Largest planet?\nAnswer: Jupiter",
-    "demo_ids": [],
-    "delimiter": "\nAnswer: "
-   }
+   "lm2_task/0",
+   "lm2_task/1"
   ],
   "tasks": [
    {
@@ -541,6 +464,13 @@ EXPECTED = json.loads(r"""
  }
 }
 """)
+# Question-ID references reuse field-for-field identical frozen full rows; the
+# remaining cap3 literals retain cap-dependent prompts and demonstrations.
+_FULL_EXPECTED_ROWS = {row["question_id"]: row for row in EXPECTED["full"]["rows"]}
+EXPECTED["cap3"]["rows"] = [
+    _FULL_EXPECTED_ROWS[row] if isinstance(row, str) else row
+    for row in EXPECTED["cap3"]["rows"]
+]
 
 
 def write_tiny_bundle(root):

@@ -791,6 +791,8 @@ class Runner:
             res = combine_results(results, strict=True)
         else:
             res = evaluate(**common)
+        if not audit:
+            return res
         calls = self.adapter.stats.attention_calls[attn_before:]
         if spec["attention_backend"] == "torch":
             tile_note = ("torch oracle: dense (T,T) mask per call — that is the executed-tile "
@@ -860,18 +862,36 @@ class Runner:
                 self.run_arm(name, ds, audit=False)
         samples = {name: [] for name in ok_arms}
         counts = {}
+        timed_runs = {name: [] for name in ok_arms}
         # repetition-outer / arm-inner interleaving: no cold-first-vs-warm-second bias
         for rep in range(a.repeats):
             for name in ok_arms:
                 sync_device(self.device)
+                attn_before = len(self.adapter.stats.attention_calls)
                 t0 = time.perf_counter()
                 res = self.run_arm(name, ds, audit=False)
                 sync_device(self.device)
                 t1 = time.perf_counter()
                 samples[name].append(t1 - t0)
                 counts[name] = asdict(res.counts)
+                calls = self.adapter.stats.attention_calls[attn_before:]
+                evidence = {}
+                for key, detail in (("attention", res.attention_backend_detail),
+                                    ("scoring", res.scoring_backend_detail)):
+                    detail = detail or {}
+                    kernel_calls = int(detail.get("kernel_calls", 0))
+                    if detail.get("backend") in ("metal", "cuda"):
+                        kernel_calls -= int(detail.get("warmup_kernel_calls", 0))
+                    evidence[key] = {"backend": detail.get("backend"),
+                                     "kernel_calls": kernel_calls}
+                timed_runs[name].append({
+                    "counts": counts[name], "backend_calls": evidence,
+                    "attention": {"op_calls": len(calls),
+                                  "query_tokens_executed": sum(int(c["T"]) for c in calls)},
+                })
         self.timing = {name: _timing_dict(samples[name]) for name in ok_arms}
         self.timed_counts = counts
+        self.timed_runs = timed_runs
         for name in ok_arms:
             t = self.timing[name]
             print(f"[time] {name}: median {t['median']:.4f}s min {t['min']:.4f}s "
@@ -907,6 +927,7 @@ class Runner:
             if name in self.timing:
                 entry["timing_seconds"] = self.timing[name]
                 entry["timed_counts"] = self.timed_counts[name]
+                entry["timed_runs"] = self.timed_runs[name]
             arms[name] = entry
         # packed-vs-ordinary accounting on identical inputs (same logical tokens)
         packing = {}

@@ -1,80 +1,30 @@
-"""K2a — FA4 sparse tile metadata (CPU-verifiable), matching the actual pinned
-block-sparse interface ``BlockSparseTensorsTorch``.
+"""CPU classification of compact K2a FA4 sparse tile metadata.
 
-This module produces **only compact per-tile metadata** for the FA4 block-sparse
-forward; it contains no CUDA/DSL code and no execution path (that is K2b).  It
-reuses the K1 batch metadata (:func:`branch_mask.build_metadata`, 3 x ``(T,)``
-int32 aux tensors built once per batch) and the common C3 layout — no second
-layout framework — and classifies each ``(q_tile, k_tile)`` pair for the actual
-kernel tile dimensions as **fully visible** (goes to ``full_block_idx``, the
-kernel runs it with ``mask_mod=None``), **partial** (goes to ``mask_block_idx``,
-the kernel applies the K1 element ``branch_mask_mod``), or **fully invisible**
-(skipped entirely).  No ``O(T^2)`` dense mask is ever produced as metadata or
-fed to the kernel; the classification scratch is a transient ``tile_m x T`` CPU
-chunk, and the emitted tensors are ``O(M * max_entries)`` int32.  A CPU oracle
-(:func:`expand_sparse_visibility`) may expand a tiny dense mask to *verify*
-exact equality with the independent token-level connectivity (L1
-``core_eval.attention.build_visibility`` / K1 ``expand_visibility``).
+Uses the K1 pins and three aux vectors from branch_mask.py. Classification
+uses tile_m×T scratch. O(M×max_entries) int32 metadata reaches the kernel.
+The dense expansion is a diagnostic checked against the independent L1 oracle.
 
-Pinned upstream (TODO.md §14, K0-FA4 record — same pins as K1
-``branch_mask.py``):
+Pinned flash_attn/cute contracts:
+* block_sparsity.py::BlockSparseTensorsTorch uses cnt(B,H,M), idx(B,H,M,E),
+  optional full lists, block_size and optional varlen fields. Fixed-length counts
+  are 3D, indices 4D, and E<=N. Readers use entries before cnt. Batch/head dimensions
+  may broadcast. The single packed batch emits (1,1,M,...) for native GQA;
+  cu_total_m_blocks/cu_block_idx_offsets stay None on this fixed-length path.
+* normalize_block_sparse_config requires block_size[1]==tile_n on SM90
+  (allow_kv_subtile=False), and block_size[0] a multiple of q_stage*tile_m.
+  Our q_stage is 1, with one sparse block per kernel tile.
+* compute_block_sparsity.py::BlockSparsityKernel classifies real pairs only:
+  all visible -> full list, some visible -> mask list, none -> skipped.
+* block_sparse_utils.py::consume_block_sparse_loads runs full-list blocks with
+  mask_mod=None and mask-list blocks with the K1 predicate. Lists are ascending:
+  mask_seqlen applies to the first processed (last stored) block, ensuring the
+  tail KV block masks padded lanes. Full therefore means all REAL pairs visible.
+* interface.py::_tile_size_fwd_sm90 uses the non-causal rule because mask_mod
+  forces causal=False/local=False. sm90_fwd_tile_size mirrors that rule with
+  head_dim_v==head_dim and the sparse block-size feedback.
 
-* kernels-community @ ``4003e9fbc75c7c769d32ba85c3d3c3c677159ea3``
-  (``flash-attn4`` project, vendored byte-identical from Dao-AILab);
-* Dao-AILab/flash-attention @ ``9d61d35ba876834539af7df369fbabef1ad1e5d7``
-  (``flash_attn/cute/`` CuTe DSL), version ``4.0.0.beta30``;
-* HF Hub ``kernels/kernels-community`` flash-attn4 rev
-  ``6f0a3157b30853ce92fca25800538a57d82383cc``.
-
-Verified interface facts at the pins (source references, Dao-AILab pin):
-
-* ``flash_attn/cute/block_sparsity.py::BlockSparseTensorsTorch`` — fields
-  ``mask_block_cnt (B,H,M)``, ``mask_block_idx (B,H,M,max_entries)``,
-  optional ``full_block_cnt/full_block_idx``, optional varlen
-  ``cu_total_m_blocks``/``cu_block_idx_offsets``, plus ``block_size``.
-  ``infer_block_sparse_expected_shapes``: fixed-length ``cnt`` must be 3D
-  ``(B,H,M)``, ``idx`` 4D ``(B,H,M,E)`` with ``E <= N`` ("compact block sparse
-  indices: FA4 only accesses indices 0..cnt-1 per query tile"); batch/head
-  dims may be 1 and are broadcast (``_expand_sparsity_tensor``).
-* SM90 constraints: ``normalize_block_sparse_config`` requires
-  ``block_size[1] % tile_n == 0`` and, with ``allow_kv_subtile=False`` on SM90
-  (``interface.py``: ``allow_kv_subtile=arch // 10 in [10, 11]``), effectively
-  ``block_size[1] == tile_n``; ``block_size[0]`` must be a multiple of
-  ``q_stage * tile_m`` (``q_stage == 1`` on SM90 forward).  We therefore emit
-  ``block_size == (tile_m, tile_n)`` — one sparse block per kernel tile.
-* ``interface.py::_flash_attn_fwd``: with ``pack_gqa`` (GQA, auto when
-  ``qhead_per_kvhead > 1``) the block-sparse head dim must be 1 (broadcast) —
-  visibility is head-independent, so we emit ``(1, 1, M, ...)`` and GQA is
-  handled natively.  Varlen (``cu_seqlens_q``) would require
-  ``cu_total_m_blocks`` (and ``cu_block_idx_offsets`` with varlen K); the C5
-  single packed sequence uses batch size 1 with ``cu_seqlens=None``, i.e. the
-  fixed-length path, so those fields stay ``None`` here.
-* ``flash_attn/cute/compute_block_sparsity.py::BlockSparsityKernel`` — the
-  upstream on-GPU classifier; its semantics are mirrored exactly by
-  :func:`classify_tiles`: per ``(m_block, n_block)`` over **real pairs only**
-  (``q < seqlen_q``, ``k < seqlen_k``) — partial if any masked and any
-  unmasked (→ ``mask_block_idx``), full if all unmasked (→ ``full_block_idx``),
-  skipped if all masked.  Indices are written in **ascending** n_block order
-  (loop ascending, packed left).
-* ``flash_attn/cute/block_sparse_utils.py::consume_block_sparse_loads`` (SM90
-  path, ``flash_fwd_sm90.py``) — full-list blocks run with
-  ``mask_mod=None``; mask-list blocks run with the element ``mask_mod``.
-  ``mask_seqlen=True`` is applied to the **first processed** block of each
-  list, i.e. the **last stored** index, so ascending storage guarantees the
-  tail KV block (the only one that can contain ``k >= T`` lanes) gets its
-  out-of-range lanes masked by the kernel.  "Fully visible" therefore means
-  every *real* pair in the tile is permitted; padded lanes never leak.
-* ``interface.py::_tile_size_fwd_sm90`` — SM90 forward tile sizes.  Because a
-  ``mask_mod`` forces ``causal=False, local=False``
-  (``_resolve_causal_local_window``), the applicable rule is the non-causal
-  one; :func:`sm90_fwd_tile_size` mirrors it (head_dim_v == head_dim, as K1
-  requires ``k.shape[2] == q.shape[2]``).
-
-Packing used (same as K1): one packed sequence, batch size 1, over the
-original contiguous unique ``(T, H, D)`` Q/K/V.  Metadata is built **once per
-(batch, tile-size, window) config** and cached (:class:`SparseMetadataCache`),
-so identical layers share it — never rebuilt per layer.
-"""
+Original unique (T,H,D) Q/K/V remain one packed batch-1 sequence. Metadata caches
+reuse identical (batch,tile-size,window) configurations across layers."""
 
 from __future__ import annotations
 
@@ -90,6 +40,7 @@ try:  # package import (tests, runtime)
         FA4_VERSION,
         KERNELS_COMMUNITY_PIN,
         BranchMaskMetadata,
+        _visibility_chunk,
         build_metadata,
         validate_layout,
         window_scalar,
@@ -101,6 +52,7 @@ except ImportError:  # direct file import with fa4/ on sys.path
         FA4_VERSION,
         KERNELS_COMMUNITY_PIN,
         BranchMaskMetadata,
+        _visibility_chunk,
         build_metadata,
         validate_layout,
         window_scalar,
@@ -295,13 +247,7 @@ def classify_tiles(
     mask_lists: list[list[int]] = []
     for m in range(M):
         q0, q1 = m * tile_m, min((m + 1) * tile_m, T)
-        q = torch.arange(q0, q1)
-        # vis[q, k] for k in [0, T) — the K1 predicate, chunked over q-tiles
-        same_segment = seg_id[None, :] == seg_id[q][:, None]
-        in_shared_prefix = idx[None, :] < pl[q][:, None]
-        causal = pos[None, :] <= pos[q][:, None]
-        in_window = (pos[q][:, None] - pos[None, :]) < w
-        vis = (same_segment | in_shared_prefix) & causal & in_window  # (qm, T)
+        vis = _visibility_chunk(seg_id, pl, pos, idx, w, slice(q0, q1))
         fulls: list[int] = []
         masks: list[int] = []
         for n in range(N):
@@ -496,12 +442,7 @@ def expand_sparse_visibility(
             k0, k1 = n * tile_n, min((n + 1) * tile_n, T)
             vis[q0:q1, k0:k1] = True
         if mask_lists[m]:
-            q = torch.arange(q0, q1)
-            same_segment = seg_id[None, :] == seg_id[q][:, None]
-            in_shared_prefix = idx[None, :] < pl[q][:, None]
-            causal = pos[None, :] <= pos[q][:, None]
-            in_window = (pos[q][:, None] - pos[None, :]) < w
-            pred = (same_segment | in_shared_prefix) & causal & in_window
+            pred = _visibility_chunk(seg_id, pl, pos, idx, w, slice(q0, q1))
             for n in mask_lists[m]:
                 k0, k1 = n * tile_n, min((n + 1) * tile_n, T)
                 vis[q0:q1, k0:k1] = pred[:, k0:k1]

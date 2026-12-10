@@ -1,54 +1,9 @@
-"""E1+E2 tests — the ordinary AND packed CORE evaluator (src/core_eval/evaluator.py).
+"""Evaluator integration against independent stock and native forwards.
 
-Deterministic small CPU tests with a tiny REAL HF-style causal LM within the
-laptop limits (2 layers, d_model/depth = 32/2 = 16 <= 32, 2 query heads,
-context <= 258, <= 4 rows per forward incl. expanded options) plus the
-D3-style staged tiny artifact built by the real D1 builder.  E2 sections also
-exercise a tiny REAL GPT-Lab DenseTransformer (benchmarks/gptlab.py adapter)
-when CORE_EVAL_GPTLAB_SRC points at a gpt-lab checkout.
-
-Stock reference (pinned, read-only on disk at
-rewrite-d1/.tmp/codex/d1/nanochat @ 92d63d4e8bb4df75c3b71618f31ddde2378b2bcd):
-nanochat/core_eval.py (evaluate_example / forward_model / stack_sequences)
-and scripts/base_eval.py (evaluate_core: a_t, c_t = (a_t - b_t)/(1 - b_t),
-CORE = mean_t(c_t), random baseline stored as a fraction by the D1 builder).
-``stock_reference`` below re-implements that pinned math independently and
-batches ONE QUESTION at a time (the allowed stock reference); the evaluator
-under test cross-question batches through the same S1 scoring path.
-
-Covered (E1): exact sample identities / MC-schema mean conditional NLLs / LM
-decisions / random-baseline correction / per-task score and CORE vs stock;
-ordinary single-question vs cross-question batches identical; distributed
-reduction with deterministic uneven/empty shard fixtures (hand-computed
-expected values, count-based not average-of-rank-averages); bound enforcement
-and actual forward/head call counts; audit records; eval/train state and
-attention-registry restoration on normal and exceptional exit; cap/config
-validation; MPS tiny-model correctness if available.
-
-Covered (E2, packed strategy): packed vs ordinary vs independent native
-teacher-forced rows — identical winners/LM decisions, per-token NLLs, mean
-NLLs, selected logits, input identities, score spans; branch-local positions
-and exact score maps of L1 plan_packed; sibling and other-question perturbation
-isolation; native attention restored even when the forward throws; HF
-sliding_window and GPT-Lab window_sizes (right==0) through the packed path with
-the C5 left-only normalized window, right!=0 rejected with
-UnsupportedModelError before forward; GQA / nondefault scale / logits softcap /
-GPT-Lab logits softcap through the packed path; packed vs ordinary stock CORE
-equality incl. distributed shards; unique vs ordinary token counts; actual
-forward/head/attention-call instrumentation; MPS packed correctness if
-available.
-
-Covered (I1, TODO §11): ``attention_backend="metal"`` integrates the reviewed
-K4a native Metal op into the packed evaluator path — unknown backend names and
-non-MPS hardware/unsupported dtypes rejected before any forward (original load
-error chained, no silent fallback); tiny end-to-end MPS parity packed-metal vs
-torch-oracle vs native independent rows (winners/LM decisions identical, CORE
-unchanged, NLL drift within tolerance); actual kernel execution counted via
-the K4a binding's ``kernel_stats`` (python_calls == substituted calls,
-kernel_calls == warmup + layer dispatches, metadata device transfer once per
-batch); distributed combine merges the backend evidence.
-
-Run: PYTHONPATH=src <venv-with-torch+transformers+pyarrow+pytest>/bin/python -m pytest tests/test_evaluator.py -q
+Real CPU models obey the laptop limits in AGENTS.md. ``stock_reference`` pins
+nanochat @ 92d63d4e8bb4df75c3b71618f31ddde2378b2bcd, including mean conditional
+NLL, LM all-token greedy matching and task centering. Acceptance coverage is
+specified in TODO.md E1/E2/I1/R2; prepared GPU commands live in benchmarks/QH100.md.
 """
 
 from __future__ import annotations
@@ -606,14 +561,19 @@ def test_real_hf_tokenizer_source_evaluation(tmp_path, strategy):
         [float(F.cross_entropy(logits[0, 1:2], torch.tensor([3])))], abs=1e-6)
 
 
-@pytest.mark.parametrize("reference", [False, True])
-def test_audit_option_ids_follow_token_and_span_order(prepared, model, tok, reference):
+@pytest.mark.parametrize("mode", ["reference", "exact", "rank"])
+@pytest.mark.parametrize("forced_tie", [False, True])
+def test_audit_option_ids_follow_token_and_span_order(prepared, model, tok, mode, forced_tie):
     prepared.options[:3] = [2, 0, 1]
-    if reference:
+    if forced_tie:
+        with torch.no_grad():
+            model.lm_head.weight.zero_()  # uniform native logits: every target NLL is log(vocab)
+    if mode == "reference":
         from benchmarks.reference import native_reference
         result = native_reference(ModelAdapter(model, tok), prepared, max_rows=1, audit=True)
     else:
-        result = evaluate(model, tok, prepared, device="cpu", max_rows=1, audit=True)
+        result = evaluate(model, tok, prepared, device="cpu", max_rows=1, scoring=mode,
+                          strategy="packed" if mode == "rank" else "ordinary", audit=True)
     for record in result.audit:
         rows = [r for r in prepared.rows() if r.question_id == record.question_id]
         assert list(zip(record.option_ids, record.token_ids, record.score_spans)) == [
@@ -623,6 +583,13 @@ def test_audit_option_ids_follow_token_and_span_order(prepared, model, tok, refe
             assert record.option_ids == [2, 0, 1]
             assert record.option_scores == pytest.approx(record.event_nlls, abs=1e-6)
             assert record.winner == min(zip(record.event_nlls, record.option_ids))[1]
+            assert len({batch for batch, _ in record.batch_rows}) == 3
+            assert all(row == 0 for _, row in record.batch_rows)
+            assert record.score_kind == "nll"  # split options require exact fallback, even in rank mode
+            if forced_tie:
+                assert len(set(record.option_scores)) == 1
+                assert record.option_scores == pytest.approx([math.log(model.config.vocab_size)] * 3)
+                assert record.winner == 0  # evaluator returns the lowest tied option ID, not position 0's ID 2
 
 
 @pytest.mark.parametrize("strategy", ["ordinary", "packed"])
@@ -664,6 +631,16 @@ def test_nonfinite_scores_rejected(prepared, model, tok, strategy, value):
     with pytest.raises(EvaluatorError, match="nonfinite"):
         evaluate(model, tok, prepared, device="cpu", strategy=strategy,
                  attention_backend="torch")
+
+
+@pytest.mark.parametrize("scoring", ["exact", "rank"])
+def test_scoring_rejects_target_in_padded_vocab(prepared, model, tok, scoring):
+    from core_eval.scoring import ScoringError
+
+    model.config.vocab_size = 127  # embedding/head storage still has 128 rows
+    prepared.token_ids[int(prepared.row_offsets[1]) - 1] = 127
+    with pytest.raises(ScoringError, match="target.*trimmed valid vocab"):
+        evaluate(model, tok, prepared, device="cpu", strategy="packed", scoring=scoring)
 
 
 def test_stock_parity_native_attention(prepared, model, tok):
@@ -1349,18 +1326,9 @@ def test_hf_sliding_window_through_packed_path(prepared, tok, monkeypatch):
 def test_gptlab_window_sizes_through_packed_path(tmp_path, tok):
     """GPT-Lab window_sizes with right==0 work through the packed path; a
     right!=0 window is rejected with UnsupportedModelError before any forward."""
-    pytest.importorskip("gpt_lab.model.gpt", reason="gpt-lab source not available; set CORE_EVAL_GPTLAB_SRC")
-    from gpt_lab.model.gpt import DenseTransformer
-    from gpt_lab.utils.schemas import TransformerConfig
+    from test_model import make_gptlab_model
 
-    torch.manual_seed(1234)
-    cfg = TransformerConfig(
-        vocab_size=100, max_context=32, d_model=32, d_ffn=64,
-        n_heads=2, n_kv_heads=1, n_layers=2, d_head=16,
-        window_pattern="SS", window_size=4, attn_impl="sdpa", softcap=12.0,
-    )
-    model = DenseTransformer(cfg).to("cpu")
-    model.init_weights()
+    model, _ = make_gptlab_model(n_kv_heads=1, window_pattern="SS", window_size=4, softcap=12.0)
     with torch.no_grad():
         for block in model.blocks:
             block.attention.o_proj.weight.normal_(0, 0.1)
@@ -1388,16 +1356,7 @@ def test_gptlab_window_sizes_through_packed_path(tmp_path, tok):
     ap = {a.question_id: a for a in rp.audit}
     ao = {a.question_id: a for a in ro.audit}
     _compare_audits({a.question_id: a for a in multi.audit}, ao, tol=1e-5, label="GPT-Lab padded rows")
-    assert set(ap) == set(ao)
-    max_d = 0.0
-    for q in ap:
-        assert ap[q].winner == ao[q].winner and ap[q].correct == ao[q].correct, q
-        assert ap[q].token_ids == ao[q].token_ids and ap[q].score_spans == ao[q].score_spans, q
-        for x, y in zip(ap[q].event_nlls, ao[q].event_nlls):
-            max_d = max(max_d, abs(x - y))
-        if ap[q].kind == "lm":
-            assert ap[q].greedy_tokens == ao[q].greedy_tokens, q
-    assert max_d < 1e-5
+    max_d = _compare_audits(ap, ao, tol=1e-5, label="GPT-Lab window packed vs native")
     assert rp.core == ro.core
     assert rp.counts.unique_tokens < rp.counts.logical_tokens
     print(f"GPT-Lab SS window packed: core {rp.core:.6f} == native rows, max NLL diff {max_d:.2e}, "
@@ -1423,6 +1382,7 @@ def _compare_audits(a_packed, a_ref, *, tol, label):
         assert a_packed[q].winner == a_ref[q].winner, q
         assert a_packed[q].correct == a_ref[q].correct, q
         assert a_packed[q].score_spans == a_ref[q].score_spans, q
+        assert a_packed[q].token_ids == a_ref[q].token_ids, q
         assert len(a_packed[q].event_nlls) == len(a_ref[q].event_nlls), q
         assert len(a_packed[q].option_scores) == len(a_ref[q].option_scores), q
         for x, y in zip(a_packed[q].option_scores, a_ref[q].option_scores):
@@ -1705,14 +1665,7 @@ def test_packed_big_dataset_stock_core_and_distributed(big_prepared, model, tok)
     rp = evaluate(model, tok, big_prepared, device="cpu", strategy="packed", attention_backend="torch", audit=True)
     a_o = {a.question_id: a for a in ro.audit}
     a_p = {a.question_id: a for a in rp.audit}
-    assert set(a_o) == set(a_p)
-    max_d = 0.0
-    for q in a_p:
-        assert a_p[q].winner == a_o[q].winner and a_p[q].correct == a_o[q].correct, q
-        assert a_p[q].token_ids == a_o[q].token_ids, q
-        for x, y in zip(a_p[q].option_scores, a_o[q].option_scores):
-            max_d = max(max_d, abs(x - y))
-    assert max_d < 1e-5
+    max_d = _compare_audits(a_p, a_o, tol=1e-5, label="big packed vs ordinary")
     assert rp.core == ro.core  # winners identical -> integer aggregates identical
     assert {t: (x.n_correct, x.n_evaluated) for t, x in rp.per_task.items()} == {
         t: (x.n_correct, x.n_evaluated) for t, x in ro.per_task.items()}
@@ -1725,11 +1678,6 @@ def test_packed_big_dataset_stock_core_and_distributed(big_prepared, model, tok)
           f"vs logical {rp.counts.logical_tokens}")
 
     # distributed packed shards combine to the same global CORE
-    qids, seen = [], set()
-    for q in big_prepared.question_ids:
-        if q not in seen:
-            seen.add(q)
-            qids.append(q)
     W = 3
     ranks = [evaluate(model, tok, big_prepared, device="cpu", strategy="packed", attention_backend="torch",
                       rank_id=r, world_size=W) for r in range(W)]
@@ -1897,39 +1845,20 @@ def test_metal_strict_load_error_surfaces_mps_if_available(prepared, tok, monkey
 
 def gptlab_rows():
     """tiny_rows with uppercase/digit/punct-only text (TinyTokenizer ids < 100)."""
-    return [
-        dict(task="mcq", question_id="mcq/0", source_index=0, type="mc",
-             prompt="Q0? ", choices=["Q0? A", "Q0? B", "Q0? C"], gold=1, full="",
-             demo_ids=[], delimiter=" "),
-        dict(task="mcq", question_id="mcq/1", source_index=1, type="mc",
-             prompt="Q1? ", choices=["Q1? XX", "Q1? YY"], gold=0, full="",
-             demo_ids=[], delimiter=" "),
-        dict(task="schemaq", question_id="schemaq/0", source_index=0, type="schema",
-             prompt="", choices=["CTX1 CONT", "CTX2 CONT"], gold=0, full="",
-             demo_ids=[], delimiter=" "),
-        dict(task="lmq", question_id="lmq/0", source_index=0, type="lm",
-             prompt="CTX", choices=[], gold=-1, full="CTX ANS",
-             demo_ids=[], delimiter=" "),
-    ]
+    rows = tiny_rows()
+    rows[1].update(choices=["Q1? XX", "Q1? YY"], demo_ids=[])
+    rows[2]["choices"] = ["CTX1 CONT", "CTX2 CONT"]
+    rows[3].update(prompt="CTX", full="CTX ANS")
+    return rows
 
 
 def test_gptlab_packed_vs_native_rows(tmp_path, tok):
     """Real tiny GPT-Lab model (benchmarks/gptlab.py adapter, GQA + logits
     softcap) through the public packed evaluator vs independent ordinary
     teacher-forced native rows."""
-    pytest.importorskip("gpt_lab.model.gpt", reason="gpt-lab source not available; set CORE_EVAL_GPTLAB_SRC")
-    from gpt_lab.model.gpt import DenseTransformer
-    from gpt_lab.utils.schemas import TransformerConfig
+    from test_model import make_gptlab_model
 
-    torch.manual_seed(1234)
-    cfg = TransformerConfig(
-        vocab_size=100, max_context=32, d_model=32, d_ffn=64,
-        n_heads=2, n_kv_heads=1, n_layers=2, d_head=16,
-        window_pattern="L", attn_impl="sdpa", softcap=18.0,
-    )
-    model = DenseTransformer(cfg).to("cpu")
-    model.init_weights()
-    model.eval()
+    model, _ = make_gptlab_model(n_kv_heads=1)
     art = make_artifact(tmp_path / "art", "cap16", 16, gptlab_rows(), TINY_TASKS)
     ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
     adapter = gptlab_glue.gptlab_adapter(model, tok)
@@ -2332,6 +2261,11 @@ def test_r2_skipped_question_breaks_variance(tmp_path, tok, model):
     assert math.isnan(tr.var_a) and "skipped" in tr.var_reason
     assert not res.stratified.estimable and math.isnan(res.stratified.se)
     assert res.stratified.interval95 is None
+    combined = combine_results([
+        evaluate(model, tok, (art, "full"), device="cpu", attention_backend="native",
+                 ranks="hand", stratified_cap=2, rank_id=r, world_size=2) for r in range(2)])
+    assert combined.warnings == res.warnings
+    assert not combined.stratified.estimable and combined.stratified.n_selected == 2
     correct = {a.question_id: a.correct for a in res.audit}
     exp_a = 1.0 if correct["mcrop/1"] else 0.0
     assert tr.a_hat_t == pytest.approx(exp_a) and tr.raw_a_t == pytest.approx(exp_a)
@@ -2388,16 +2322,18 @@ def test_r2_alpha_weights_0_1_intermediate_and_no_extra_forward(strat_artifact, 
           f"forwards alpha-run {ra.counts.forwards} == stock {r_full.counts.forwards}")
 
 
-def test_r2_distributed_combine_stratified(strat_artifact, tok, model):
+@pytest.mark.parametrize("cap", [2, 4, 99])
+def test_r2_distributed_combine_stratified(strat_artifact, tok, model, cap):
     W = 2
     ranks_res = [
         evaluate(model, tok, (strat_artifact, "full"), device="cpu", attention_backend="native",
-                 ranks="hand", stratified_cap=4, rank_id=r, world_size=W)
+                 ranks="hand", stratified_cap=cap, rank_id=r, world_size=W)
         for r in range(W)
     ]
+    ranks_res[0].warnings.append("rank-local diagnostic")
     comb = combine_results(ranks_res)
     single = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
-                      attention_backend="native", ranks="hand", stratified_cap=4)
+                      attention_backend="native", ranks="hand", stratified_cap=cap)
     assert comb.selection == "stratified" and comb.stratified is not None
     assert comb.core == single.core
     # merged per-stratum counts sum to the single-rank totals; estimators recomputed
@@ -2407,12 +2343,14 @@ def test_r2_distributed_combine_stratified(strat_artifact, tok, model):
                (sr.n_selected, sr.n_evaluated, sr.n_correct)
         assert tr.a_hat_t == pytest.approx(sr.a_hat_t)
         assert tr.c_t == pytest.approx(sr.c_t)
-        assert tr.var_a == pytest.approx(sr.var_a)
+        assert tr.var_a == pytest.approx(sr.var_a, nan_ok=True)
     assert comb.stratified.c_alpha == pytest.approx(single.stratified.c_alpha)
-    assert comb.stratified.var == pytest.approx(single.stratified.var)
+    assert comb.stratified.var == pytest.approx(single.stratified.var, nan_ok=True)
     assert comb.stratified.estimable == single.stratified.estimable
     assert comb.stratified.rank_content_sha256 == single.stratified.rank_content_sha256
-    assert comb.stratified.n_selected == single.stratified.n_selected == 12
+    assert comb.stratified.n_selected == single.stratified.n_selected == {2: 6, 4: 12, 99: 14}[cap]
+    assert comb.stratified.warnings == single.stratified.warnings
+    assert comb.warnings == ["rank-local diagnostic", *single.warnings]
     print(f"R2 distributed: W=2 combined c_alpha={comb.stratified.c_alpha:.6f} == single-rank "
           f"{single.stratified.c_alpha:.6f}, var={comb.stratified.var:.6f}, "
           f"n_selected={comb.stratified.n_selected}")
@@ -2459,25 +2397,7 @@ def test_nonfinite_alpha_rejected_in_weighting_entry_points(strat_artifact, tok,
             operation()
 
 
-# --------------------------------------------------------------------------- #
-# I2 — output-scoring backend integration (TODO §11 I2)                        #
-#                                                                          #
-# Prepared (NOT run here — no CUDA on this Mac) GPU parity/benchmark         #
-# commands for Q-H100, after a K5 build of kernels/output_scoring with the   #
-# official kernel-builder on the CUDA host:                                  #
-#   kernels build kernels/output_scoring   # -> built artifact, e.g.        #
-#     <build>/output-scoring                                                  #
-#   CORE_EVAL_LOCAL_KERNELS=<build>/output-scoring <cudavenv>/bin/python \   #
-#     -m pytest kernels/output_scoring/tests/test_output_scoring.py -q       #
-#   CORE_EVAL_LOCAL_KERNELS=<build>/output-scoring PYTHONPATH=src \          #
-#     <cudavenv>/bin/python -m pytest tests/test_evaluator.py tests/test_scoring.py -q  #
-#   CORE_EVAL_LOCAL_KERNELS=<build>/output-scoring PYTHONPATH=src \          #
-#     <cudavenv>/bin/python -c "...evaluate(model, tok, ds, device='cuda',  #
-#     strategy='packed', attention_backend='torch', scoring_backend='cuda') #
-#     vs scoring_backend='torch' on identical inputs: winners/LM/core equal,#
-#     NLL drift within fp tolerance; result.scoring_backend_detail shows      #
-#     backend='cuda', kernel_calls>0, lse_calls == unique states..."         #
-# --------------------------------------------------------------------------- #
+# CUDA execution qualification is separate; see benchmarks/QH100.md.
 
 
 def test_scoring_backend_name_and_strict_rejection(prepared, tok):
@@ -2647,7 +2567,7 @@ def test_r2_uncertainty_validity(strata, point, variance, estimable, reason):
     sidecar = SimpleNamespace(strata_sizes=populations,
                              task_sizes={task: info["N_t"] for task, info in task_info.items()})
     report = evaluator_mod._finalize_stratified_report(
-        sidecar, counts, task_info, alpha=0.0, warnings=[],
+        sidecar, counts, task_info, alpha=0.0,
         proto=dict(ranks_name="counts", ranks_path="memory", rank_content_sha256="counts", cap=2))
     assert report.c_alpha == pytest.approx(point)
     assert report.estimable == estimable

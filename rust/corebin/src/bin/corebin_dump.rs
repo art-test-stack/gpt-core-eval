@@ -32,6 +32,17 @@ fn json_str(s: &str) -> String {
     out
 }
 
+fn json_numbers<T: std::fmt::Display>(values: &[T], out: &mut String) {
+    out.push('[');
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&value.to_string());
+    }
+    out.push(']');
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() != 2 {
@@ -67,63 +78,23 @@ fn main() {
         ",\"n_rows\":{},\"n_strings\":{},\"total_tokens\":{},\"strings_bytes\":{}",
         p.n_rows, p.n_strings, p.total_tokens, p.strings_bytes
     ));
-    out.push_str(",\"token_ids\":[");
-    for (i, t) in p.token_ids.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&t.to_string());
-    }
-    out.push_str("],\"row_offsets\":[");
-    for (i, v) in p.row_offsets.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&v.to_string());
-    }
-    out.push_str("],\"qid_idx\":[");
-    for (i, v) in p.qid_idx.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&v.to_string());
-    }
-    out.push_str("],\"task_idx\":[");
-    for (i, v) in p.task_idx.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&v.to_string());
-    }
-    out.push_str("],\"score_start\":[");
-    for (i, v) in p.score_start.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&v.to_string());
-    }
-    out.push_str("],\"score_end\":[");
-    for (i, v) in p.score_end.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&v.to_string());
-    }
-    out.push_str("],\"gold\":[");
-    for (i, v) in p.gold.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&v.to_string());
-    }
-    out.push_str("],\"cropped\":[");
-    for (i, v) in p.cropped.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&v.to_string());
-    }
-    out.push_str("],\"strings\":[");
+    out.push_str(",\"token_ids\":");
+    json_numbers(&p.token_ids, &mut out);
+    out.push_str(",\"row_offsets\":");
+    json_numbers(&p.row_offsets, &mut out);
+    out.push_str(",\"qid_idx\":");
+    json_numbers(&p.qid_idx, &mut out);
+    out.push_str(",\"task_idx\":");
+    json_numbers(&p.task_idx, &mut out);
+    out.push_str(",\"score_start\":");
+    json_numbers(&p.score_start, &mut out);
+    out.push_str(",\"score_end\":");
+    json_numbers(&p.score_end, &mut out);
+    out.push_str(",\"gold\":");
+    json_numbers(&p.gold, &mut out);
+    out.push_str(",\"cropped\":");
+    json_numbers(&p.cropped, &mut out);
+    out.push_str(",\"strings\":[");
     for (i, s) in p.strings.iter().enumerate() {
         if i > 0 {
             out.push(',');

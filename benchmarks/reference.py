@@ -1,13 +1,149 @@
 """Independent native HF Llama reference over already prepared CORE rows."""
 
+from contextlib import contextmanager
+from types import SimpleNamespace
+
 import torch
 import torch.nn.functional as F
 
 from core_eval.data import get_pad_token_id
 from core_eval.evaluator import (
-    EvalResult, EvaluatorError, ExecutionCounts, QuestionAudit, _aggregate, _core,
+    EvalResult, EvaluatorError, ExecutionCounts, QuestionAudit, TaskAggregate,
 )
-from core_eval.layout import MAX_LOGICAL_CONTEXT, MAX_ROWS_PER_FORWARD, plan_ordinary
+from core_eval.layout import MAX_LOGICAL_CONTEXT, MAX_ROWS_PER_FORWARD
+
+
+class NativeGeometryError(EvaluatorError):
+    """Observed benchmark geometry did not match the actual forward."""
+
+
+def _reference_rows(rows, context):
+    """Independent left crop; losing the first predictor empties the whole span."""
+    result = []
+    for row in rows:
+        shift = max(0, len(row.token_ids) - context)
+        start, end = row.score_start - shift, row.score_end - shift
+        if start < 1:
+            start = end = 1
+        result.append(SimpleNamespace(question_id=row.question_id, option=row.option,
+            kind=row.kind, gold=row.gold, task=row.task,
+            token_ids=tuple(row.token_ids[shift:]), score_start=start,
+            score_end=end,
+            original_length=len(row.token_ids), cropped=row.cropped or bool(shift)))
+    return result
+
+
+def _ordinary(rows, pad, width=None):
+    width = max(len(row.token_ids) for row in rows) if width is None else width
+    ids = torch.full((len(rows), width), pad, dtype=torch.long)
+    mask = torch.zeros_like(ids, dtype=torch.bool)
+    for i, row in enumerate(rows):
+        if len(row.token_ids) > width:
+            raise EvaluatorError("native reference row exceeds observed width")
+        ids[i, :len(row.token_ids)] = torch.tensor(row.token_ids)
+        mask[i, :len(row.token_ids)] = True
+    return SimpleNamespace(input_ids=ids, attention_mask=mask,
+        positions=torch.arange(width).repeat(len(rows), 1), row_meta=rows,
+        width=width, n_rows=len(rows), logical_tokens=int(mask.sum()))
+
+
+@contextmanager
+def observe_geometry(strategy, adapter):
+    """Untimed observation: retain identities/extents, never production semantics."""
+    import core_eval.evaluator as evaluator
+
+    name = "plan_packed" if strategy == "packed" else "plan_ordinary"
+    original = getattr(evaluator, name)
+    geometry = []
+    actual = []
+    forward = adapter.forward_hidden
+    had_override = "forward_hidden" in vars(adapter)
+
+    def observe_forward(ids, **kwargs):
+        segments = kwargs.get("segments")
+        actual.append((tuple(ids.shape), None if segments is None else segments.tolist()))
+        return forward(ids, **kwargs)
+
+    def observe(*args, **kwargs):
+        batches = original(*args, **kwargs)
+        for batch in batches:
+            geometry.append(dict(rows=[(m.question_id, m.option) for m in batch.row_meta],
+                width=int(batch.input_ids.shape[-1]),
+                segments=batch.segments.tolist() if strategy == "packed" else None,
+                row_segments=[m.segment for m in batch.row_meta],
+                forwarded=any(m.score_start < m.score_end for m in batch.row_meta)))
+        return batches
+
+    setattr(evaluator, name, observe)
+    adapter.forward_hidden = observe_forward
+    try:
+        yield geometry
+        expected = [((1 if strategy == "packed" else len(g["rows"]), g["width"]),
+                     g["segments"]) for g in geometry if g["forwarded"]]
+        if actual != expected:
+            raise NativeGeometryError("observed native geometry differs from actual trunk inputs")
+    finally:
+        setattr(evaluator, name, original)
+        if had_override:
+            adapter.forward_hidden = forward
+        else:
+            del adapter.forward_hidden
+
+
+def _matched_batches(dataset, geometry, packed, context, max_rows, pad):
+    if geometry is None:
+        raise EvaluatorError("missing observed native reference geometry")
+    canonical = {(r.question_id, r.option): r for r in _reference_rows(dataset.rows(), context)}
+    seen = []
+    for shape in geometry:
+        members, width = shape["rows"], shape["width"]
+        if not members or len(members) > max_rows or not 1 <= width <= context:
+            raise EvaluatorError("invalid observed native reference geometry")
+        try:
+            rows = [canonical[key] for key in members]
+        except KeyError as exc:
+            raise EvaluatorError("unknown observed native reference row") from exc
+        seen.extend(members)
+        if not packed:
+            yield _ordinary(rows, pad, width)
+            continue
+        segments = shape["segments"]
+        row_segments = shape["row_segments"]
+        if len(row_segments) != len(rows) or len(set(row_segments)) != len(rows):
+            raise EvaluatorError("invalid native reference row-to-branch membership")
+        root_width = segments[0][1] if segments and 0 not in row_segments else 0
+        ids, positions = [None] * width, [None] * width
+        occupancy = set()
+        for row, ordinal in zip(rows, row_segments):
+            if not 0 <= ordinal < len(segments):
+                raise EvaluatorError("invalid native reference branch ordinal")
+            start, end, prefix = segments[ordinal]
+            if (not 0 <= prefix <= start <= end <= width or
+                    (prefix and prefix != root_width) or
+                    end - start + prefix != len(row.token_ids)):
+                raise EvaluatorError("invalid native reference branch extent")
+            path = list(range(prefix)) + list(range(start, end))
+            for logical, physical in enumerate(path):
+                value = row.token_ids[logical]
+                if ids[physical] is not None and (ids[physical], positions[physical]) != (value, logical):
+                    raise EvaluatorError("incompatible native reference shared prefix")
+                ids[physical], positions[physical] = value, logical
+            occupancy.add(ordinal)
+            row.segment = ordinal
+        # Branches must partition physical storage, with at most one shared root.
+        expected = 0
+        for ordinal, (start, end, prefix) in enumerate(segments):
+            if start != expected or not start <= end <= width:
+                raise EvaluatorError("invalid native reference segment partition")
+            if ordinal not in occupancy and (ordinal != 0 or start != 0 or prefix != 0):
+                raise EvaluatorError("unowned native reference segment")
+            expected = end
+        if expected != width or any(value is None for value in ids):
+            raise EvaluatorError("incomplete native reference branch occupancy")
+        yield SimpleNamespace(input_ids=torch.tensor(ids), positions=torch.tensor(positions),
+            segments=torch.tensor(segments), row_meta=rows)
+    if len(seen) != len(set(seen)) or set(seen) != set(canonical):
+        raise EvaluatorError("incomplete or duplicate native reference membership")
 
 
 def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=False):
@@ -41,8 +177,15 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
     try:
         with adapter.eval_mode(), torch.no_grad():
             for question_id, rows in groups.items():
-                batches = plan_ordinary(rows, max_rows=max_rows, max_context=context,
-                                        pad_token_id=pad_token_id)
+                batches, pending = [], []
+                for row in _reference_rows(rows, context):
+                    if pending and (len(pending) == max_rows or
+                                    sum(len(r.token_ids) for r in pending) + len(row.token_ids) > 1024):
+                        batches.append(_ordinary(pending, pad_token_id))
+                        pending = []
+                    pending.append(row)
+                if pending:
+                    batches.append(_ordinary(pending, pad_token_id))
                 offset = counts.batches
                 counts.batches += len(batches)
                 unscorable = False
@@ -114,8 +257,28 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
     counts.questions_evaluated = len(outcomes)
     counts.questions_skipped = len(skipped)
     counts.cropped_rows = len(cropped)
-    per_task = _aggregate(outcomes, dataset, warnings, strict=True)
-    return EvalResult(core=_core(per_task), per_task=per_task, counts=counts,
+    per_task = {}
+    remaining = {outcome[0] for outcome in outcomes.values()}
+    for entry in dataset.task_table or []:
+        task = str(entry["task"])
+        selected = [outcome for outcome in outcomes.values() if outcome[0] == task]
+        if not selected:
+            continue
+        remaining.discard(task)
+        correct = sum(bool(outcome[3]) for outcome in selected)
+        accuracy, baseline = correct / len(selected), float(entry.get("random_baseline", 0.0))
+        centered = (accuracy - baseline) / (1 - baseline) if baseline != 1 else float("nan")
+        per_task[task] = TaskAggregate(task, str(entry.get("type", selected[0][1])),
+            len(selected), correct, accuracy, baseline, centered,
+            int(entry.get("N_t", 0)), int(entry.get("n_selected", len(selected))))
+    if remaining:
+        if dataset.task_table:
+            raise EvaluatorError(
+                f"prepared rows reference tasks missing from the manifest task table: {sorted(remaining)}")
+        task = next(iter(remaining))
+        raise EvaluatorError(f"task {task!r} has no manifest entry; cannot take its random baseline")
+    core = sum(task.c_t for task in per_task.values()) / len(per_task) if per_task else float("nan")
+    return EvalResult(core=core, per_task=per_task, counts=counts,
         audit=records, skipped=skipped, cropped=cropped, warnings=warnings,
         config=dataset.config or "full", strategy="ordinary", attention_backend="native",
         scoring="exact", rank_id=0, world_size=1,
@@ -123,16 +286,12 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
         scoring_backend_detail={"backend": "torch", "impl": "native-full-head-ce"})
 
 
-def shape_matched_native_nll(adapter, dataset, result, *, max_rows, max_context, pad_token_id):
+def shape_matched_native_nll(adapter, dataset, result, *, max_rows, max_context, pad_token_id, geometry):
     """Audit-only native full forwards at an evaluator arm's actual tensor shapes."""
-    from core_eval.layout import plan_packed
-
-    rows = dataset.rows()
     packed = result.strategy == "packed"
     flattened_oracle = not packed and result.attention_backend == "torch"
-    batches = (plan_packed(rows, max_rows=max_rows, max_context=max_context, max_width=max_context)
-               if packed else plan_ordinary(rows, max_rows=max_rows, max_context=max_context,
-                                            pad_token_id=pad_token_id))
+    batches = _matched_batches(dataset, geometry, packed, max_context,
+                               min(max_rows, adapter.max_rows or max_rows), pad_token_id)
     if packed and adapter.capabilities.sliding_window:
         raise EvaluatorError("shape-matched native packed reference does not support sliding-window visibility")
     evaluated = {record.question_id for record in result.audit or []}

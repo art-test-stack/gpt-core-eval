@@ -128,60 +128,42 @@ LM_TEMPLATE_STR = """
 {{ item.context | trim }}{{ continuation_delimiter }}{% if include_continuation %}{{ item.continuation }}{% endif %}""".strip()
 
 
+def _render_prompts(template, item, delimiter, examples, slot, values):
+    template = Template(template)
+    return [template.render(item=item, continuation_delimiter=delimiter,
+                            fewshot_examples=examples or [], **{slot: value})
+            for value in values]
+
+
 def render_prompts_mc(item, continuation_delimiter, fewshot_examples=None):
     """Render complete prompts for a multiple choice question (stock verbatim)."""
-    template = Template(MC_TEMPLATE_STR)
-    fewshot_examples = fewshot_examples or []
-    context = {
-        'fewshot_examples': fewshot_examples,
-        'continuation_delimiter': continuation_delimiter,
-        'item': item
-    }
-    prompts = [template.render(choice=choice, **context) for choice in item['choices']]
-    return prompts
+    return _render_prompts(MC_TEMPLATE_STR, item, continuation_delimiter,
+                           fewshot_examples, "choice", item["choices"])
 
 
 def render_prompts_schema(item, continuation_delimiter, fewshot_examples=None):
     """Render complete prompts for a schema question (stock verbatim)."""
-    template = Template(SCHEMA_TEMPLATE_STR)
-    fewshot_examples = fewshot_examples or []
-    context = {
-        'fewshot_examples': fewshot_examples,
-        'continuation_delimiter': continuation_delimiter,
-        'item': item
-    }
-    prompts = [template.render(context=context_option, **context)
-               for context_option in item['context_options']]
-    return prompts
+    return _render_prompts(SCHEMA_TEMPLATE_STR, item, continuation_delimiter,
+                           fewshot_examples, "context", item["context_options"])
 
 
 def render_prompts_lm(item, continuation_delimiter, fewshot_examples=None):
     """Render [prompt_without, prompt_with] for a language modeling task (stock verbatim)."""
-    template = Template(LM_TEMPLATE_STR)
-    fewshot_examples = fewshot_examples or []
-    context = {
-        'fewshot_examples': fewshot_examples,
-        'continuation_delimiter': continuation_delimiter,
-        'item': item
-    }
-    prompt_without = template.render(include_continuation=False, **context)
-    prompt_with = template.render(include_continuation=True, **context)
-    prompt_without = prompt_without.strip()
-    return [prompt_without, prompt_with]
+    prompt, full = _render_prompts(LM_TEMPLATE_STR, item, continuation_delimiter,
+                                 fewshot_examples, "include_continuation", [False, True])
+    return [prompt.strip(), full]
 
 
 def render_stem_mc(item, continuation_delimiter, fewshot_examples):
     """The mc prompt with an empty choice slot: rendered option i == stem + item['choices'][i]."""
-    return Template(MC_TEMPLATE_STR).render(
-        choice="", fewshot_examples=fewshot_examples or [],
-        continuation_delimiter=continuation_delimiter, item=item)
+    return _render_prompts(MC_TEMPLATE_STR, item, continuation_delimiter,
+                           fewshot_examples, "choice", [""])[0]
 
 
 def render_stem_schema(item, continuation_delimiter, fewshot_examples):
     """The schema prompt with an empty context slot (demos + delimiter + continuation)."""
-    return Template(SCHEMA_TEMPLATE_STR).render(
-        context="", fewshot_examples=fewshot_examples or [],
-        continuation_delimiter=continuation_delimiter, item=item)
+    return _render_prompts(SCHEMA_TEMPLATE_STR, item, continuation_delimiter,
+                           fewshot_examples, "context", [""])[0]
 
 
 # ---------------------------------------------------------------------------
@@ -345,12 +327,12 @@ def iter_task_rows(bundle, task, cap):
             demo_ids = [question_id(label, data[i][0]) for i in picks]
         typ = TASK_TYPE_MAP[tt]
         if tt == "multiple_choice":
-            prompt = render_stem_mc(item, cd, demos)
-            choices = render_prompts_mc(item, cd, demos)
+            prompt, *choices = _render_prompts(MC_TEMPLATE_STR, item, cd, demos,
+                                              "choice", ["", *item["choices"]])
             gold, full = int(item["gold"]), ""
         elif tt == "schema":
-            prompt = render_stem_schema(item, cd, demos)
-            choices = render_prompts_schema(item, cd, demos)
+            prompt, *choices = _render_prompts(SCHEMA_TEMPLATE_STR, item, cd, demos,
+                                              "context", ["", *item["context_options"]])
             gold, full = int(item["gold"]), ""
         elif tt == "language_modeling":
             prompt, full = render_prompts_lm(item, cd, demos)

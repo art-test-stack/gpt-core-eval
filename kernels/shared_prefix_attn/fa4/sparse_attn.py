@@ -1,64 +1,22 @@
-"""K2b — connect the K2a sparse tile scheduling to the ACTUAL pinned FA4 op.
+"""K2b sparse execution over the pinned FA4 op, sharing K1's _fa4_invoke.
 
-This module is the **sparse execution arm**: it invokes the pinned
-``flash_attn.cute.interface.flash_attn_func`` with
+Pins/version come from branch_mask.py. The original contiguous unique (T,H,D)
+Q/K/V become batch-1 unsqueeze views; no copied/expanded/gathered/paged K/V.
+block_sparse_tensors supplies K2a metadata and mask_mod supplies K1's predicate.
+Full-list blocks bypass mask_mod, partial blocks use it, invisible tiles are
+skipped. K1 mask-only passes no sparse tensors and remains a separate comparator.
+Native online softmax, MMA and scheduling arithmetic stay upstream.
 
-* ``block_sparse_tensors=`` — the K2a :class:`SparseTileMetadata` as a
-  :class:`BlockSparseTensorsTorchView` (duck-typed
-  ``block_sparsity.BlockSparseTensorsTorch``), and
-* ``mask_mod=`` — the K1 :func:`branch_mask.branch_mask_mod` element predicate,
+Pinned SM90 constraints: block_size[1]==tile_n, block_size[0] a multiple of
+q_stage*tile_m (q_stage=1), with block-size feedback into the tile heuristic.
+GQA requires head dimension 1 in sparse metadata, broadcast over native heads.
+Ascending lists put tail masking on the last stored entry. A custom mask forces
+causal=False/local=False; logical causality/window come from aux tensors/scalars.
+See sparse_tiles.py for the fixed-length ABI and upstream source locations.
 
-on the **original contiguous unique** ``(T, H, D)`` Q/K/V (batch size 1,
-``unsqueeze(0)`` views — no copy, no K/V expansion, no concatenated
-prompt/suffix K/V, no paged attention).  Per the pinned source
-(``block_sparse_utils.py::consume_block_sparse_loads``, SM90 path in
-``flash_fwd_sm90.py``), full-list blocks run with ``mask_mod=None`` and
-mask-list blocks run with the element ``mask_mod``; fully masked tiles are
-skipped entirely.  The kernel keeps its native online softmax, MMA and memory
-pipeline — nothing here reimplements them.  The K1 mask-only arm
-(:func:`branch_mask.shared_prefix_attn_fa4`) is preserved as a separate
-hypothesis sharing the exact same invocation path
-(:func:`branch_mask._fa4_invoke`): it passes ``block_sparse_tensors=None`` and
-still executes masked tiles, isolating the benefit of sparse traversal.
-
-Pinned upstream (TODO.md §14, K0-FA4 record — same pins as K1/K2a):
-
-* kernels-community @ ``4003e9fbc75c7c769d32ba85c3d3c3c677159ea3``;
-* Dao-AILab/flash-attention @ ``9d61d35ba876834539af7df369fbabef1ad1e5d7``
-  (``flash_attn/cute/`` CuTe DSL), version ``4.0.0.beta30``;
-* HF Hub ``kernels/kernels-community`` flash-attn4 rev
-  ``6f0a3157b30853ce92fca25800538a57d82383cc``.
-
-Verified interface facts at the pins (K0-FA4 record + K2a docstrings):
-
-* ``interface.py::_flash_attn_fwd`` accepts ``block_sparse_tensors`` together
-  with ``mask_mod``; ``block_sparsity.normalize_block_sparse_config`` enforces
-  the SM90 constraints ``block_size[1] == tile_n`` (``allow_kv_subtile`` is
-  False on SM90) and ``block_size[0]`` a multiple of ``q_stage * tile_m``
-  (``q_stage == 1`` on SM90 forward) — checked in
-  :func:`_validate_sparse_for_invocation` against
-  :func:`sparse_tiles.sm90_fwd_tile_size` (which mirrors
-  ``interface.py::_tile_size_fwd_sm90`` incl. the ``block_size[0]`` feedback).
-* With ``pack_gqa`` (auto when ``qhead_per_kvhead > 1``) the block-sparse head
-  dim must be 1 and is broadcast (``_expand_sparsity_tensor``); visibility is
-  head-independent, so K2a emits ``(1, 1, M, ...)`` — enforced here.
-* Lists are ascending so the tail KV block is the last stored entry of each
-  list and receives the kernel's ``mask_seqlen`` masking (K2a docstring,
-  ``consume_block_sparse_loads``).
-* ``mask_mod`` forces ``causal=False, local=False``
-  (``_resolve_causal_local_window``); we pass ``causal=False`` and no
-  ``window_size`` — the mod encodes logical causality + window from the K1
-  aux tensors + ``aux_scalars``.
-
-Device metadata (K1 aux tensors + K2a sparse tensors) is built and uploaded
-**once per (batch, head_dim, window, device)** via :func:`get_device_metadata`
-(:class:`DeviceMetadataCache`); layers sharing the layout reuse the same device
-tensors — no per-layer CPU tensor creation or re-upload.  Unsupported
-combinations (non-CUDA/non-SM90, non-bf16/fp16, bad head dim, malformed layout,
-tampered/inconsistent sparse metadata, varlen fields on the fixed-length path,
-block_size violating SM90 constraints, head dim > 1) are rejected explicitly
-*before* any kernel call.
-"""
+Device metadata is built/uploaded once per (batch,head_dim,window,device), with
+identical tensors reused across layers. Unsupported hardware/dtypes/configs and
+inconsistent metadata fail before the callable is invoked."""
 
 from __future__ import annotations
 

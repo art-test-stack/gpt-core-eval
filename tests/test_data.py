@@ -8,32 +8,10 @@ Stock references (inspected): nanochat karpathy/nanochat@92d63d4e8bb4df75c3b7161
 (nanochat/core_eval.py, nanochat/tokenizer.py) and art-test-stack/gpt-lab@3a2b132a442c0896edd6c2f976c3ca43e885bf5c
 (src/gpt_lab/evaluate/core.py).
 
-Run: PYTHONPATH=src python3.10 -m pytest tests/test_data.py -q
+Run: PYTHONPATH=src:. python3.12 -m pytest tests/test_data.py -q
+Rust build options and explicit artifact paths: see rust/README.md.
 
-D3 integration reproduction (TODO section 6 D3; CPU only, no download, no
-publication; all disposable state under the git-ignored .tmp/codex/d3/):
-
-  python3.10 -m venv --system-site-packages .tmp/codex/d3/venv
-  # tiny synthetic bundle (the committed tests do this in tmp_path themselves
-  # via the REAL builder; the manual CLI flow is:)
-  PYTHONPATH=src .tmp/codex/d3/venv/bin/python -c \
-    "import sys; sys.path.insert(0, 'tests'); from test_dataset import write_d3_bundle; \
-     write_d3_bundle('.tmp/codex/d3/bundle')"
-  .tmp/codex/d3/venv/bin/python dataset/build.py build --bundle .tmp/codex/d3/bundle \
-      --out .tmp/codex/d3/core_dataset --configs cap16,cap500,full
-  .tmp/codex/d3/venv/bin/python dataset/build.py verify --out .tmp/codex/d3/core_dataset \
-      --bundle .tmp/codex/d3/bundle --configs cap16,cap500,full
-  CARGO_TARGET_DIR=.tmp/codex/d3/cargo-target cargo build --release --offline \
-      --manifest-path rust/corebin/Cargo.toml
-  PYO3_PYTHON=$PWD/.tmp/codex/d3/venv/bin/python \
-    RUSTFLAGS="-C link-args=-undefined -C link-args=dynamic_lookup -C link-args=-Wl,-platform_version,macos,14.0,14.0" \
-    CARGO_TARGET_DIR=.tmp/codex/d3/cargo-target-py cargo build --release --offline \
-      --manifest-path rust/corebin_py/Cargo.toml
-  cp .tmp/codex/d3/cargo-target-py/release/libcorebin_py.dylib .tmp/codex/d3/corebin_py.so
-  CORE_EVAL_RUST_BIN=$PWD/.tmp/codex/d3/cargo-target/release/corebin-dump \
-  CORE_EVAL_RUST_MODULE_DIR=$PWD/.tmp/codex/d3 \
-  PYTHONPATH=src .tmp/codex/d3/venv/bin/python -m pytest tests/test_data.py tests/test_dataset.py -q
-
+D3 integration is CPU-only, with no download or publication.
 The pytest run itself stages the artifact with the real D1 builder (see
 _d3_artifact below) and exercises staged artifact -> runtime -> prepared cache
 -> Python/Rust readers + collation (tests at the bottom of this file).
@@ -72,8 +50,9 @@ from core_eval.data import (
 from core_eval.layout import plan_ordinary
 
 REPO = Path(__file__).resolve().parents[1]
-RUST_BIN = Path(os.environ.get("CORE_EVAL_RUST_BIN", REPO / ".tmp/codex/d2/cargo-target/release/corebin-dump"))
-RUST_MODULE_DIR = os.environ.get("CORE_EVAL_RUST_MODULE_DIR", str(REPO / ".tmp/codex/d2"))
+RUST_TMP = REPO / ".tmp/codex/data-test-workflow"
+RUST_BIN = Path(os.environ.get("CORE_EVAL_RUST_BIN", RUST_TMP / "cargo-target/release/corebin-dump"))
+RUST_MODULE_DIR = os.environ.get("CORE_EVAL_RUST_MODULE_DIR", str(RUST_TMP))
 RUST_EXTENSION = ".pyd" if sys.platform == "win32" else ".so"
 RUST_LIBRARY = {"darwin": "libcorebin_py.dylib", "win32": "corebin_py.dll"}.get(
     sys.platform, "libcorebin_py.so")
@@ -620,7 +599,7 @@ def rust_bin():
         return RUST_BIN
     if shutil.which("cargo"):
         env = dict(os.environ)
-        env["CARGO_TARGET_DIR"] = str(REPO / ".tmp/codex/d2/cargo-target")
+        env["CARGO_TARGET_DIR"] = str(RUST_TMP / "cargo-target")
         subprocess.run(
             ["cargo", "build", "--release", "--offline", "--manifest-path", str(REPO / "rust/corebin/Cargo.toml")],
             env=env, check=True, capture_output=True, timeout=900,
@@ -637,7 +616,7 @@ def rust_module():
         return Path(RUST_MODULE_DIR)
     if shutil.which("cargo"):
         env = dict(os.environ)
-        env["CARGO_TARGET_DIR"] = str(REPO / ".tmp/codex/d2/cargo-target-py")
+        env["CARGO_TARGET_DIR"] = str(RUST_TMP / "cargo-target-py")
         env["PYO3_PYTHON"] = sys.executable
         if sys.platform == "darwin":
             env["RUSTFLAGS"] = ("-C link-args=-undefined -C link-args=dynamic_lookup "
@@ -648,7 +627,7 @@ def rust_module():
                  str(REPO / "rust/corebin_py/Cargo.toml")],
                 env=env, check=True, capture_output=True, timeout=900,
             )
-            dylib = REPO / ".tmp/codex/d2/cargo-target-py/release" / RUST_LIBRARY
+            dylib = RUST_TMP / "cargo-target-py/release" / RUST_LIBRARY
             if dylib.is_file():
                 shutil.copy(dylib, RUST_MODULE_SO)
                 return Path(RUST_MODULE_DIR)
@@ -727,82 +706,11 @@ def test_strict_rust_never_silent_fallback(artifact, tok, tmp_path, monkeypatch)
 
 
 # ---------------------------------------------------------------------------
-# Measured warm loader + collation on actual records (numbers reported, not
-# claimed as benchmarks): python vs rust-cli vs rust-module, incl. conversion
-# ---------------------------------------------------------------------------
-
-
-def test_warm_loader_and_collation_measured(tmp_path, rust_bin, rust_module, monkeypatch):
-    monkeypatch.setenv("CORE_EVAL_RUST_MODULE_DIR", str(rust_module))
-    # slightly larger deterministic artifact: 40 mc questions x 3 options + 10 lm
-    rows = []
-    for i in range(40):
-        rows.append(dict(task="mcq", question_id=f"mcq/{i}", source_index=i, type="mc",
-                         prompt=f"Question number {i} is? ",
-                         choices=[f"Question number {i} is? alpha {i}",
-                                  f"Question number {i} is? beta {i}",
-                                  f"Question number {i} is? gamma {i}"],
-                         gold=i % 3, full="", demo_ids=[], delimiter=" "))
-    for i in range(10):
-        rows.append(dict(task="lmq", question_id=f"lmq/{i}", source_index=i, type="lm",
-                         prompt=f"context {i}", choices=[], gold=-1,
-                         full=f"context {i} continuation {i}", demo_ids=[], delimiter=" "))
-    tasks = [dict(task="mcq", type="mc", dataset_uri="m.jsonl", N_t=40, n_selected=40, random_baseline=0.33),
-             dict(task="lmq", type="lm", dataset_uri="l.jsonl", N_t=10, n_selected=10, random_baseline=0.0)]
-    art = make_artifact(tmp_path / "art", "cap500", 500, rows, tasks)
-    tok = TinyTokenizer()
-    cache = tmp_path / "cache"
-    task_types = {t["task"]: t["type"] for t in tasks}
-
-    t0 = time.perf_counter()
-    s_cold = LoadStats()
-    ds = load_prepared(art, "cap500", tokenizer=tok, cache_dir=cache, stats=s_cold)
-    t_cold = time.perf_counter() - t0
-    assert s_cold.cache_hit is False and ds.n_rows == 40 * 3 + 10
-
-    t0 = time.perf_counter()
-    s_warm = LoadStats()
-    ds_w = load_prepared(art, "cap500", tokenizer=tok, cache_dir=cache, stats=s_warm)
-    t_warm = time.perf_counter() - t0
-    assert s_warm.cache_hit and s_warm.parquet_rows_read == 0 and s_warm.tokenize_calls == 0
-
-    cpath = next(cache.iterdir())
-    t0 = time.perf_counter()
-    s_cli = LoadStats()
-    ds_cli = read_prepared_via_cli(rust_bin, cpath, max_context=258, task_types=task_types, stats=s_cli)
-    t_cli = time.perf_counter() - t0  # subprocess + JSON conversion
-
-    t0 = time.perf_counter()
-    s_mod = LoadStats()
-    ds_mod = read_prepared_rust(cpath, max_context=258, task_types=task_types, stats=s_mod)
-    t_mod = time.perf_counter() - t0  # importable module incl. Rust->Python conversion
-
-    # warm loader + collation of ALL rows from the flat records
-    t0 = time.perf_counter()
-    batches = [ds_w.batch(list(range(a, min(a + 4, ds_w.n_rows))), pad_token_id=tok.get_bos_token_id())
-               for a in range(0, ds_w.n_rows, 4)]
-    t_collate = time.perf_counter() - t0
-    assert sum(b.n_rows for b in batches) == ds_w.n_rows
-    assert ds_cli.content_digest() == ds_mod.content_digest() == ds_w.content_digest()
-
-    print("\n[timing ms] cold prepare=%.2f warm load=%.2f rust-cli(total incl subprocess+convert)=%.2f "
-          "rust-module(incl convert)=%.2f warm load+collate all rows=%.2f rows=%d"
-          % (t_cold * 1e3, t_warm * 1e3, t_cli * 1e3, t_mod * 1e3, t_collate * 1e3, ds_w.n_rows))
-    print("[stats] cold: rows=%d tok_calls=%d seqs=%d | warm: rows=%d tok_calls=%d | rust-cli convert=%.2fms rust-mod convert=%.2fms"
-          % (s_cold.parquet_rows_read, s_cold.tokenize_calls, s_cold.tokenized_sequences,
-             s_warm.parquet_rows_read, s_warm.tokenize_calls,
-             s_cli.rust_convert_seconds * 1e3, s_mod.rust_convert_seconds * 1e3))
-
-
-# ---------------------------------------------------------------------------
 # D3 integration (TODO section 6 D3): REAL D1 builder (dataset/build.py) ->
 # staged local artifact -> D2 runtime (this module) -> prepared corebin cache
 # -> Python + Rust readers -> collation.  See module docstring for the
-# reproduction command.  Everything disposable lives under .tmp/codex/d3/.
+# reproduction command. Rust builds are shared under .tmp/codex/data-test-workflow/.
 # ---------------------------------------------------------------------------
-
-D3_TMP = REPO / ".tmp" / "codex" / "d3"
-
 
 def _d3_artifact(tmp_path) -> Path:
     """Stage a tiny stock-compatible artifact with the REAL D1 builder.
@@ -868,52 +776,6 @@ def _expected_prepared_from_rendered(artifact, tok) -> list[tuple]:
             assert len(wo) < len(wi) and wi[: len(wo)] == wo, r.question_id
             out.append((r.question_id, r.task, 0, "lm", wi, len(wo), len(wi), -1, 0))
     return out
-
-
-@pytest.fixture(scope="session")
-def d3_rust_bin():
-    """corebin-dump CLI built into THIS task's disposable dir (.tmp/codex/d3)."""
-    bin_path = D3_TMP / "cargo-target" / "release" / "corebin-dump"
-    if bin_path.is_file():
-        return bin_path
-    if shutil.which("cargo"):
-        env = dict(os.environ)
-        env["CARGO_TARGET_DIR"] = str(D3_TMP / "cargo-target")
-        subprocess.run(
-            ["cargo", "build", "--release", "--offline", "--manifest-path", str(REPO / "rust/corebin/Cargo.toml")],
-            env=env, check=True, capture_output=True, timeout=900,
-        )
-        if bin_path.is_file():
-            return bin_path
-    pytest.skip("Rust corebin-dump binary unavailable (cargo missing or build failed)")
-
-
-@pytest.fixture(scope="session")
-def d3_rust_module():
-    """Importable corebin_py extension built into .tmp/codex/d3."""
-    so = D3_TMP / ("corebin_py" + RUST_EXTENSION)
-    if so.is_file():
-        return D3_TMP
-    if shutil.which("cargo"):
-        env = dict(os.environ)
-        env["CARGO_TARGET_DIR"] = str(D3_TMP / "cargo-target-py")
-        env["PYO3_PYTHON"] = sys.executable
-        if sys.platform == "darwin":
-            env["RUSTFLAGS"] = ("-C link-args=-undefined -C link-args=dynamic_lookup "
-                                "-C link-args=-Wl,-platform_version,macos,14.0,14.0")
-        try:
-            subprocess.run(
-                ["cargo", "build", "--release", "--offline", "--manifest-path",
-                 str(REPO / "rust/corebin_py/Cargo.toml")],
-                env=env, check=True, capture_output=True, timeout=900,
-            )
-            dylib = D3_TMP / "cargo-target-py" / "release" / RUST_LIBRARY
-            if dylib.is_file():
-                shutil.copy(dylib, so)
-                return D3_TMP
-        except subprocess.CalledProcessError:
-            pass
-    pytest.skip("corebin_py extension not built (cargo/pyo3 unavailable)")
 
 
 def test_d3_staged_artifact_exact_records_and_warm_bypass(tmp_path):
@@ -1064,11 +926,11 @@ def test_d3_prepared_feeds_downstream_without_raw_rows_and_collates(tmp_path):
     assert torch.equal(b1.input_ids, b2.input_ids) and torch.equal(b1.score_spans, b2.score_spans)
 
 
-def test_d3_rust_dispatch_and_measured_cold_warm_collation(tmp_path, d3_rust_bin, d3_rust_module, monkeypatch):
+def test_d3_rust_dispatch_and_measured_cold_warm_collation(tmp_path, rust_bin, rust_module, monkeypatch):
     """(d) cold preparation, warm loading and collation measured on identical
     records from the staged D1 artifact; actual Rust dispatch recorded (rust
     importable vs invoked: extension module + CLI) on both reader paths."""
-    monkeypatch.setenv("CORE_EVAL_RUST_MODULE_DIR", str(d3_rust_module))
+    monkeypatch.setenv("CORE_EVAL_RUST_MODULE_DIR", str(rust_module))
     art = _d3_artifact(tmp_path)
     tok = TinyTokenizer()
     cache = tmp_path / "cache"
@@ -1088,14 +950,15 @@ def test_d3_rust_dispatch_and_measured_cold_warm_collation(tmp_path, d3_rust_bin
     ds_warm = load_prepared(art, "cap16", tokenizer=tok, cache_dir=cache, stats=s_warm)
     t_warm = time.perf_counter() - t0
     assert s_warm.cache_hit and s_warm.backend == "python"
-    assert s_warm.parquet_rows_read == 0 and s_warm.tokenize_calls == 0
+    assert s_warm.parquet_rows_read == s_warm.parquet_files_hashed == 0
+    assert s_warm.tokenize_calls == s_warm.tokenized_sequences == 0
 
     cpath = cache / (s_cold.fingerprint + ".corebin")
 
     # Rust-invoked path: corebin-dump CLI subprocess (incl. JSON conversion)
     t0 = time.perf_counter()
     s_cli = LoadStats()
-    ds_cli = read_prepared_via_cli(d3_rust_bin, cpath, task_types=task_types, stats=s_cli)
+    ds_cli = read_prepared_via_cli(rust_bin, cpath, task_types=task_types, stats=s_cli)
     t_cli = time.perf_counter() - t0
     assert s_cli.backend == "rust-cli"
 
@@ -1109,7 +972,9 @@ def test_d3_rust_dispatch_and_measured_cold_warm_collation(tmp_path, d3_rust_bin
     # warm cache hit dispatched through the Rust extension (importable AND invoked)
     s_rw = LoadStats()
     ds_rw = load_prepared(art, "cap16", tokenizer=tok, cache_dir=cache, backend="rust", stats=s_rw)
-    assert s_rw.cache_hit and s_rw.backend == "rust" and s_rw.tokenize_calls == 0
+    assert s_rw.cache_hit and s_rw.backend == "rust"
+    assert s_rw.parquet_rows_read == s_rw.parquet_files_hashed == 0
+    assert s_rw.tokenize_calls == s_rw.tokenized_sequences == 0
     # strict Rust works when the module is importable (no silent fallback)
     s_strict = LoadStats()
     load_prepared(art, "cap16", tokenizer=tok, cache_dir=cache, backend="rust", strict=True, stats=s_strict)

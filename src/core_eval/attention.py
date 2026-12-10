@@ -25,6 +25,8 @@ from pathlib import Path
 
 import torch
 
+from .layout import _default_positions as _ordinary_positions, _default_segments as _ordinary_segments
+
 _INT_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
 
 
@@ -181,28 +183,6 @@ def shared_prefix_attn(
     return out
 
 
-# --------------------------------------------------------------------------- #
-# I1 — attention backend dispatch (TODO §11 I1)                              #
-#                                                                          #
-# ``get_attention_backend(name, ...)`` resolves the public ``attention_backend``#
-# selector of the evaluator to an op factory with the C5 signature.  Supported:#
-#   "torch"     -> the L1 oracle above (stateless, device-portable)            #
-#   "native"    -> None (the model's own native attention; no override)       #
-#   "metal"     -> the reviewed K4a native Metal op (kernels/shared_prefix_attn/#
-#                  metal/), MPS only, consuming the original contiguous unique#
-#                  Q/K/V of the C5 contract.                                 #
-#   "fa4-mask"  -> the merged K1 mask-only FA4 arm                              #
-#                  (kernels/shared_prefix_attn/fa4/branch_mask.py), CUDA/SM90  #
-#                  only, original contiguous Q/K/V + compact C3/C5 metadata.  #
-#   "fa4-sparse"-> the merged K2b sparse FA4 arm                               #
-#                  (kernels/shared_prefix_attn/fa4/sparse_attn.py), same       #
-#                  contract plus the K2a block-sparse tile metadata.          #
-# Unknown names are rejected.  Unsupported hardware/config is rejected with   #
-# :class:`UnsupportedBackendError` (chained to the original error); there is  #
-# no silent fallback — the actual used backend is recorded in the result.     #
-# --------------------------------------------------------------------------- #
-
-
 class UnsupportedBackendError(RuntimeError):
     """A requested attention backend cannot be loaded or is unsupported on
     this hardware/config.  The original load/exec error is chained as
@@ -215,18 +195,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _METAL_DEV_BINDING = _REPO_ROOT / "kernels" / "shared_prefix_attn" / "metal" / "metal_attn.py"
 
 _METAL_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
-_METAL_MAX_HEAD_DIM = 256  # matches MAX_HEAD_DIM in the K4a shader
 
 _DEV_BINDING_CACHE: dict = {}  # (path, mtime) -> imported K4a dev binding module
-
-
-def _ordinary_segments(B: int, T: int) -> torch.Tensor:
-    """Default C5 metadata for an ordinary (B, T) batch: isolated rows, no prefix."""
-    return torch.tensor([[i * T, (i + 1) * T, 0] for i in range(B)], dtype=torch.int32)
-
-
-def _ordinary_positions(B: int, T: int) -> torch.Tensor:
-    return torch.arange(T, dtype=torch.int64).repeat(B)
 
 
 class _StatelessBackend:
@@ -444,14 +414,6 @@ class MetalAttentionBackend:
         }
         return out
 
-
-# --------------------------------------------------------------------------- #
-# I1 follow-up — FA4 backend names (the B1 runner arms "packed-fa4-mask" /    #
-# "packed-fa4-sparse", TODO §11 I1 + B1): the merged K1/K2b FA4 glue under     #
-# kernels/shared_prefix_attn/fa4/, CUDA/SM90 only, wired into the same        #
-# dispatch.  Loading follows the K5 contract ONLY — no runtime compile, no   #
-# hand-copied .so, no fallback that claims fa4 when unavailable.             #
-# --------------------------------------------------------------------------- #
 
 _FA4_GLUE_DIR = _REPO_ROOT / "kernels" / "shared_prefix_attn" / "fa4"
 _FA4_DTYPES = (torch.bfloat16, torch.float16)  # matches _FA4_DTYPES in the K1 glue

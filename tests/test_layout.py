@@ -301,6 +301,12 @@ def test_pack_empty_and_one_token_branches():
     assert batch.segments[batch.row_segment[0]].tolist() == [2, 2, 2]
     # one-token answer: predictor is the final shared-prefix token (packed 1)
     assert batch.score_map[1].tolist() == [[1, 2]]
+    root = pack_shared_prefix([Row("root", i, "mc", [7, 8], 1, 1) for i in range(2)], max_width=2)
+    assert root.input_ids.tolist() == [7, 8]
+    assert root.segments.tolist() == [[0, 2, 0], [2, 2, 2], [2, 2, 2]]
+    assert root.physical_width == root.logical_context == 2
+    empty = pack_shared_prefix([])
+    assert empty.physical_width == empty.logical_context == 0
 
 
 def test_pack_schema_question_shares_prefix():
@@ -314,9 +320,10 @@ def test_pack_schema_question_shares_prefix():
     assert batch.score_map[1].tolist() == [[1, 4]]
 
 
-def test_pack_rejects_too_many_rows_and_width():
+def test_pack_rejects_too_many_rows_and_width(monkeypatch):
     with pytest.raises(LayoutError):
         pack_shared_prefix(q1_rows() + q2_rows(), max_rows=4)
+    monkeypatch.setattr(torch, "tensor", lambda *a, **k: pytest.fail("oversize pack allocated tensors"))
     with pytest.raises(PackedTooWide):
         pack_shared_prefix(q1_rows(), max_width=8)  # T == 9
 

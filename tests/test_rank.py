@@ -579,3 +579,54 @@ def test_embedding_provenance_requires_pin_and_hashes_matrix(tmp_path, monkeypat
     revision = "a" * 40
     _, config = R.resolve_embeddings("model:encoder@" + revision, ["t/0"], ["question"])
     assert config["revision"] == revision
+
+
+@pytest.fixture()
+def rank_validation_case(tmp_path):
+    manifest = write_dataset(tmp_path, {"taskA": 4})
+    ids, matrix = make_embeddings({"taskA": 4})
+    embeddings = write_npz(tmp_path / "emb.npz", ids, matrix)
+    metadata = _generate(tmp_path, embeddings, "control")
+    return manifest, metadata, tmp_path / "ranks" / "control.json"
+
+
+def test_rank_validation_metadata_controls(tmp_path, rank_validation_case):
+    from core_eval import data as D
+
+    manifest, metadata, path = rank_validation_case
+    for optional in ("present", "null", "absent"):
+        if optional == "null":
+            metadata["config"] = metadata["dataset"]["config"] = None
+        elif optional == "absent":
+            del metadata["config"], metadata["dataset"]["config"]
+        path.write_text(json.dumps(metadata))
+        for reference in (path, path.with_suffix(".parquet")):
+            assert R.validate_rank_set(reference, tmp_path)["ok"]
+            assert D.load_rank_sidecar(reference, manifest=manifest).task_sizes == {"taskA": 4}
+    bare = tmp_path / "bare.parquet"
+    bare.write_bytes(path.with_suffix(".parquet").read_bytes())
+    assert R.validate_rank_set(bare, tmp_path)["ok"]
+    assert D.load_rank_sidecar(bare, manifest=manifest).meta is None
+
+
+@pytest.mark.parametrize("change, key, reason", [
+    ("top_config", "config", "config"),
+    ("nested_config", "dataset_config", "config"),
+    ("missing_file", "file_sha256", "missing file"),
+])
+def test_rank_validation_rejects_conflicting_metadata(tmp_path, rank_validation_case, change, key, reason):
+    from core_eval import data as D
+
+    manifest, metadata, path = rank_validation_case
+    if change == "top_config":
+        metadata["config"] = "cap16"
+    elif change == "nested_config":
+        metadata["dataset"]["config"] = "cap16"
+    else:
+        metadata["files"].append({"path": "ranks/missing.parquet", "sha256": "0" * 64})
+    path.write_text(json.dumps(metadata))
+    for reference in (path, path.with_suffix(".parquet")):
+        report = R.validate_rank_set(reference, tmp_path)
+        assert not report["ok"] and reason in report["checks"][key]
+        with pytest.raises(D.DataError, match=reason):
+            D.load_rank_sidecar(reference, manifest=manifest)

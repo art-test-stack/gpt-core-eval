@@ -637,6 +637,10 @@ def validate_rank_set(ranks_path, dataset_dir, config=DEFAULT_CONFIG):
         fail("id_coverage", f"rank file has unknown tasks {extra_tasks}")
 
     if meta is not None:
+        if meta.get("config") not in (None, config):
+            fail("config", f"rank built for config {meta.get('config')!r}, validating against {config!r}")
+        else:
+            ok("config")
         ds = meta.get("dataset", {})
         if ds.get("config") not in (None, config):
             fail("dataset_config", f"rank built for config {ds.get('config')!r}, validating against {config!r}")
@@ -694,9 +698,11 @@ def validate_rank_set(ranks_path, dataset_dir, config=DEFAULT_CONFIG):
         base = Path(ranks_path).parent
         for fe in files:
             p = base / Path(fe["path"]).name if not Path(fe["path"]).is_absolute() else Path(fe["path"])
-            if p.is_file() and sha256_file(p) != fe["sha256"]:
+            if not p.is_file():
+                fail("file_sha256", f"rank metadata lists missing file {fe['path']}")
+            elif sha256_file(p) != fe["sha256"]:
                 fail("file_sha256", f"{fe['path']} sha256 mismatch (tampered)")
-            elif p.is_file():
+            else:
                 ok(f"file_sha256:{Path(fe['path']).name}")
     else:
         report["checks"]["metadata"] = "bare parquet: metadata checks skipped (permutation/coverage/population still enforced)"

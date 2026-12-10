@@ -778,16 +778,10 @@ _MPS = torch.backends.mps.is_available()
 
 
 def _packed_case_c3(vocab, seed=5):
-    """C3-valid packed case: root prefix segment [0, 5, 0) listed first, two
-    sharing branches with branch-local positions reset after the prefix."""
-    g = torch.Generator().manual_seed(seed)
-    prefix = torch.randint(0, vocab, (5,), generator=g)
-    b1 = torch.randint(0, vocab, (4,), generator=g)
-    b2 = torch.randint(0, vocab, (3,), generator=g)
-    packed = torch.cat([prefix, b1, b2])                      # T = 12
-    segments = torch.tensor([[0, 5, 0], [5, 9, 5], [9, 12, 5]], dtype=torch.int32)
-    positions = torch.cat([torch.arange(5), torch.arange(5, 9), torch.arange(5, 8)]).unsqueeze(0)
-    return prefix, b1, b2, packed, segments, positions
+    """The C3 root is independent; keep the same branches and local positions."""
+    case = _packed_case(vocab, seed)
+    case[4][0, 2] = 0
+    return case
 
 
 def test_attention_backend_dispatch_and_rejections():
@@ -945,42 +939,7 @@ def test_metal_override_restored_on_exception_hf_mps_if_available(monkeypatch):
     assert model.training is True                                 # train state restored
 
 
-# ---------------------------------------------------------------------- #
-# I1 follow-up — FA4 backend names in the dispatch (TODO §11 I1 + B1 arms #
-# "packed-fa4-mask" / "packed-fa4-sparse")                                 #
-#                                                                        #
-# The names resolve through get_attention_backend() — the same dispatch   #
-# evaluate() delegates to — into FA4AttentionBackend, which follows the   #
-# K5 loading contract ONLY (built artifact via CORE_EVAL_LOCAL_KERNELS +  #
-# kernels.get_local_kernel, else the in-repo fa4 glue when importable):   #
-# no runtime compile, no hand-copied .so, no fallback that claims fa4     #
-# when unavailable.  On a non-CUDA device (or without artifact/DSL) it    #
-# raises UnsupportedBackendError with the ORIGINAL error chained — strict, #
-# exactly like the metal arm off-MPS.  No CUDA execution happens here.    #
-#                                                                        #
-# PREPARED (NOT RUN) H100 / SM90 artifact path — no CUDA device and no    #
-# H100 authorization on this Mac; documentation only, never executed:    #
-#   # isolated FA4 glue GPU parity first (these skip without CUDA+FA4):   #
-#   <cuda venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k gpu                #
-#   <cuda venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k "gpu and sparse"   #
-#   # B1 runner arms through the public evaluate(), ONLY with a locally  #
-#   # BUILT noarch fa4 artifact loadable via the official kernels loader: #
-#   CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python \
-#       benchmarks/run.py --device cuda --workdir .tmp/codex/b1gpu/run-h100 \
-#       --arms ordinary,packed,packed-fa4-mask --repeats 5                  #
-#   CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python \
-#       benchmarks/run.py --device cuda --workdir .tmp/codex/b1gpu/run-h100 \
-#       --arms ordinary,packed,packed-fa4-sparse --repeats 5                #
-#   # dispatch-level wiring on the H100 venv (CPU-safe, no artifact):     #
-#   <cuda venv>/bin/python -m pytest tests/test_model.py -q -k fa4        #
-# Note: evaluate() resolves attention_backend through get_attention_backend#
-# (evaluator.py); on this base the evaluator's own name allow-list          #
-# (evaluator.py, outside this task's owned paths) still lists              #
-# {torch, native, metal}, so the runner arms stay behind their             #
-# requires_local_kernels artifact gate (prepared-not-run) until the        #
-# evaluator-owned allow-list admits the fa4 names; at the dispatch level    #
-# the names now behave exactly like the metal arm (strict, chained).       #
-# ---------------------------------------------------------------------- #
+# FA4 dispatch stubs prove wiring only; GPU qualification follows benchmarks/QH100.md.
 
 import types  # noqa: E402  (scoped to the FA4 dispatch tests below)
 
@@ -1210,6 +1169,7 @@ def test_select_hidden_deduplicates_predictor_states_without_head():
     assert len(adapter.stats.head_calls) == head_calls_before  # full head skipped
     uniq, _ = torch.unique(keys, return_inverse=True)
     assert hidden_u.shape == (int(uniq.numel()), D)  # (U, D) unique states
+    assert torch.equal(hidden_u, hidden.reshape(-1, D)[uniq])
     assert inverse.shape == keys.shape
     # inverse maps back: selected states reconstruct via first occurrence
     sel = hidden.reshape(-1, D)[keys]
@@ -1221,6 +1181,16 @@ def test_select_hidden_deduplicates_predictor_states_without_head():
     keys_flat = torch.tensor([5, 2, 5, 9], dtype=torch.long)
     hu2, inv2 = adapter.select_hidden(hidden.reshape(1, B * T, D), keys_flat)
     assert hu2.shape == (3, D) and torch.equal(hu2[inv2], hidden.reshape(1, B * T, D)[0][keys_flat])
+    # Preserve ordinary indexing semantics, including negative and empty keys.
+    negative = torch.tensor([-1, 0, -1, -B * T])
+    hu3, inv3 = adapter.select_hidden(hidden, negative)
+    assert torch.equal(hu3, hidden.reshape(-1, D)[torch.unique(negative)])
+    assert torch.equal(hu3[inv3], hidden.reshape(-1, D)[negative])
+    empty, empty_inverse = adapter.select_hidden(hidden, torch.empty(0, dtype=torch.long))
+    assert empty.shape == (0, D) and empty_inverse.shape == (0,)
+    for invalid in (B * T, -B * T - 1):
+        with pytest.raises(IndexError):
+            adapter.select_hidden(hidden, torch.tensor([invalid]))
     # bad inputs rejected
     with pytest.raises(ValueError, match="3D"):
         adapter.select_hidden(torch.zeros(4, 4), keys)
@@ -1365,7 +1335,7 @@ def test_cpu_bf16_multi_arm_requires_canonical_reference():
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("fault", ["missing", "positions"])
+@pytest.mark.parametrize("fault", ["missing", "positions", "exception"])
 def test_cpu_bf16_rejects_invalid_shape_matched_evidence(tmp_path, monkeypatch, fault):
     import benchmarks.run as runner
 
@@ -1374,6 +1344,9 @@ def test_cpu_bf16_rejects_invalid_shape_matched_evidence(tmp_path, monkeypatch, 
     def corrupt(*args, **kwargs):
         if fault == "missing":
             return {}
+        if fault == "exception":
+            from core_eval.evaluator import EvaluatorError
+            raise EvaluatorError("injected invalid geometry")
         records = original(*args, **kwargs)
         next(iter(records.values()))["positions"][0][0] += 1
         return records
@@ -1381,3 +1354,84 @@ def test_cpu_bf16_rejects_invalid_shape_matched_evidence(tmp_path, monkeypatch, 
     monkeypatch.setattr(runner, "shape_matched_native_nll", corrupt)
     assert runner.main(["--dtype", "bfloat16", "--arms", "reference,ordinary", "--repeats", "1",
                         "--warmups", "0", "--workdir", str(tmp_path)]) == 1
+
+
+def test_native_reference_does_not_use_runtime_planning_or_reduction(tmp_path, monkeypatch):
+    import benchmarks.run as runner
+    import core_eval.evaluator as evaluator
+    import core_eval.layout as layout
+
+    native = runner.native_reference
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("native reference called a production planner or reducer")
+
+    def independent(*args, **kwargs):
+        with monkeypatch.context() as patch:
+            for owner, names in ((layout, ("plan_ordinary", "plan_packed")),
+                                 (evaluator, ("plan_ordinary", "plan_packed", "_aggregate", "_core"))):
+                for name in names:
+                    patch.setattr(owner, name, forbidden)
+            return native(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "native_reference", independent)
+    assert runner.main(["--arms", "reference,ordinary", "--repeats", "1", "--warmups", "0",
+                        "--workdir", str(tmp_path)]) == 0
+
+
+@pytest.mark.parametrize("fault", [None, "membership", "prefix", "width"])
+def test_native_reference_reconstructs_packed_semantics(fault):
+    from types import SimpleNamespace
+    from benchmarks.reference import _matched_batches
+    from core_eval.evaluator import EvaluatorError
+    from core_eval.layout import Row
+
+    rows = [Row("q", 0, "mc", [1, 2, 3, 4], 2, 4),
+            Row("q", 1, "mc", [1, 2, 5], 2, 3),
+            Row("r", 0, "lm", [6, 7], 1, 2)]
+    shape = dict(rows=[("q", 0), ("q", 1), ("r", 0)], width=7,
+                 segments=[[0, 2, 0], [2, 4, 2], [4, 5, 2], [5, 7, 0]],
+                 row_segments=[1, 2, 3])
+    if fault == "membership":
+        shape["rows"][2] = ("q", 0)
+    elif fault == "prefix":
+        shape["segments"][2][2] = 1
+    elif fault == "width":
+        shape["width"] = 8
+    batches = _matched_batches(SimpleNamespace(rows=lambda: rows), [shape], True, 8, 4, 0)
+    if fault:
+        with pytest.raises(EvaluatorError):
+            list(batches)
+    else:
+        batch, = batches
+        assert batch.input_ids.tolist() == [1, 2, 3, 4, 5, 6, 7]
+        assert batch.positions.tolist() == [0, 1, 2, 3, 2, 0, 1]
+        assert [(row.score_start, row.score_end) for row in batch.row_meta] == [(2, 4), (2, 3), (1, 2)]
+
+
+def test_native_geometry_observer_restores_after_exception():
+    from types import SimpleNamespace
+    from benchmarks.reference import observe_geometry
+    import core_eval.evaluator as evaluator
+
+    forward = lambda *args, **kwargs: None
+    adapter = SimpleNamespace(forward_hidden=forward)
+    planner = evaluator.plan_ordinary
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="injected"):
+            with observe_geometry("ordinary", adapter):
+                assert evaluator.plan_ordinary is not planner
+                raise RuntimeError("injected")
+        assert evaluator.plan_ordinary is planner
+        assert adapter.forward_hidden is forward
+
+
+@pytest.mark.parametrize("start, expected", [(2, (1, 1)), (3, (1, 3))])
+def test_native_reference_crop_requires_first_predictor(start, expected):
+    from benchmarks.reference import _reference_rows
+    from core_eval.layout import Row
+
+    row = Row("q", 0, "lm", [1, 2, 3, 4, 5], start, 5)
+    cropped, = _reference_rows([row], 3)
+    assert cropped.token_ids == (3, 4, 5)
+    assert (cropped.score_start, cropped.score_end) == expected

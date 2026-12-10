@@ -1,88 +1,33 @@
-"""K1 — minimal direct FA4 branch-aware mask-only shared-prefix attention.
+"""K1 direct FA4 mask-only comparator for C5 shared-prefix attention.
 
-This module implements the FA4 (FlashAttention-4, CuTe DSL) arm of the C5
-shared-prefix attention contract as a **mask-only comparator**: the pinned FA4
-kernel still executes masked tiles (no sparse scheduling — that is K2a/K2b).
+Upstream pins and version are the constants below (TODO §14 K0-FA4).
+See gpu_parity_plan.md for separate reporting of CuTe DSL JIT and warm execution.
+This arm can execute masked tiles. K2 supplies sparse
+scheduling without replacing the native MMA, softmax or memory pipeline.
 
-Pinned upstream (TODO.md §14, K0-FA4 record):
+One batch-1 packed sequence uses original contiguous unique (T,H,D) Q/K/V via
+unsqueeze views, without copies, expanded K/V or pages. Three int32 aux vectors
+encode segment ID, segment prefix length and branch-local position, once per
+batch for reuse across layers. Window is a runtime aux scalar; scale and
+softcap are native arguments. Native GQA retains compact K/V.
 
-* kernels-community @ ``4003e9fbc75c7c769d32ba85c3d3c3c677159ea3``
-  (``flash-attn4`` project, vendored **byte-identical** from Dao-AILab);
-* Dao-AILab/flash-attention @ ``9d61d35ba876834539af7df369fbabef1ad1e5d7``
-  (``flash_attn/cute/`` CuTe DSL), version ``4.0.0.beta30``;
-* HF Hub ``kernels/kernels-community`` flash-attn4 rev
-  ``6f0a3157b30853ce92fca25800538a57d82383cc``.
+Pinned source constraints:
+* mask.py::call_mask_mod calls (batch, head, q_idx, kv_idx, seqlen_info,
+  aux_tensors[, aux_scalars]). False entries become -inf.
+* interface.py::_resolve_causal_local_window forces causal=False/local=False
+  with mask_mod, so the callback encodes logical causality and window itself.
+* _flash_attn_fwd enables native pack_gqa automatically. Softcap follows
+  scale -> softcap*tanh(score/softcap) -> mask -> softmax, matching L1.
+* utils.py::compute_fastdiv_mods and pack_gqa.py::pack_gqa_layout wrap callback
+  indices into physical [0,T), including the GQA fold. Padded lanes are clamped
+  before aux reads (tests/cute/mask_mod_definitions.py::read_aux_clamped).
+* tests/cute/test_mask_mod.py supplies the aux_scalars Int32 indexing idiom.
 
-The DSL is **JIT-compiled** (CuTe DSL, ``nvidia-cutlass-dsl`` per the pinned
-``flash_attn/cute/interface.py`` header); there is no AOT artifact.  JIT cost is
-therefore disclosed and must be timed separately from warm execution (see
-``gpu_parity_plan.md``).
-
-Verified source facts at the pins (used below):
-
-* ``flash_attn/cute/mask.py::call_mask_mod`` invokes the user callable as
-  ``mask_mod(batch, head, q_idx, kv_idx, seqlen_info, aux_tensors)`` — or with a
-  trailing ``aux_scalars`` argument when ``aux_scalars`` is passed — and turns
-  the returned Boolean into ``acc_S = acc_S if cond else -inf`` per element.
-* ``flash_attn/cute/interface.py::_resolve_causal_local_window`` returns
-  ``(False, False, window_size_left, window_size_right)`` when ``mask_mod`` is
-  set: a custom mask **forces causal=False and local=False**, so the mod itself
-  must encode logical causality and the logical window.  We pass no native
-  ``window_size``/``causal`` and encode everything in the mod.
-* ``flash_attn/cute/interface.py::_flash_attn_fwd``: ``pack_gqa=None`` becomes
-  ``qhead_per_kvhead > 1`` (GQA handled natively, no K/V expansion);
-  ``softcap`` is applied via ``utils.create_softcap_scoremod`` as
-  ``softcap * tanh(score / softcap)`` on the pre-mask score — the same order as
-  the L1 oracle (scale → softcap → mask → softmax).
-* ``flash_attn/cute/utils.py::compute_fastdiv_mods`` +
-  ``flash_attn/cute/pack_gqa.py::pack_gqa_layout``: with ``aux_tensors`` present,
-  the ``q_idx``/``kv_idx`` handed to ``mask_mod`` are wrapped by divmod with the
-  per-sequence length (and the PackGQA fold of ``qhead_per_kvhead`` into the
-  seqlen mode), i.e. for our single packed sequence they are **physical token
-  indices in ``[0, T)``**.  Padded tile lanes are clamped before aux reads
-  (``read_aux_clamped`` idiom in ``tests/cute/mask_mod_definitions.py``).
-* ``tests/cute/test_mask_mod.py`` (same pin): the exact ``@cute.jit`` mask_mod
-  idiom incl. ``aux_scalars``: ``cutlass.Int32(aux_scalars[0])``.
-
-Chosen packing (one of the two verified-expressible options): **single packed
-sequence + branch-id aux tensors** — call the pinned ``flash_attn_func`` with
-batch size 1 on the original contiguous unique ``(T, H, D)`` Q/K/V (an
-``unsqueeze(0)`` view, no copy, no expansion, no pages).  The alternative
-(per-question varlen sequences via ``flash_attn_varlen_func`` + ``cu_seqlens``)
-would either duplicate the shared prefix K/V per branch (forbidden by C5/AGENTS)
-or still need per-segment aux tensors inside each per-question sequence; the
-single packed sequence matches the C5 single contiguous T axis directly and
-needs only ``cu_seqlens=None``.  Metadata (3 × ``T`` int32 aux tensors) is built
-**once per batch** by :func:`build_metadata` and reused across layers; per-layer
-``scale``/``softcap``/``window`` are passed through natively (window as a runtime
-``aux_scalars`` entry, scale/softcap as native arguments).
-
-The C5 visibility predicate in packed physical coordinates (``q``/``k`` are
-physical token indices in ``[0, T)``)::
-
-    seg(t)   = segment id of token t            (aux_tensors[0])
-    pl(t)    = prefix_len of t's segment        (aux_tensors[1])
-    pos(t)   = branch-local logical position    (aux_tensors[2])
-    window   = logical sliding window           (aux_scalars[0])
-
-    vis[q, k] = (seg[k] == seg[q]               # same segment (own branch / root)
-                 or k < pl[q])                  # or key inside the shared prefix [0, pl[q])
-                and pos[k] <= pos[q]            # logical causal
-                and pos[q] - pos[k] < window    # logical sliding window
-
-This is exactly ``core_eval.attention.build_visibility`` (L1 oracle) rewritten
-from the segment table to per-token aux tensors: the oracle computes
-``seg_of[k] == seg_of[q] | k < pl_of_seg[seg_of[q]]`` and
-``pos[k] <= pos[q]`` (``& pos[q]-pos[k] < window``).  ``visibility_element``
-below is the scalar form — a line-by-line mirror of the DSL ``branch_mask_mod``
-— and :func:`expand_visibility` is its vectorized CPU evaluation; the tests
-prove all three (scalar, vectorized, oracle) equal on full ``(T, T)`` matrices.
-
-Nothing here materializes a dense production mask, expands branch K/V, creates
-pages, or implements MMA/softmax/scheduling.  Unsupported semantics (non-CUDA,
-non-SM90, non-bf16/fp16, bad head dim, malformed segment tables, invalid
-scale/softcap/window, missing FA4 install) are rejected explicitly.
-"""
+Visibility is (same segment OR key < query prefix length), AND key logical
+position <= query logical position, AND their distance < window. The independent
+scalar mirror and L1 oracle check the vectorized CPU expansion. Dense expansion
+serves diagnostics. The kernel callback reads compact metadata. Unsupported
+layout, Q/K/V, device, head dimension, dtype and layer configuration fail explicitly."""
 
 from __future__ import annotations
 
@@ -332,6 +277,15 @@ def visibility_element(seg_id, seg_prefix_len, positions, window: int, q: int, k
     return bool((same_segment or in_shared_prefix) and causal and in_window)
 
 
+def _visibility_chunk(seg_id, prefix_len, positions, keys, window, queries):
+    """CPU predicate on a query slice, with query-chunk × T scratch space."""
+    same_segment = seg_id[None, :] == seg_id[queries, None]
+    in_shared_prefix = keys[None, :] < prefix_len[queries, None]
+    causal = positions[None, :] <= positions[queries, None]
+    in_window = (positions[queries, None] - positions[None, :]) < window
+    return (same_segment | in_shared_prefix) & causal & in_window
+
+
 def expand_visibility_from_metadata(md: BranchMaskMetadata, window=None) -> torch.Tensor:
     """Vectorized CPU expansion of the predicate from the aux tensors alone.
 
@@ -344,11 +298,7 @@ def expand_visibility_from_metadata(md: BranchMaskMetadata, window=None) -> torc
     pl = md.seg_prefix_len.to(torch.long)
     pos = md.positions.to(torch.long)
     idx = torch.arange(T)
-    same_segment = seg_id[None, :] == seg_id[:, None]  # [q, k]: seg[k] == seg[q]
-    in_shared_prefix = idx[None, :] < pl[:, None]  # [q, k]: k < pl[q]
-    causal = pos[None, :] <= pos[:, None]  # [q, k]: pos[k] <= pos[q]
-    in_window = (pos[:, None] - pos[None, :]) < w  # [q, k]: pos[q] - pos[k] < window
-    return (same_segment | in_shared_prefix) & causal & in_window
+    return _visibility_chunk(seg_id, pl, pos, idx, w, slice(None))
 
 
 def expand_visibility(segments, positions, *, window=None) -> torch.Tensor:

@@ -424,7 +424,7 @@ def tokenizer_identity(tokenizer) -> dict:
         except Exception:
             return None
 
-    ident["bos_id"] = _token_id("bos_token", "get_bos_token_id")
+    ident["bos_id"] = get_bos_token_id(tokenizer)
     ident["eos_id"] = _token_id("eos_token", "get_eos_token_id")
     ident["pad_id"] = _token_id("pad_token", "get_pad_token_id")
     ident["unk_id"] = _token_id("unk_token")

@@ -1517,3 +1517,40 @@ def test_strict_rust_rebuilds_corrupt_cache(rust_module, artifact, tok, tmp_path
     assert stats.backend == "rust"
     assert not stats.cache_hit
     assert not stats.fallback_reason
+
+
+def test_explicit_hf_style_bos_id_changes_prepared_cache(artifact, tmp_path):
+    tokenizers = pytest.importorskip("tokenizers")
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(
+        {"[UNK]": 0, "[BOS1]": 1, "[BOS2]": 2, "ctx": 3, "ans": 4}, unk_token="[UNK]"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+
+    class HFStyleTokenizer:
+        def __init__(self, bos):
+            self.backend_tokenizer = backend
+            self.bos_token_id = bos
+
+        def __len__(self):
+            return self.backend_tokenizer.get_vocab_size()
+
+        def __call__(self, texts, add_special_tokens=False):
+            return {"input_ids": [encoding.ids for encoding in self.backend_tokenizer.encode_batch(
+                texts, add_special_tokens=add_special_tokens)]}
+
+    first, second = HFStyleTokenizer(1), HFStyleTokenizer(2)
+    assert first.backend_tokenizer.to_str() == second.backend_tokenizer.to_str()
+    assert not hasattr(first, "bos_token") and not hasattr(second, "bos_token")
+    cache = tmp_path / "cache"
+    cold = LoadStats()
+    ds1 = load_prepared(artifact, "cap16", tokenizer=first, cache_dir=cache, stats=cold)
+    changed = LoadStats()
+    ds2 = load_prepared(artifact, "cap16", tokenizer=second, cache_dir=cache, stats=changed)
+    assert ds1.row(0).token_ids[0] == 1
+    assert ds2.row(0).token_ids[0] == 2
+    assert ds1.row(0).token_ids[1:] == ds2.row(0).token_ids[1:]
+    assert cold.fingerprint != changed.fingerprint
+    assert not changed.cache_hit and changed.tokenize_calls > 0
+    warm = LoadStats()
+    ds3 = load_prepared(artifact, "cap16", tokenizer=second, cache_dir=cache, stats=warm)
+    assert warm.cache_hit and warm.tokenize_calls == 0
+    assert ds3.row(0).token_ids[0] == 2

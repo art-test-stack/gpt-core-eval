@@ -1346,7 +1346,10 @@ def evaluate(
 
     # -- device-side result assembly (single aggregate sync at the end) ------ #
     q_meta = {m.question_id: m for b in batches for m in b.row_meta}
-    eval_qids = [q for q in shard if any(r[0] == q for r in option_records) or any(r[0] == q for r in lm_records)]
+    evaluated_ids = {r[0] for r in option_records} | {r[0] for r in lm_records}
+    eval_qids = [q for q in shard if q in evaluated_ids]
+    if option_records and not torch.isfinite(torch.cat([r[3] for r in option_records])).all():
+        raise EvaluatorError("nonfinite scored values in evaluation")
     outcomes: dict[str, tuple[str, str, int, bool, int]] = {}
     if eval_qids:
         q_index = {q: i for i, q in enumerate(eval_qids)}
@@ -1372,7 +1375,7 @@ def evaluate(
                 if m is not None and m.kind in ("mc", "schema"):
                     outcomes[q] = (m.task, m.kind, m.gold, winners[qi] == m.gold, winners[qi])
         if lm_records:
-            m_all = torch.cat([r[1] for r in lm_records], dim=0).to(torch.float32).to(dev)
+            m_all = torch.stack([r[1].all() for r in lm_records]).to(torch.float32).to(dev)
             q_of_lm = torch.tensor([q_index[r[0]] for r in lm_records], dtype=torch.long, device=dev)
             allm = torch.ones((Q,), dtype=torch.float32, device=dev).scatter_reduce_(
                 0, q_of_lm, m_all, reduce="amin", include_self=True

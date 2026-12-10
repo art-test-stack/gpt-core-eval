@@ -247,6 +247,47 @@ def stock_reference(model, tok, ds):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize("strategy", ["ordinary", "packed"])
+def test_multitoken_lm_requires_every_token(tmp_path, model, tok, strategy):
+    prompt = "ctx"
+    ids = torch.tensor([tok_ids(prompt)])
+    with torch.no_grad():
+        first = int(model(ids).logits[0, -1].argmax())
+        ids = torch.cat([ids, torch.tensor([[first]])], dim=1)
+        second = int(model(ids).logits[0, -1].argmax())
+    assert 4 <= first < 128 and 4 <= second < 128
+    correct = chr(first - 4) + chr(second - 4)
+    wrong = chr(first - 4) + ("A" if second != tok._id("A") else "B")
+    rows = [
+        dict(task="lmq", question_id=f"lmq/{i}", source_index=i, type="lm",
+             prompt=prompt, choices=[], gold=-1, full=prompt + answer,
+             demo_ids=[], delimiter=" ")
+        for i, answer in enumerate((wrong, correct))
+    ]
+    tasks = [dict(task="lmq", type="lm", dataset_uri="lm.jsonl", N_t=2,
+                  n_selected=2, random_baseline=0.0)]
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
+    outcomes, _, core, _ = stock_reference(model, tok, ds)
+    assert not outcomes["lmq/0"][3] and outcomes["lmq/1"][3]
+    result = evaluate(model, tok, ds, device="cpu", strategy=strategy,
+                      attention_backend="torch", audit=True)
+    assert {a.question_id: a.correct for a in result.audit} == {
+        q: outcome[3] for q, outcome in outcomes.items()
+    }
+    assert result.core == core == 0.5
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("strategy", ["ordinary", "packed"])
+def test_nonfinite_scores_rejected(prepared, model, tok, strategy, value):
+    with torch.no_grad():
+        model.lm_head.weight[0].fill_(value)
+    with pytest.raises(EvaluatorError, match="nonfinite"):
+        evaluate(model, tok, prepared, device="cpu", strategy=strategy,
+                 attention_backend="torch")
+
+
 def test_stock_parity_native_attention(prepared, model, tok):
     res = evaluate(model, tok, prepared, device="cpu", attention_backend="native", audit=True)
     outcomes, agg, core, per_token = stock_reference(model, tok, prepared)

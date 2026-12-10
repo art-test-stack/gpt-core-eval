@@ -212,7 +212,7 @@ def test_ordinary_planning_limits_padding_and_row_map():
             assert b.attention_mask[i, :L].all() and not b.attention_mask[i, L:].any()
             assert b.score_spans[i].tolist() == [src.score_start, src.score_end]
             # pad positions sit past the last valid position -> never causally visible
-            assert (b.positions[i, L:] == L).all()
+            assert b.positions[i, L:].tolist() == list(range(L, b.width))
     # empty / short / unequal / lm spans survive ordinary batching
     spans = {k: v for b in batches for k, v in zip(b.row_map, b.score_spans.tolist())}
     assert spans[("q4", 0)] == [1, 1]  # empty answer
@@ -231,6 +231,37 @@ def test_ordinary_crop_is_recorded_not_silent():
     assert b.score_spans[0].tolist() == [2, 4]
     assert b.positions[0].tolist() == [0, 1, 2, 3]
     assert b.width == 4 and b.logical_tokens == 4
+
+
+def test_crop_losing_first_predictor_empties_whole_span():
+    row = Row("lm", 0, "lm", [1, 2, 3, 4, 5, 6], 2, 6)
+    (ordinary,) = plan_ordinary([row], max_context=3)
+    (packed,) = plan_packed([row], max_context=3)
+    assert ordinary.input_ids[0].tolist() == packed.input_ids.tolist() == [4, 5, 6]
+    assert ordinary.score_spans[0].tolist() == [1, 1]
+    assert ordinary.row_meta[0].cropped and packed.row_meta[0].cropped
+    assert (packed.row_meta[0].score_start, packed.row_meta[0].score_end) == (1, 1)
+    assert packed.score_map[0].numel() == 0
+
+
+def test_ordinary_positions_continue_through_two_pads():
+    rows = [Row("short", 0, "lm", [1, 2], 1, 2),
+            Row("long", 0, "lm", [1, 2, 3, 4], 1, 4)]
+    (batch,) = plan_ordinary(rows)
+    assert batch.positions.tolist() == [[0, 1, 2, 3], [0, 1, 2, 3]]
+    assert batch.attention_mask.tolist() == [[True, True, False, False], [True] * 4]
+
+
+@pytest.mark.parametrize("max_width", [8, 12])
+def test_packed_retry_retains_token_budget(max_width):
+    rows = [Row("q", i, "mc", [1] + [10 + i] * 5, 1, 6, gold=0) for i in range(2)]
+    batches = plan_packed(rows, max_tokens=8, max_width=max_width)
+    assert len(batches) == 2
+    assert [entry for b in batches for entry in b.row_map] == [("q", 0), ("q", 1)]
+    for batch in batches:
+        assert sum(m.original_length for m in batch.row_meta) <= 8
+        assert batch.physical_width <= min(8, max_width)
+        assert batch.input_ids.tolist() == list(rows[batch.row_map[0][1]].token_ids)
 
 
 def test_pack_matches_independent_expectation_single_question():

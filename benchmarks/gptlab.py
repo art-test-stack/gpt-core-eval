@@ -23,8 +23,11 @@ guessed from tensor rank):
   ``softmax_scale`` when present and otherwise resolves the same default --
   it never overrides a supplied scale.
 - Per-layer sliding windows come from ``config._window_sizes`` as
-  ``(left, right)`` tuples (``L`` = (-1, 0)); the wrapper passes them through as
-  ``window=(left, right)``.  GQA is native (``n_kv_heads < n_heads``).
+  ``(left, right)`` tuples (``L`` = (-1, 0)); both ``validate()`` (before any
+  forward) and the wrapper normalize them to the C5 LEFT-only logical window
+  via :func:`core_eval.model.normalize_window` (``right != 0`` ->
+  ``UnsupportedModelError``; ``left < 0`` -> None; else ``int(left)``).
+  GQA is native (``n_kv_heads < n_heads``).
 - Head (``DenseTransformer._forward``): ``lm_head(x)`` over all positions when
   ``labels`` is given, trimmed to ``logits[..., :config.vocab_size]``, then
   ``config.softcap * tanh(logits / config.softcap)``; the labels path keeps the
@@ -57,6 +60,7 @@ from core_eval.model import (
     UnsupportedModelError,
     _default_positions,
     _default_segments,
+    normalize_window,
 )
 
 
@@ -112,6 +116,10 @@ class GPTLabBackend:
             attn = block.attention
             if not hasattr(attn, "flash_attn") or not hasattr(attn.flash_attn, "flash_attn_func"):
                 raise UnsupportedModelError("GPT-Lab attention module without flash_attn.flash_attn_func")
+        # normalize every native (left, right) window BEFORE any forward:
+        # right != 0 -> UnsupportedModelError; left < 0 -> None; else int(left)
+        for w in model.window_sizes:
+            normalize_window(tuple(w))
 
     def capabilities(self, model) -> Capabilities:
         cfg = model.config
@@ -205,15 +213,20 @@ class GPTLabBackend:
                 qf = q.reshape(B * T, Hq, D)
                 kf = k.reshape(B * T, Hkv, D)
                 vf = v.reshape(B * T, Hkv, D)
-                seg = segments if segments is not None else _default_segments(B, T, q.device)
-                pos = positions.reshape(-1) if positions is not None else _default_positions(B, T, q.device)
+                # C5 metadata (compact integer branch/position data) on CPU: the
+                # Torch oracle builds its dense mask on CPU and moves it to
+                # q.device itself, keeping the op device-portable.
+                seg = segments.cpu() if segments is not None else _default_segments(B, T, "cpu")
+                pos = positions.reshape(-1).cpu() if positions is not None else _default_positions(B, T, "cpu")
                 # actual supplied scale; None -> native kernel default 1/sqrt(d_head). Never overridden.
                 scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(D)
-                window = tuple(window_size) if window_size is not None else None
+                # C5 left-only window: native (left, right) normalized (right != 0 rejected in validate)
+                window_raw = tuple(window_size) if window_size is not None else None
+                window = normalize_window(window_raw)
                 out = op(qf, kf, vf, segments=seg, positions=pos, scale=scale, softcap=None, window=window)
                 stats.attention_calls.append({
                     "native_shape": tuple(q.shape), "T": B * T, "Hq": Hq, "Hkv": Hkv,
-                    "scale": scale, "window": window, "causal": causal,
+                    "scale": scale, "window": window_raw, "window_c5": window, "causal": causal,
                 })
                 return out.reshape(B, T, Hq, D)
 

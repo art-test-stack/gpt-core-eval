@@ -33,6 +33,11 @@ layouts (never guessed from tensor rank):
   and ``flash_attn_func`` takes and returns ``(B, T, H, D)``.
 - HF transformers 5.27 registry (``ALL_ATTENTION_FUNCTIONS``): attention
   functions take ``(B, H, T, D)`` and return ``(B, T, H, D)``.
+
+Native ``(left, right)`` attention windows are normalized to the C5 left-only
+window by :func:`normalize_window` before they reach the op (``right != 0`` is
+rejected with :class:`UnsupportedModelError` in ``validate()``, before any
+forward; ``left < 0`` -> ``None``; else ``int(left)``).
 """
 
 from __future__ import annotations
@@ -47,6 +52,40 @@ import torch
 
 class UnsupportedModelError(ValueError):
     """Raised before any forward when the wrapped model uses unsupported semantics."""
+
+
+def normalize_window(window) -> Optional[int]:
+    """Normalize a native ``(left, right)`` attention window to the C5 contract.
+
+    C5 ``window`` is the LEFT-only logical window (``pos_q - pos_k < window``);
+    under bottom-right causality the right extent is always 0.  Native
+    ``(left, right)`` tuples are normalized here (external review finding,
+    TODO §14): ``right != 0`` is rejected with :class:`UnsupportedModelError`
+    before any forward, ``left < 0`` means no window (``None``), otherwise the
+    plain ``int(left)`` is returned.
+    """
+    if window is None:
+        return None
+    if isinstance(window, bool):
+        raise UnsupportedModelError(f"unsupported native window {window!r}")
+    if isinstance(window, int):
+        left, right = window, 0
+    elif isinstance(window, (tuple, list)) and len(window) == 2:
+        left, right = int(window[0]), int(window[1])
+    else:
+        raise UnsupportedModelError(
+            f"unsupported native window {window!r}; expected an int or a (left, right) pair"
+        )
+    if left < 0 and right < 0:
+        return None  # native "unset" sentinel (flash_attn default (-1, -1)): no window
+    if right != 0:
+        raise UnsupportedModelError(
+            f"native attention window right={right} != 0 rejected: the C5 window is the "
+            "LEFT-only logical window (bottom-right causality implies right == 0)"
+        )
+    if left < 0:
+        return None
+    return left
 
 
 # C5 attention op: op(q, k, v, *, segments, positions, scale, softcap=None, window=None)
@@ -362,6 +401,10 @@ class HFBackend:
             raise UnsupportedModelError("lm_head without weight rejected")
         if int(cfg.max_position_embeddings) < 1:
             raise UnsupportedModelError("max_position_embeddings must be positive")
+        # normalize every per-layer native window BEFORE any forward: right != 0
+        # is rejected here, left < 0 -> None, else the C5 left-only int
+        for layer in model.model.layers:
+            normalize_window(self._window_for_raw(layer.self_attn))
 
     def capabilities(self, model) -> Capabilities:
         cfg = model.config
@@ -412,7 +455,8 @@ class HFBackend:
 
     # -- attention substitution ---------------------------------------- #
 
-    def _window_for(self, module) -> Optional[tuple[int, int]]:
+    def _window_for_raw(self, module) -> Optional[tuple[int, int]]:
+        """The native ``(left, right)`` window of one attention module (or None)."""
         cfg = module.config
         layer_types = getattr(cfg, "layer_types", None)
         if layer_types is not None:
@@ -424,6 +468,14 @@ class HFBackend:
         if w is None:
             w = getattr(cfg, "sliding_window", None)
         return (int(w), 0) if w else None
+
+    def _window_for(self, module) -> Optional[int]:
+        """C5 left-only logical window: native (left, right) normalized.
+
+        ``right != 0`` -> :class:`UnsupportedModelError` (rejected in validate(),
+        before any forward); ``left < 0`` -> None; else ``int(left)``.
+        """
+        return normalize_window(self._window_for_raw(module))
 
     def install_attention(self, model, op: AttentionOp, segments, positions, stats: ForwardStats):
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS  # lazy: bench-only dep
@@ -441,16 +493,20 @@ class HFBackend:
             qf = q.transpose(1, 2).reshape(B * T, Hq, D)
             kf = k.transpose(1, 2).reshape(B * T, Hkv, D)
             vf = v.transpose(1, 2).reshape(B * T, Hkv, D)
-            seg = segments if segments is not None else _default_segments(B, T, q.device)
-            pos = positions.reshape(-1) if positions is not None else _default_positions(B, T, q.device)
+            # C5 metadata is compact integer branch/position data; pass it on CPU:
+            # the Torch oracle builds its dense mask on CPU and moves it to
+            # q.device itself, so CPU metadata keeps the op device-portable.
+            seg = segments.cpu() if segments is not None else _default_segments(B, T, "cpu")
+            pos = positions.reshape(-1).cpu() if positions is not None else _default_positions(B, T, "cpu")
             # actual supplied scale; None -> native kernel default 1/sqrt(d_head). Never overridden.
             scale = scaling if scaling is not None else 1.0 / math.sqrt(D)
-            window = self._window_for(module)
+            window_raw = self._window_for_raw(module)          # native (left, right) for provenance
+            window = normalize_window(window_raw)              # C5 left-only; right != 0 rejected in validate()
             softcap = kwargs.get("softcap", None)
             out = op(qf, kf, vf, segments=seg, positions=pos, scale=scale, softcap=softcap, window=window)
             stats.attention_calls.append({
                 "native_shape": tuple(q.shape), "T": B * T, "Hq": Hq, "Hkv": Hkv,
-                "scale": scale, "window": window, "softcap": softcap,
+                "scale": scale, "window": window_raw, "window_c5": window, "softcap": softcap,
             })
             return out.reshape(B, T, Hq, D), None  # registry returns (B,T,H,D)
 

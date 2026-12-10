@@ -145,7 +145,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | I1 | E2, relevant K5 (merged; K4a Metal source merged) | attention.py, model.py/evaluator.py integration, scoped tests | merged (PR #22, squash dee89fd; Metal kernel executed on MPS) |
 | I2 | E1, S2a/S2b + relevant K5 (all merged) | scoring.py/model.py/evaluator.py integration, scoped tests | merged (PR #24, squash a70388b; CUDA parity prepared-not-run) |
 | B0 | E1 (merged) | benchmarks/run.py, optional reference.py | merged (PR #19, squash f2d4d7a) |
-| B1 | B0, E2 (both merged) | Same benchmark paths (benchmarks/run.py), add reviewed arms incrementally | merged (PR #20, squash 9b6281f; packed arm run CPU/MPS, GPU arms prepared) |
+| B1 | B0, E2 (both merged) | Same benchmark paths (benchmarks/run.py), add reviewed arms incrementally | merged (PR #20, squash 9b6281f; packed arm run CPU/MPS, GPU arms prepared) + follow-up in progress (worker b1gpu, rewrite/b1gpu: --device cuda + wired fa4/scoring-kernel arms per Q-H100 finding PR #25) |
 | Q-METAL | I1 Metal (merged), B1 arms (merged) | Local qualification only; no source edits during timing | merged (PR #23, squash e598222; M2 passed: parity 9.5e-7, CORE identical, real kernel dispatch; AOT arm pending toolchain) |
 | Q-H100 | Relevant I1/I2, B1 arms; authorization for execution only | Prepared qualification commands (benchmarks/QH100.md); execute only when authorized | merged prep (PR #25, squash 4f49bab); execution blocked on user GPU authorization |
 | R1 | D1 | Separate worktree: dataset/rank.py, tests/test_rank.py | merged (PR #7, squash 9d27117) |

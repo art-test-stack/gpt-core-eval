@@ -97,11 +97,60 @@ Exit code is 0 only if every audit check passed (missing/duplicate question
 IDs, token/span/position/score-map mismatch, parity drift beyond tolerance
 all fail).  Unsupported arms (e.g. ``rank``) are recorded, never counted as
 runs and never timed.
+
+R3 — sampling-estimator comparison (TODO §12 R3; opt-in research evaluation,
+``--experiment r3``; the default ``--experiment b1`` path above is unchanged):
+
+On ONE staged tiny bundle built with the REAL merged D1 builder (no download
+of the full eval bundle) and the SAME frozen full-population prompts
+(config ``full``), R3 compares at matched per-task caps and multiple
+independent seeds:
+
+* arm ``random`` — ordinary seeded random sampling WITHOUT replacement per
+  task at cap n, realized as an R1 rank sidecar with a single stratum
+  (``--r3-max-strata 1`` style: ranks are a pure seeded permutation), so
+  ``stratified_cap=n`` selects a uniform random n-subset and the R2 estimator
+  reduces to the SRSWOR sample mean with the finite-population variance;
+* arm ``stratified`` — R1 nested embedding-stratified ranks (H_t strata from a
+  supplied hashed-bag-of-words embedding matrix over the ``prompt`` column
+  ONLY — never choices/gold/full — so no answer leakage), cap n selects
+  ranks ``<= min(n, N_t)`` (nested: larger caps include smaller caps).
+
+Both arms go through the SAME R2 opt-in path
+(``evaluate(..., ranks=<sidecar path>, stratified_cap=n)``) on the SAME
+prepared full dataset, so prompts/scoring/selection machinery are identical
+and only the rank ordering differs.  The stock cap-dependent few-shot
+protocol (the ``cap16`` artifact, whose prompts differ by construction) is
+evaluated and reported SEPARATELY, never mixed into the estimator comparison.
+
+Metrics per (arm, cap) across seeds: error vs the full-population truth
+(bias / variance / RMSE of the alpha=0 CORE estimate; alpha=1 population-
+weighted also recorded), mean reported SE, 95% interval coverage when
+estimable (per-task intervals too), task-level bias/RMSE, actual runtime
+(median of timed repeats, warmups separated) and execution counts
+(forwards/rows/questions/tokens) for matched-compute accounting.  NO
+adaptive allocation; no claim that stratification improves accuracy unless
+the measured numbers show it.  Results JSON lands only in the git-ignored
+``.tmp`` workdir; the committed report with actual numbers is
+``benchmarks/R3.md``.
+
+Reproduction commands (run from the repo root; venv needs torch +
+transformers + numpy + pyarrow + datasets + pyyaml + jinja2, CPU only):
+
+    # R3 comparison, tiny staged bundle, 8 seeds x caps 8,16,24,48, 3 timed repeats
+    <venv>/bin/python benchmarks/run.py --experiment r3 \
+        --workdir .tmp/codex/r3/run-cpu --device cpu
+    # quick smoke: --r3-seeds 0,1 --r3-caps 8,48 --r3-repeats 1 --r3-warmups 0
+    # options: --r3-seeds 0,1,... --r3-caps 8,16,24,48 --r3-repeats 3 --r3-warmups 1 \
+    #          --r3-rows-per-task 48 --r3-max-strata 8 --r3-min-stratum-size 12 \
+    #          --r3-embed-dim 48
+    # report: <workdir>/results/r3-*.json (git-ignored); committed report: benchmarks/R3.md
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -977,6 +1026,577 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
 
 
 # --------------------------------------------------------------------------- #
+# R3 — sampling-estimator comparison (TODO §12 R3; opt-in, --experiment r3)   #
+# --------------------------------------------------------------------------- #
+
+R3_TOPICS = ("capital", "animal", "color", "math", "fruit", "music")
+
+
+def write_r3_bundle(root: Path, rows_per_task: int) -> Path:
+    """Write a tiny synthetic stock-format bundle for R3 (no download).
+
+    Bigger than the B1 bundle and topical, so the embedding strata are
+    meaningful: question texts cycle through a small topic vocabulary.  All
+    characters map inside the tiny char tokenizer's vocab (ord < 124).
+    """
+    root = Path(root)
+    (root / "eval_data" / "r3cat").mkdir(parents=True, exist_ok=True)
+    n = int(rows_per_task)
+    core_yaml = (
+        "icl_tasks:\n"
+        "-\n"
+        "  label: r3_mc\n"
+        "  dataset_uri: r3cat/mc.jsonl\n"
+        "  num_fewshot: [2]\n"
+        "  icl_task_type: multiple_choice\n"
+        "  continuation_delimiter: \"\\\\nAnswer: \"\n"
+        "-\n"
+        "  label: r3_schema\n"
+        "  dataset_uri: r3cat/schema.jsonl\n"
+        "  num_fewshot: [0]\n"
+        "  icl_task_type: schema\n"
+        "-\n"
+        "  label: r3_lm\n"
+        "  dataset_uri: r3cat/lm.jsonl\n"
+        "  num_fewshot: [1]\n"
+        "  icl_task_type: language_modeling\n"
+    )
+    (root / "core.yaml").write_text(core_yaml, encoding="utf-8")
+    meta_csv = (
+        "Eval Task,Task Category,Task Type,#shots,#datapoints,Random baseline,Centered Metric?,Description\n"
+        f'r3_mc,r3cat,multiple choice,2,{n},25,,"r3 tiny mc fixture"\n'
+        f'r3_schema,r3cat,schema,0,{n},50,,"r3 tiny schema fixture"\n'
+        f'r3_lm,r3cat,language modeling,1,{n},0,,"r3 tiny lm fixture"\n'
+    )
+    (root / "eval_meta_data.csv").write_text(meta_csv, encoding="utf-8")
+    mc, schema, lm = [], [], []
+    for i in range(n):
+        topic = R3_TOPICS[i % len(R3_TOPICS)]
+        choices = [f"{topic} opt{j} q{i}" for j in range(4)]
+        mc.append({"query": f"{topic} question q{i}?", "choices": choices, "gold": i % 4})
+        schema.append({"context_options": [f"{topic} ctxA q{i}", f"{topic} ctxB q{i}"],
+                       "continuation": f"{topic} end q{i}", "gold": i % 2})
+        lm.append({"context": f"{topic} line q{i}", "continuation": f"next q{i}"})
+    for name, rows in (("mc", mc), ("schema", schema), ("lm", lm)):
+        with open(root / "eval_data" / "r3cat" / f"{name}.jsonl", "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+    return root
+
+
+def build_r3_artifact(workdir: Path, rows_per_task: int, configs=("full", "cap16")) -> Path:
+    """Build the tiny staged artifact with the REAL merged D1 builder (configs
+    ``full`` — frozen full-population prompts used by both sampling arms — and
+    ``cap16`` — the stock cap-dependent few-shot protocol, reported separately)."""
+    from dataset import build as B
+
+    bundle_dir = workdir / "r3_bundle"
+    write_r3_bundle(bundle_dir, rows_per_task)  # deterministic rewrite (idempotent)
+    out = workdir / "r3_artifact"
+    bundle = B.load_bundle(bundle_dir)
+    try:
+        manifests = B.build_all(bundle, out, list(configs))
+    finally:
+        bundle.close()
+    for cfg, man in manifests.items():
+        print(f"[r3 setup] staged tiny artifact config={cfg} num_rows={man['num_rows']} "
+              f"fingerprint={str(man['fingerprint'])[:16]}...", flush=True)
+    return out
+
+
+def _hash_bow(text: str, dim: int):
+    """Deterministic hashed bag-of-words (sha256, process-independent) over the
+    prompt text: char 3-grams + whole words.  Prompt text only — the R1 pipeline
+    never reads choices/gold/full, so no answer leakage into embeddings."""
+    import numpy as np
+
+    v = np.zeros(dim, dtype=np.float64)
+    for tok in text.split():
+        grams = [tok[i:i + 3] for i in range(len(tok) - 2)] if len(tok) >= 3 else [tok]
+        for gram in grams:
+            h = int.from_bytes(hashlib.sha256(gram.encode("utf-8")).digest()[:8], "big")
+            v[h % dim] += 1.0
+        h = int.from_bytes(hashlib.sha256(("w:" + tok).encode("utf-8")).digest()[:8], "big")
+        v[h % dim] += 1.0
+    return v
+
+
+def build_r3_embeddings(artifact: Path, out_npz: Path, dim: int) -> dict:
+    """Supplied embedding matrix (R1 ``matrix:<path.npz>``) over the full
+    config's question IDs, built from the ``prompt`` column only."""
+    import numpy as np
+
+    from dataset import rank as R
+
+    _manifest, tasks = R.load_population(artifact, "full", columns=("task", "question_id", "prompt"))
+    qids, rows = [], []
+    for _t, entries in tasks.items():
+        for qid, prompt in entries:
+            qids.append(qid)
+            rows.append(_hash_bow(prompt or "", dim))
+    mat = np.asarray(rows, dtype=np.float32)
+    out_npz = Path(out_npz)
+    out_npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(out_npz, question_ids=np.array(qids), embeddings=mat)
+    return {
+        "path": str(out_npz),
+        "kind": "supplied_matrix",
+        "dim": int(dim),
+        "n_question_ids": len(qids),
+        "sha256": hashlib.sha256(out_npz.read_bytes()).hexdigest(),
+        "preprocessing": ("sha256-hashed bag-of-words (char 3-grams + words) over the "
+                          "full-config 'prompt' column only; R1 L2-normalizes; "
+                          "choices/gold/full are never read (no answer leakage)"),
+    }
+
+
+def _r3_audit_check(res, ds, expected_qids, label):
+    """Audit one R3 evaluate() result: evaluated question IDs == expected
+    selection, no duplicates, audit token IDs/spans == prepared rows, and no
+    silent skips/crops (the fixed-n sampling design requires none)."""
+    fails = []
+    recs = res.audit or []
+    ids = [a.question_id for a in recs]
+    if len(ids) != len(set(ids)):
+        fails.append(f"{label}: duplicate question IDs in audit")
+    if set(ids) != set(expected_qids):
+        fails.append(
+            f"{label}: evaluated IDs != expected selection "
+            f"(missing {sorted(set(expected_qids) - set(ids))[:3]}, "
+            f"extra {sorted(set(ids) - set(expected_qids))[:3]})"
+        )
+    rows_by_q: dict[str, list] = {}
+    for r in ds.rows():
+        rows_by_q.setdefault(r.question_id, []).append(r)
+    bad_tok = bad_span = 0
+    for a in recs:
+        exp = sorted(tuple(r.token_ids) for r in rows_by_q.get(a.question_id, []))
+        got = sorted(tuple(t) for t in a.token_ids)
+        if got != exp:
+            bad_tok += 1
+        exp_spans = sorted((r.score_start, r.score_end) for r in rows_by_q.get(a.question_id, []))
+        if sorted(tuple(s) for s in a.score_spans) != exp_spans:
+            bad_span += 1
+    if bad_tok:
+        fails.append(f"{label}: token-ID mismatch vs prepared rows on {bad_tok} questions")
+    if bad_span:
+        fails.append(f"{label}: score-span mismatch vs prepared rows on {bad_span} questions")
+    if res.skipped:
+        fails.append(f"{label}: unexpected skipped questions (breaks fixed-n design): {res.skipped[:2]}")
+    if res.cropped:
+        fails.append(f"{label}: unexpected cropped rows: {res.cropped[:2]}")
+    if res.counts.questions_evaluated != len(set(ids)):
+        fails.append(f"{label}: questions_evaluated {res.counts.questions_evaluated} != audit {len(set(ids))}")
+    return fails
+
+
+def _r3_eval(adapter, tok, ds, device, args, ctx, *, ranks_path=None, cap_arg=None,
+             stratified_cap=None, audit=False):
+    return evaluate(
+        model=adapter, tokenizer=tok, dataset=ds, device=device, cap=cap_arg,
+        max_rows=args.max_rows, max_context=ctx, strategy="ordinary",
+        attention_backend="native", scoring="exact", strict=True, audit=audit,
+        ranks=str(ranks_path) if ranks_path is not None else None,
+        stratified_cap=stratified_cap, alpha=0.0 if ranks_path is not None else None,
+    )
+
+
+def _r3_cell_record(res, arm, cap, seed, name, seconds):
+    st = res.stratified
+    per_task = {}
+    for t, r in (st.per_task if st else res.per_task).items():
+        entry = {
+            "c_t": r.c_t, "N_t": r.N_t,
+            "n_selected": r.n_selected, "n_evaluated": r.n_evaluated,
+        }
+        if st is not None:
+            entry.update({
+                "a_hat_t": r.a_hat_t, "raw_a_t": r.raw_a_t, "b_t": r.b_t,
+                "var_a": r.var_a, "var_reason": r.var_reason,
+                "coverage": r.coverage, "complete": r.complete,
+                "missing_strata": r.missing_strata, "uncovered_strata": r.uncovered_strata,
+                "n_correct": r.n_correct, "n_skipped": r.n_skipped,
+                "strata": [{"stratum": s.stratum, "N_th": s.N_th, "n_selected": s.n_selected,
+                            "n_evaluated": s.n_evaluated, "n_correct": s.n_correct,
+                            "a_hat_th": s.a_hat_th} for s in r.strata],
+            })
+        else:
+            entry.update({"a_t": r.a_t, "b_t": r.b_t, "n_correct": r.n_correct})
+        per_task[t] = entry
+    return {
+        "arm": arm, "cap": cap, "seed": seed, "ranks": name, "seconds": seconds,
+        "selection": res.selection,
+        "rank_content_sha256": st.rank_content_sha256 if st else None,
+        "estimate_core_alpha0": st.c_alpha if st else res.core,
+        "estimate_core_alpha1": st.c_at_alpha(1.0) if st else res.core_at_alpha(1.0),
+        "stock_core_of_sample": res.core,
+        "stock_core_alpha1_of_sample": res.core_at_alpha(1.0),
+        "se": st.se if st else None,
+        "interval95": list(st.interval95) if (st and st.interval95 is not None) else None,
+        "estimable": st.estimable if st else False,
+        "n_selected": st.n_selected if st else res.counts.questions_evaluated,
+        "n_population": st.n_population if st else None,
+        "per_task": per_task,
+        "counts": asdict(res.counts),
+        "warnings": res.warnings,
+    }
+
+
+def _r3_cell_stats(cells, truth, runtime_cells=None):
+    """Aggregate one (arm, cap) across SEEDS (``cells`` holds ONE cell per seed
+    — the timing repeats are not independent samples and must not enter
+    bias/variance/coverage; ``runtime_cells`` holds all repeats and is used for
+    the runtime stats only): bias/variance/RMSE of the alpha=0 CORE estimate
+    vs the full-population truth, alpha=1 error, mean reported SE, 95%
+    interval coverage when estimable, per-task bias/RMSE and per-task interval
+    coverage, runtime and matched-compute counts."""
+    n = len(cells)
+    runtime_cells = runtime_cells if runtime_cells is not None else cells
+    errs = [c["estimate_core_alpha0"] - truth["core"] for c in cells]
+    bias = sum(errs) / n
+    var = (sum((e - bias) ** 2 for e in errs) / (n - 1)) if n > 1 else float("nan")
+    rmse = math.sqrt(sum(e * e for e in errs) / n)
+    errs1 = [c["estimate_core_alpha1"] - truth["core_alpha1"] for c in cells]
+    bias1 = sum(errs1) / n
+    rmse1 = math.sqrt(sum(e * e for e in errs1) / n)
+    est = [c for c in cells if c["estimable"] and c["interval95"] is not None]
+    mean_se = (sum(c["se"] for c in est) / len(est)) if est else float("nan")
+    # containment with a small numerical tolerance: a census cell (se == 0)
+    # recomputes the truth through a different float path (stratum-weighted
+    # sums), so exact containment would fail on a 1-ulp difference
+    _tol = 1e-9
+    coverage = (
+        sum(1 for c in est
+            if c["interval95"][0] - _tol <= truth["core"] <= c["interval95"][1] + _tol) / len(est)
+        if est else None
+    )
+    secs = sorted(c["seconds"] for c in runtime_cells)
+    per_task = {}
+    for t, tt in truth["per_task"].items():
+        te = [c["per_task"][t]["c_t"] - tt["c_t"] for c in cells if t in c["per_task"]]
+        if not te:
+            continue
+        tb = sum(te) / len(te)
+        tr = math.sqrt(sum(e * e for e in te) / len(te))
+        iv = []
+        for c in cells:
+            pt = c["per_task"].get(t)
+            if pt and pt.get("complete") and pt.get("var_a") == pt.get("var_a") \
+                    and pt.get("n_evaluated", 0) > 0 and pt.get("b_t", 0.0) != 1.0:
+                half = 1.959963984540054 * math.sqrt(pt["var_a"]) / (1.0 - pt["b_t"])
+                iv.append(pt["c_t"] - half - 1e-9 <= tt["c_t"] <= pt["c_t"] + half + 1e-9)
+        per_task[t] = {
+            "bias_c_t": tb, "rmse_c_t": tr, "n_seeds": len(te),
+            "interval_coverage": (sum(iv) / len(iv)) if iv else None,
+            "n_intervals": len(iv),
+        }
+    counts = {}
+    for k in ("forwards", "rows", "questions_evaluated", "logical_tokens", "unique_tokens",
+              "batches", "head_calls", "max_width", "cropped_rows", "questions_skipped"):
+        vals = sorted(c["counts"][k] for c in cells)
+        counts[k] = {"median": statistics.median(vals), "min": vals[0], "max": vals[-1]}
+    return {
+        "n_seeds": n,
+        "core_alpha0": {"bias": bias, "variance": var, "rmse": rmse,
+                        "mean_reported_se": mean_se, "coverage95": coverage,
+                        "n_estimable": len(est)},
+        "core_alpha1": {"bias": bias1, "rmse": rmse1},
+        "per_task": per_task,
+        "runtime_seconds": {"median": statistics.median(secs), "min": secs[0], "max": secs[-1],
+                            "individuals": secs},
+        "counts": counts,
+        "n_selected_set": sorted({c["n_selected"] for c in cells}),
+    }
+
+
+def _git_info():
+    try:
+        return {
+            "branch": subprocess.run(["git", "-C", str(REPO), "branch", "--show-current"],
+                                     capture_output=True, text=True, timeout=10).stdout.strip(),
+            "head": subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
+                                   capture_output=True, text=True, timeout=10).stdout.strip(),
+        }
+    except Exception:
+        return {}
+
+
+def run_r3(args) -> int:
+    """R3 driver: stage tiny D1 artifact + rank sidecars, run the full-
+    population truth, the stock cap16 protocol (separately), and the
+    (arm x cap x seed) sampling-estimator grid through the public evaluator."""
+    from dataset import rank as R
+
+    workdir = Path(args.workdir).resolve()
+    workdir.mkdir(parents=True, exist_ok=True)
+    device = torch.device(args.device)
+    seeds = [int(x) for x in str(args.r3_seeds).split(",") if str(x).strip() != ""]
+    caps = [int(x) for x in str(args.r3_caps).split(",") if str(x).strip() != ""]
+    if not seeds or not caps or min(caps) < 1:
+        print("[r3 FAIL] need non-empty --r3-seeds and --r3-caps >= 1", flush=True)
+        return 1
+    failures: list[str] = []
+    tok = TinyTokenizer(vocab=args.vocab)
+
+    print(f"[r3] staging tiny D1 bundle/artifact under {workdir} "
+          f"(rows_per_task={args.r3_rows_per_task}, configs full+cap16)...", flush=True)
+    artifact = build_r3_artifact(workdir, args.r3_rows_per_task)
+    emb = build_r3_embeddings(artifact, workdir / "r3_embeddings.npz", args.r3_embed_dim)
+    print(f"[r3] supplied embeddings: {emb['n_question_ids']} ids dim={emb['dim']} "
+          f"sha256={emb['sha256'][:16]}... (prompt column only)", flush=True)
+
+    ds_full = D.load_prepared(artifact, "full", tokenizer=tok, max_context=args.max_context,
+                              cache_dir=workdir / "cache-full", backend="python")
+    ds_cap16 = D.load_prepared(artifact, "cap16", tokenizer=tok, max_context=args.max_context,
+                               cache_dir=workdir / "cache-cap16", backend="python")
+    print(f"[r3] prepared: full n_rows={ds_full.n_rows} questions={len(set(ds_full.question_ids))} "
+          f"fingerprint={ds_full.manifest_fingerprint[:16]}...; "
+          f"cap16 n_rows={ds_cap16.n_rows}", flush=True)
+
+    model = make_tiny_model(args.seed, args.vocab, args.d_model, args.layers, args.heads,
+                            args.kv_heads, args.head_dim, args.max_context)
+    if device.type != "cpu":
+        model.to(device)
+    adapter = ModelAdapter(model, tok, max_rows=args.max_rows)
+    ctx = min(args.max_context, int(adapter.capabilities.max_context))
+    print(f"[r3] model: layers={args.layers} d_model={args.d_model} heads={args.heads} "
+          f"kv_heads={args.kv_heads} head_dim={args.head_dim} vocab={args.vocab} device={device} "
+          f"ctx={ctx}", flush=True)
+
+    # -- R1 rank sidecars per (arm, seed); validate + nesting-check each ---- #
+    sidecars: dict[tuple[str, int], dict] = {}
+    for s in seeds:
+        for arm, ms, mss in (("random", 1, 1),
+                             ("stratified", args.r3_max_strata, args.r3_min_stratum_size)):
+            name = f"{arm}-s{s}"
+            meta = R.generate_ranks(artifact, config="full",
+                                    embeddings=f"matrix:{emb['path']}", name=name, seed=s,
+                                    max_strata=ms, min_stratum_size=mss)
+            path = artifact / "ranks" / f"{name}.json"
+            rep = R.validate_rank_set(path, artifact, config="full")
+            rows, _m = R.load_rank_sidecar(path)
+            sels = {c: R.selection_for_cap(rows, c) for c in caps}
+            nesting_ok = all(
+                all(set(sels[c1][t]) <= set(sels[c2][t]) for t in sels[c1])
+                for c1 in caps for c2 in caps if c2 > c1
+            )
+            if not rep["ok"]:
+                failures.append(f"sidecar {name}: R1 validation failed: {rep['checks']}")
+            if not nesting_ok:
+                failures.append(f"sidecar {name}: nested selection broken across caps {caps}")
+            sidecars[(arm, s)] = {
+                "name": name, "path": str(path), "arm": arm, "seed": s,
+                "validate_ok": rep["ok"], "nesting_ok": nesting_ok,
+                "content_sha256": meta["content_sha256"],
+                "H_t": {t["task"]: t["H_t"] for t in meta["clustering"]["tasks"]},
+                "strata_N": {t["task"]: [x["N"] for x in t["strata"]]
+                             for t in meta["clustering"]["tasks"]},
+                "embedding_source": f"matrix:{emb['path']}",
+                "max_strata": ms, "min_stratum_size": mss,
+            }
+    print(f"[r3] generated+validated {len(sidecars)} rank sidecars "
+          f"(random H_t=1; stratified H_t={sidecars[('stratified', seeds[0])]['H_t']})", flush=True)
+
+    # -- truth: full population, stock protocol, frozen full prompts -------- #
+    sync_device(device)
+    t0 = time.perf_counter()
+    truth_res = _r3_eval(adapter, tok, ds_full, device, args, ctx, audit=True)
+    sync_device(device)
+    truth_seconds = time.perf_counter() - t0
+    if truth_res.selection != "stock" or truth_res.stratified is not None:
+        failures.append("truth run is not the stock protocol")
+    all_qids = sorted(set(ds_full.question_ids))
+    failures.extend(_r3_audit_check(truth_res, ds_full, all_qids, "truth(full)"))
+    truth = {
+        "core": truth_res.core,
+        "core_alpha1": truth_res.core_at_alpha(1.0),
+        "per_task": {t: {"a_t": ta.a_t, "c_t": ta.c_t, "b_t": ta.b_t, "N_t": ta.N_t,
+                         "n_evaluated": ta.n_evaluated, "n_correct": ta.n_correct}
+                     for t, ta in truth_res.per_task.items()},
+        "counts": asdict(truth_res.counts),
+        "seconds": truth_seconds,
+        "protocol": "stock full population (config full, cap=None, frozen full-population prompts)",
+    }
+    print(f"[r3] TRUTH full population: CORE={truth['core']:.6f} CORE_alpha1={truth['core_alpha1']:.6f} "
+          f"questions={truth_res.counts.questions_evaluated} secs={truth_seconds:.3f} "
+          f"per_task={ {t: round(v['c_t'], 4) for t, v in truth['per_task'].items()} }", flush=True)
+
+    # -- stock cap16 protocol (cap-dependent few-shot) — reported SEPARATELY #
+    sync_device(device)
+    t0 = time.perf_counter()
+    stock16 = _r3_eval(adapter, tok, ds_cap16, device, args, ctx, cap_arg=16, audit=True)
+    sync_device(device)
+    stock16_seconds = time.perf_counter() - t0
+    cap16_qids = sorted(set(ds_cap16.question_ids))
+    failures.extend(_r3_audit_check(stock16, ds_cap16, cap16_qids, "stock-cap16"))
+    stock16_rep = {
+        "core": stock16.core,
+        "core_alpha1": stock16.core_at_alpha(1.0),
+        "per_task": {t: {"a_t": ta.a_t, "c_t": ta.c_t, "b_t": ta.b_t, "N_t": ta.N_t,
+                         "n_evaluated": ta.n_evaluated, "n_correct": ta.n_correct}
+                     for t, ta in stock16.per_task.items()},
+        "counts": asdict(stock16.counts),
+        "seconds": stock16_seconds,
+        "error_vs_truth_core": stock16.core - truth["core"],
+        "note": ("STOCK cap16 protocol: cap applied at render BEFORE few-shot draws, so "
+                 "prompts/demos differ from the full config by construction — reported "
+                 "separately, NOT part of the fair full-prompt estimator comparison; its "
+                 "error vs truth is confounded by the prompt change"),
+    }
+    print(f"[r3] STOCK cap16 protocol (separate): CORE={stock16_rep['core']:.6f} "
+          f"(error vs truth {stock16_rep['error_vs_truth_core']:+.6f}, confounded by "
+          f"cap-dependent demos) secs={stock16_seconds:.3f}", flush=True)
+
+    # -- audit pass over the grid (first seed per arm, every cap) ----------- #
+    audit_cells = []
+    for arm in ("random", "stratified"):
+        s0 = seeds[0]
+        for cap in caps:
+            sc = sidecars[(arm, s0)]
+            rows, _m = R.load_rank_sidecar(sc["path"])
+            expected = sorted(q for ids in R.selection_for_cap(rows, cap).values() for q in ids)
+            res = _r3_eval(adapter, tok, ds_full, device, args, ctx,
+                           ranks_path=sc["path"], stratified_cap=cap, audit=True)
+            label = f"audit {arm} cap={cap} seed={s0}"
+            if res.selection != "stratified" or res.stratified is None:
+                failures.append(f"{label}: selection is not 'stratified'")
+            elif res.stratified.rank_content_sha256 != sc["content_sha256"]:
+                failures.append(f"{label}: rank content hash mismatch vs sidecar")
+            failures.extend(_r3_audit_check(res, ds_full, expected, label))
+            audit_cells.append({"arm": arm, "cap": cap, "seed": s0, "ranks": sc["name"],
+                                "expected_n": len(expected),
+                                "evaluated_n": res.counts.questions_evaluated,
+                                "n_selected": res.stratified.n_selected if res.stratified else None})
+    print(f"[r3] audit pass done over {len(audit_cells)} cells (first seed per arm)", flush=True)
+
+    # -- timed grid: arms x caps x seeds, warmups separated from repeats ---- #
+    grid = []
+    for arm in ("random", "stratified"):
+        for cap in caps:
+            for s in seeds:
+                sc = sidecars[(arm, s)]
+                for rep in range(args.r3_warmups + args.r3_repeats):
+                    sync_device(device)
+                    t0 = time.perf_counter()
+                    res = _r3_eval(adapter, tok, ds_full, device, args, ctx,
+                                   ranks_path=sc["path"], stratified_cap=cap, audit=False)
+                    sync_device(device)
+                    dt = time.perf_counter() - t0
+                    if rep < args.r3_warmups:
+                        continue  # untimed warmup (setup/JIT separation)
+                    grid.append(_r3_cell_record(res, arm, cap, s, sc["name"], dt))
+            print(f"[r3] grid done arm={arm} cap={cap} "
+                  f"(last estimate core0={grid[-1]['estimate_core_alpha0']:.6f})", flush=True)
+
+    # -- aggregate stats per (arm, cap) -------------------------------------- #
+    stats = {}
+    for arm in ("random", "stratified"):
+        for cap in caps:
+            cells = [c for c in grid if c["arm"] == arm and c["cap"] == cap]
+            # one cell per SEED for the estimator statistics (repeats are
+            # deterministic duplicates of the same selection, not independent
+            # samples); all repeats feed the runtime stats
+            seen, stat_cells = set(), []
+            for c in cells:
+                if c["seed"] not in seen:
+                    seen.add(c["seed"])
+                    stat_cells.append(c)
+            stats[f"{arm}@cap{cap}"] = _r3_cell_stats(stat_cells, truth, runtime_cells=cells)
+    # matched-compute check: identical per-task selected counts across arms at
+    # the same cap (n_selected comes from min(cap, N_t), identical by design)
+    matched = {}
+    for cap in caps:
+        per_arm = {arm: stats[f"{arm}@cap{cap}"]["n_selected_set"] for arm in ("random", "stratified")}
+        matched[f"cap{cap}"] = {"per_arm_n_selected": per_arm,
+                                "equal_across_arms": per_arm["random"] == per_arm["stratified"]}
+        if per_arm["random"] != per_arm["stratified"]:
+            failures.append(f"cap {cap}: n_selected differs across arms {per_arm} (matched caps broken)")
+
+    # -- print summary table -------------------------------------------------- #
+    print("\n[r3] ===== sampling-estimator comparison (error vs full-population truth) =====",
+          flush=True)
+    print(f"[r3] truth CORE(alpha0)={truth['core']:.6f}  CORE(alpha1)={truth['core_alpha1']:.6f}  "
+          f"seeds={seeds} caps={caps}", flush=True)
+    for key in sorted(stats):
+        s = stats[key]
+        c0 = s["core_alpha0"]
+        cov = "n/a" if c0["coverage95"] is None else f"{c0['coverage95']:.2f}"
+        print(f"[r3] {key:18s} bias={c0['bias']:+.6f} var={c0['variance']:.3e} rmse={c0['rmse']:.6f} "
+              f"meanSE={c0['mean_reported_se']:.6f} cov95={cov} ({c0['n_estimable']}/{s['n_seeds']} est) "
+              f"rmse_a1={s['core_alpha1']['rmse']:.6f} t_med={s['runtime_seconds']['median']:.4f}s "
+              f"n_sel={s['n_selected_set']} fwd_med={s['counts']['forwards']['median']}", flush=True)
+        for t, pt in s["per_task"].items():
+            tcov = "n/a" if pt["interval_coverage"] is None else f"{pt['interval_coverage']:.2f}"
+            print(f"[r3]   task {t:10s} bias_c={pt['bias_c_t']:+.6f} rmse_c={pt['rmse_c_t']:.6f} "
+                  f"task_cov95={tcov} ({pt['n_intervals']}/{pt['n_seeds']})", flush=True)
+
+    report = {
+        "runner": "benchmarks/run.py --experiment r3",
+        "task": "R3 (TODO section 12): ordinary seeded random sampling vs nested "
+                "embedding-stratified sampling (R2 rank sidecars), matched per-task "
+                "caps, multiple seeds, same frozen full-population prompts",
+        "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "git": _git_info(),
+        "args": vars(args),
+        "limits_enforced": {
+            "max_layers": MAX_LAYERS, "max_dmodel_over_depth": MAX_DMODEL_OVER_DEPTH,
+            "max_heads": MAX_HEADS, "max_rows_per_forward": MAX_ROWS_PER_FORWARD,
+            "max_logical_context": MAX_LOGICAL_CONTEXT,
+        },
+        "design": {
+            "fair_comparison": ("both arms select from the SAME prepared 'full' config "
+                                "(frozen full-population prompts) through the SAME R2 path "
+                                "evaluate(ranks=..., stratified_cap=n); only the rank "
+                                "ordering differs"),
+            "random_arm": ("R1 sidecar with H_t=1 stratum per task: ranks are a pure seeded "
+                           "permutation, so cap n selects a uniform random n-subset without "
+                           "replacement; the R2 estimator reduces to the SRSWOR sample mean "
+                           "with finite-population variance"),
+            "stratified_arm": ("R1 nested ranks from k-means strata over supplied hashed-BoW "
+                               "embeddings of the prompt column only (no gold/choices/full)"),
+            "stock_protocol": ("cap16 artifact evaluated separately; its prompts are "
+                               "cap-dependent by construction and are NOT part of the fair "
+                               "comparison"),
+            "no_adaptive_allocation": True,
+            "metrics": ("error vs full-population truth: bias/variance/RMSE of the alpha=0 "
+                        "CORE estimate (alpha=1 also recorded), mean reported SE, 95% "
+                        "interval coverage when estimable, per-task bias/RMSE + coverage, "
+                        "runtime (median of timed repeats) and execution counts"),
+        },
+        "artifact": {"path": str(artifact),
+                     "full_fingerprint": ds_full.manifest_fingerprint,
+                     "full_content_sha256": ds_full.manifest_content_sha256,
+                     "full_n_rows": ds_full.n_rows,
+                     "full_n_questions": len(all_qids),
+                     "cap16_n_rows": ds_cap16.n_rows,
+                     "task_table": ds_full.task_table},
+        "embeddings": emb,
+        "sidecars": sorted(sidecars.values(), key=lambda d: (d["arm"], d["seed"])),
+        "truth_full_population": truth,
+        "stock_cap16_protocol": stock16_rep,
+        "audit_cells": audit_cells,
+        "grid": grid,
+        "stats": stats,
+        "matched_caps": matched,
+        "failures": failures,
+    }
+    outdir = workdir / "results"
+    outdir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    out = outdir / f"r3-{device.type}-{stamp}.json"
+    out.write_text(json.dumps(report, indent=2, default=_jsonable) + "\n")
+    print(f"[r3 done] report written to {out} (git-ignored under .tmp/)", flush=True)
+    if failures:
+        print("[r3 FAIL] failures:", flush=True)
+        for f in failures:
+            print("  - " + f, flush=True)
+        return 1
+    print("[r3 PASS] sidecars validated+nested, audit ID/token/span checks passed, "
+          "no skips/crops, matched per-task caps across arms", flush=True)
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # CLI                                                                           #
 # --------------------------------------------------------------------------- #
 
@@ -984,22 +1604,27 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         prog="benchmarks/run.py",
-        description="B1 incremental experiment arms in the ONE benchmark runner "
-                    "(tiny CPU smoke by default; results stay under the git-ignored .tmp workdir).",
+        description="ONE benchmark runner: B1 incremental experiment arms (default) or the "
+                    "R3 sampling-estimator comparison (--experiment r3); tiny CPU smoke by "
+                    "default; results stay under the git-ignored .tmp workdir.",
     )
-    p.add_argument("--workdir", default=str(REPO / ".tmp" / "codex" / "b1" / "run1"),
-                   help="disposable workdir (git-ignored .tmp) for bundle/artifact/cache/results")
+    p.add_argument("--experiment", default="b1", choices=["b1", "r3"],
+                   help="b1 = incremental experiment arms (default, unchanged); "
+                        "r3 = sampling-estimator comparison (TODO section 12 R3)")
+    p.add_argument("--workdir", default=None,
+                   help="disposable workdir (git-ignored .tmp) for bundle/artifact/cache/results; "
+                        "default .tmp/codex/<experiment>/run1")
     p.add_argument("--device", default="cpu", choices=["cpu", "mps"],
                    help="cpu default; mps only where available and serialized; no CUDA without authorization")
-    p.add_argument("--config", default="cap16", choices=sorted(CONFIG_CAPS), help="staged artifact config")
+    p.add_argument("--config", default="cap16", choices=sorted(CONFIG_CAPS), help="staged artifact config (b1)")
     p.add_argument("--max-rows", type=int, default=MAX_ROWS_PER_FORWARD, help="row budget per forward")
     p.add_argument("--max-context", type=int, default=MAX_LOGICAL_CONTEXT, help="token/logical-context budget")
-    p.add_argument("--repeats", type=int, default=3, help="matched warm repetitions per arm/load")
-    p.add_argument("--warmups", type=int, default=1, help="untimed warmup passes per arm (setup/JIT separation)")
+    p.add_argument("--repeats", type=int, default=3, help="matched warm repetitions per arm/load (b1)")
+    p.add_argument("--warmups", type=int, default=1, help="untimed warmup passes per arm (setup/JIT separation) (b1)")
     p.add_argument("--arms", default="reference,ordinary,torch-oracle,packed,rank",
-                   help="comma-separated subset of: " + ",".join(ARM_SPECS))
+                   help="comma-separated subset of: " + ",".join(ARM_SPECS) + " (b1)")
     p.add_argument("--reader", default="auto", choices=["auto", "python", "rust"],
-                   help="prepared-reader backend; auto records the actual backend, rust is strict")
+                   help="prepared-reader backend; auto records the actual backend, rust is strict (b1)")
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--vocab", type=int, default=128)
     p.add_argument("--layers", type=int, default=2)
@@ -1007,7 +1632,22 @@ def parse_args(argv=None):
     p.add_argument("--heads", type=int, default=2)
     p.add_argument("--kv-heads", type=int, default=2)
     p.add_argument("--head-dim", type=int, default=16)
+    # R3-only options (TODO section 12 R3)
+    p.add_argument("--r3-seeds", default="0,1,2,3,4,5,6,7",
+                   help="comma-separated independent sampling seeds (r3)")
+    p.add_argument("--r3-caps", default="8,16,24,48",
+                   help="comma-separated matched per-task caps (r3); cap >= N_t is the census sanity cell")
+    p.add_argument("--r3-repeats", type=int, default=3, help="timed repetitions per grid cell (r3)")
+    p.add_argument("--r3-warmups", type=int, default=1, help="untimed warmup per grid cell (r3)")
+    p.add_argument("--r3-rows-per-task", type=int, default=48, help="tiny bundle rows per task (r3)")
+    p.add_argument("--r3-max-strata", type=int, default=8, help="R1 max_strata for the stratified arm (r3)")
+    p.add_argument("--r3-min-stratum-size", type=int, default=12,
+                   help="R1 min_stratum_size for the stratified arm (r3): H_t = min(max_strata, N_t//min_stratum_size)")
+    p.add_argument("--r3-embed-dim", type=int, default=48, help="supplied hashed-BoW embedding dim (r3)")
     args = p.parse_args(argv)
+
+    if args.workdir is None:
+        args.workdir = str(REPO / ".tmp" / "codex" / args.experiment / "run1")
 
     # enforce laptop limits (AGENTS.md)
     if not 1 <= args.layers <= MAX_LAYERS:
@@ -1026,15 +1666,27 @@ def parse_args(argv=None):
         p.error("--device mps requested but torch.backends.mps.is_available() is False on this host")
     if args.vocab < 128:
         p.error("--vocab must be >= 128 (tiny char tokenizer ids start at 36, specials 0..3)")
-    args.arms = [a.strip() for a in args.arms.split(",") if a.strip()]
-    unknown = [a for a in args.arms if a not in ARM_SPECS]
-    if unknown:
-        p.error(f"unknown arms {unknown}; choose from {sorted(ARM_SPECS)}")
+    if args.experiment == "b1":
+        args.arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+        unknown = [a for a in args.arms if a not in ARM_SPECS]
+        if unknown:
+            p.error(f"unknown arms {unknown}; choose from {sorted(ARM_SPECS)}")
+    else:  # r3
+        if args.r3_repeats < 1 or args.r3_warmups < 0:
+            p.error("--r3-repeats >= 1 and --r3-warmups >= 0 required")
+        if args.r3_rows_per_task < 4:
+            p.error("--r3-rows-per-task must be >= 4")
+        if not 1 <= args.r3_max_strata or not 1 <= args.r3_min_stratum_size:
+            p.error("--r3-max-strata/--r3-min-stratum-size must be >= 1")
+        if not 1 <= args.r3_embed_dim:
+            p.error("--r3-embed-dim must be >= 1")
     return args
 
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.experiment == "r3":
+        return run_r3(args)
     return Runner(args).run()
 
 

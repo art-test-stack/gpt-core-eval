@@ -41,9 +41,33 @@ What it does (tiny, deterministic, CPU-smoke by default):
    prefix-prefill + parallel teacher-forced suffix, direct FA4 mask-only /
    sparse, direct FA3, direct Metal (Q-METAL), custom output-scoring kernels —
    are listed in ``PREPARED_ARMS`` with exact reproduction commands, status
-   ``prepared-not-run`` and ``timings: None``.  No CUDA device exists on this
-   Mac and no H100 authorization is given (TODO §13 Q-H100), so NO timings are
-   fabricated for them.
+   ``prepared-not-run`` and ``timings: None``; their statuses point at the
+   now-wired runner arms (``packed-metal`` / ``packed-fa4-mask`` /
+   ``packed-fa4-sparse`` / ``scoring-cuda``) where applicable.  No CUDA device
+   exists on this Mac and no H100 authorization is given (TODO §13 Q-H100), so
+   NO timings are fabricated for them.
+5b. WIRED GPU-CAPABLE ARMS (B1 follow-up to the Q-H100 prep finding, PR #25):
+   ``--device`` now accepts ``cuda`` (choices ``cpu|mps|cuda``), plumbed
+   straight to ``evaluate(device=...)``; on a host WITHOUT CUDA the run fails
+   CLEANLY (exit 1, no traceback, report still written under the git-ignored
+   workdir) with the ORIGINAL torch error surfaced and EVERY arm recorded
+   ``unsupported: ...`` — never faked.  New selectable arms through the SAME
+   ``evaluate()``: ``packed-metal`` (``attention_backend="metal"``, I1 merged —
+   works on MPS now via the K4a dev binding ``CORE_EVAL_METAL_DEV_JIT=1`` /
+   ``CORE_EVAL_METALLIB=<path>`` or a built ``CORE_EVAL_LOCAL_KERNELS``
+   artifact; off-MPS it is recorded unsupported with the original error),
+   ``packed-fa4-mask`` / ``packed-fa4-sparse`` (K1/K2b FA4 mask-only/sparse —
+   attempted ONLY when a locally BUILT kernel-builder artifact is loadable
+   through the official ``kernels`` loader, i.e. ``CORE_EVAL_LOCAL_KERNELS`` +
+   ``get_local_kernel``, the I1-style loader; otherwise recorded
+   ``prepared-not-run`` with the explicit command.  On this base
+   ``evaluate()`` accepts ``attention_backend`` in {torch, native, metal}
+   only, so even with an artifact the fa4 names are rejected with the
+   original error and recorded unsupported until the I1-FA4 wiring lands —
+   never faked) and ``scoring-cuda`` (``scoring_backend="cuda"``, I2 merged —
+   the reviewed S2a/S2b output-scoring kernels, CUDA devices only, same
+   ``CORE_EVAL_LOCAL_KERNELS`` artifact gate).  The default ``--arms`` list
+   is unchanged, so the CPU/MPS smoke regression is identical.
 6. AUDIT pass (``audit=True``, kept separate from all timed runs) validates
    ACTUAL token IDs, logical positions and score spans against the re-planned
    layout (``plan_ordinary`` for ordinary arms, ``plan_packed`` for the packed
@@ -87,6 +111,26 @@ workdir, nothing is checked in):
     <venv>/bin/python benchmarks/run.py --workdir .tmp/codex/b1/run-mps \
         --device mps --repeats 2
 
+    # --device cuda is ACCEPTED by argparse; on a host WITHOUT CUDA the run
+    # fails cleanly (exit 1, report written, every arm recorded "unsupported"
+    # with the original torch error — nothing faked, no timings invented):
+    <venv>/bin/python benchmarks/run.py --workdir .tmp/codex/b1gpu/run-cuda-nogpu \
+        --device cuda --repeats 1 --warmups 0
+
+    # MPS smoke including the wired metal arm (I1; dev shader compile loop):
+    CORE_EVAL_METAL_DEV_JIT=1 <venv>/bin/python benchmarks/run.py \
+        --workdir .tmp/codex/b1gpu/run-mps --device mps \
+        --arms reference,ordinary,torch-oracle,packed,packed-metal,rank --repeats 2
+
+    # kernel-backed arms (fa4 mask/sparse, cuda scoring) — ONLY with a locally
+    # BUILT kernel-builder artifact loadable via the official kernels loader
+    # (CORE_EVAL_LOCAL_KERNELS); on an authorized H100 runner only (TODO §13
+    # Q-H100).  Without CORE_EVAL_LOCAL_KERNELS these arms are recorded
+    # prepared-not-run with explicit commands (PREPARED_ARMS), never faked:
+    CORE_EVAL_LOCAL_KERNELS=<built artifact> <cuda venv>/bin/python benchmarks/run.py \
+        --workdir .tmp/codex/b1gpu/run-h100 --device cuda --repeats 5 \
+        --arms reference,ordinary,torch-oracle,packed,packed-fa4-mask,packed-fa4-sparse,scoring-cuda
+
     # prepared (NOT run here) GPU-only comparator qualification, only with
     # explicit H100 authorization (TODO §13 Q-H100) — see PREPARED_ARMS below:
     #   <cuda venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q
@@ -95,8 +139,13 @@ workdir, nothing is checked in):
 
 Exit code is 0 only if every audit check passed (missing/duplicate question
 IDs, token/span/position/score-map mismatch, parity drift beyond tolerance
-all fail).  Unsupported arms (e.g. ``rank``) are recorded, never counted as
-runs and never timed.
+all fail).  Unsupported arms (e.g. ``rank``, or any arm on an unavailable
+``--device cuda``) are recorded ``unsupported: <original error>``, never
+counted as runs and never timed; kernel-backed arms without a built
+``CORE_EVAL_LOCAL_KERNELS`` artifact are recorded ``prepared-not-run`` with
+their explicit command.  With no runnable arm (e.g. ``--device cuda`` on a
+GPU-less host) the run exits non-zero cleanly with the original torch error
+in ``failures`` — nothing is ever faked.
 
 R3 — sampling-estimator comparison (TODO §12 R3; opt-in research evaluation,
 ``--experiment r3``; the default ``--experiment b1`` path above is unchanged):
@@ -348,10 +397,62 @@ def make_tiny_model(seed: int, vocab: int, d_model: int, layers: int,
 
 def sync_device(device: torch.device) -> None:
     if device.type == "cuda":
-        torch.cuda.synchronize(device)
+        if torch.cuda.is_available():
+            torch.cuda.synchronize(device)
+        # else: unavailable cuda device — the Runner records the ORIGINAL torch
+        # error (device_availability probe) and every arm unsupported; there is
+        # nothing to synchronize, and syncing must not raise a second time
     elif device.type == "mps":
-        torch.mps.synchronize()
+        if torch.backends.mps.is_available():
+            torch.mps.synchronize()
     # cpu: nothing to synchronize
+
+
+def device_availability(device: torch.device):
+    """Return ``(ok, original_error_or_None)`` for the requested device.
+
+    For ``cuda`` the ORIGINAL torch error is surfaced via a tiny probe (never
+    a fabricated message): with no CUDA the runner records every arm
+    ``unsupported`` with this error and fails cleanly — no fake run.
+    """
+    if device.type == "cuda":
+        if torch.cuda.is_available() and torch.cuda.device_count() > 0:
+            return True, None
+        err = None
+        try:
+            torch.zeros(1, device=device)
+        except Exception as e:  # original torch error, surfaced verbatim
+            err = f"{type(e).__name__}: {e}"
+        if err is None:
+            err = (f"torch.cuda.is_available()={torch.cuda.is_available()}, "
+                   f"device_count={torch.cuda.device_count()}")
+        return False, err
+    if device.type == "mps" and not torch.backends.mps.is_available():
+        return False, f"torch.backends.mps.is_available()={torch.backends.mps.is_available()}"
+    return True, None
+
+
+def local_kernel_artifact():
+    """I1-style K5 loader probe (same contract as core_eval.attention/scoring).
+
+    Returns ``(artifact_path, None)`` when ``CORE_EVAL_LOCAL_KERNELS`` points at
+    a locally BUILT kernel-builder artifact loadable through the official
+    ``kernels.get_local_kernel`` loader; otherwise ``(None, reason)``.  Kernel
+    arms gated on this (``requires_local_kernels``) are recorded
+    ``prepared-not-run`` without an artifact — availability is never faked.
+    """
+    local = os.environ.get("CORE_EVAL_LOCAL_KERNELS", "")
+    if not local:
+        return None, "CORE_EVAL_LOCAL_KERNELS is not set (no built kernel-builder artifact)"
+    try:
+        from kernels import get_local_kernel  # official HF kernels loader (K5)
+    except Exception as e:
+        return None, f"official `kernels` loader not importable: {type(e).__name__}: {e}"
+    try:
+        get_local_kernel(Path(local))
+    except Exception as e:
+        return None, f"get_local_kernel({local!r}) failed: {type(e).__name__}: {e}"
+    return local, None
 
 
 # --------------------------------------------------------------------------- #
@@ -366,19 +467,71 @@ def sync_device(device: torch.device) -> None:
 # C7 contract allows for packed (native attention over the contiguous packed
 # buffer would leak across sibling branches; evaluate() rejects it).
 ARM_SPECS = {
-    "reference": {"kind": "reference", "strategy": "ordinary", "attention_backend": "native", "scoring": "exact"},
-    "ordinary": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "native", "scoring": "exact"},
-    "torch-oracle": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "torch", "scoring": "exact"},
-    "packed": {"kind": "packed", "strategy": "packed", "attention_backend": "torch", "scoring": "exact"},
+    "reference": {"kind": "reference", "strategy": "ordinary", "attention_backend": "native", "scoring": "exact", "scoring_backend": "torch"},
+    "ordinary": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "native", "scoring": "exact", "scoring_backend": "torch"},
+    "torch-oracle": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "torch", "scoring": "exact", "scoring_backend": "torch"},
+    "packed": {"kind": "packed", "strategy": "packed", "attention_backend": "torch", "scoring": "exact", "scoring_backend": "torch"},
     "rank": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "native", "scoring": "rank",
+             "scoring_backend": "torch",
              "expect_unsupported": True},  # C7 evaluate() enables scoring="exact" only (E1/E2)
+    # -- B1 follow-up: GPU-capable arms wired through the SAME evaluate() ----- #
+    # attention_backend="metal" (I1, merged): the reviewed K4a native Metal op,
+    # MPS only.  Runs via the K4a dev binding (CORE_EVAL_METAL_DEV_JIT=1 /
+    # CORE_EVAL_METALLIB=<path>) or a built CORE_EVAL_LOCAL_KERNELS artifact;
+    # on any other device the arm is recorded "unsupported" with the original
+    # error chained — never faked.
+    "packed-metal": {"kind": "packed", "strategy": "packed", "attention_backend": "metal",
+                     "scoring": "exact", "scoring_backend": "torch"},
+    # FA4 mask-only (K1) / sparse (K2b): attempted ONLY when a locally BUILT
+    # kernel-builder artifact is loadable through the official kernels loader
+    # (CORE_EVAL_LOCAL_KERNELS + get_local_kernel — the I1-style loader);
+    # otherwise recorded prepared-not-run with prepared_command.  On this base
+    # evaluate() accepts attention_backend in {torch, native, metal} only, so
+    # even with an artifact the fa4 names are rejected with the original
+    # EvaluatorError and recorded unsupported until the I1-FA4 wiring lands —
+    # never faked.
+    "packed-fa4-mask": {"kind": "packed", "strategy": "packed", "attention_backend": "fa4-mask",
+                        "scoring": "exact", "scoring_backend": "torch",
+                        "requires_local_kernels": True,
+                        "prepared_command": (
+                            "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python "
+                            "benchmarks/run.py --device cuda --workdir .tmp/codex/b1gpu/run-h100 "
+                            "--arms ordinary,packed,packed-fa4-mask --repeats 5   # authorized H100 only; "
+                            "isolated parity first: <cuda venv>/bin/python -m pytest "
+                            "kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k gpu")},
+    "packed-fa4-sparse": {"kind": "packed", "strategy": "packed", "attention_backend": "fa4-sparse",
+                          "scoring": "exact", "scoring_backend": "torch",
+                          "requires_local_kernels": True,
+                          "prepared_command": (
+                              "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python "
+                              "benchmarks/run.py --device cuda --workdir .tmp/codex/b1gpu/run-h100 "
+                              "--arms ordinary,packed,packed-fa4-sparse --repeats 5   # authorized H100 only; "
+                              "isolated parity first: <cuda venv>/bin/python -m pytest "
+                              "kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k 'gpu and sparse'")},
+    # scoring_backend="cuda" (I2, merged): the reviewed S2a/S2b output-scoring
+    # kernels, CUDA devices only, loaded ONLY through the K5 local-artifact
+    # loader (CORE_EVAL_LOCAL_KERNELS + get_local_kernel) — same artifact gate;
+    # without an artifact (or off-CUDA) the arm is prepared-not-run /
+    # unsupported with the original error, never faked.
+    "scoring-cuda": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "native",
+                     "scoring": "exact", "scoring_backend": "cuda",
+                     "requires_local_kernels": True,
+                     "prepared_command": (
+                         "CORE_EVAL_LOCAL_KERNELS=<built kernels/output_scoring artifact> <cuda venv>/bin/python "
+                         "benchmarks/run.py --device cuda --workdir .tmp/codex/b1gpu/run-h100 "
+                         "--arms reference,ordinary,scoring-cuda --repeats 5   # authorized H100 only; "
+                         "isolated parity first: CORE_EVAL_LOCAL_KERNELS=<...> <cuda venv>/bin/python -m pytest "
+                         "kernels/output_scoring/tests/test_output_scoring.py -q")},
 }
 
 # GPU-only / not-yet-wired comparator arms: PREPARED ONLY — explicit
 # reproduction commands, status "prepared-not-run", timings None.  Never
 # fabricated: no CUDA device exists on this Mac and no H100 authorization is
-# given (TODO §13 Q-H100); Metal direct needs the I1 integration first
-# (Q-METAL is a separate serialized MPS experiment, not compared to H100).
+# given (TODO §13 Q-H100).  Where a backend is now WIRED into evaluate()
+# (I1 metal, I2 scoring_backend='cuda'; fa4 arms gated on a built
+# CORE_EVAL_LOCAL_KERNELS artifact), the status points at the corresponding
+# runner arm in ARM_SPECS; unqualified comparators stay prepared-not-run.
+# (Q-METAL is a separate serialized MPS experiment, not compared to H100.)
 PREPARED_ARMS = [
     {"name": "gathered-varlen-fa3",
      "hypothesis": "Prompt computed once, branch K/V gathered via varlen FA3 — a comparator, NOT the direct custom attention.",
@@ -407,34 +560,39 @@ PREPARED_ARMS = [
      "status": "prepared-not-run", "blocker": "comparator not implemented; no CUDA authorization", "timings": None},
     {"name": "direct-fa4-mask",
      "hypothesis": "Direct FA4 mask-only over original contiguous Q/K/V + branch metadata (may still execute masked tiles).",
-     "requires": "CUDA SM90 + K1 merged source + K5 local build + I1 wiring of attention_backend='fa4-mask'",
-     "command": "<cuda venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k gpu  # on authorized H100; then benchmarks/run.py --device cuda --arms ordinary,packed-fa4-mask",
-     "status": "prepared-not-run", "blocker": "no CUDA device on this Mac; K5 build/loading + I1 wiring pending; no H100 authorization", "timings": None},
+     "requires": "CUDA SM90 + K1 merged source + K5 local build + built artifact loadable via CORE_EVAL_LOCAL_KERNELS + I1-FA4 wiring of the 'fa4-mask' name in evaluate()",
+     "command": "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --arms ordinary,packed,packed-fa4-mask  # NOW a runner arm (packed-fa4-mask); attempted only with a built artifact; isolated parity first: -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k gpu",
+     "status": "prepared-not-run — wired as runner arm 'packed-fa4-mask' (attempted only when CORE_EVAL_LOCAL_KERNELS loads a built artifact via the official kernels loader; on this base evaluate() accepts attention_backend {torch,native,metal} only, so the name is recorded unsupported with the original error until I1-FA4 wiring — never faked)",
+     "blocker": "no CUDA device on this Mac; no built fa4 artifact (K5 build pending); no H100 authorization", "timings": None},
     {"name": "direct-fa4-sparse",
      "hypothesis": "Direct FA4 block-sparse: same unique tensors, wholly masked tiles skipped (K2b); executed tile counts vs theoretical allowed pairs reported.",
-     "requires": "CUDA SM90 + K2b merged source + K5 build + I1 wiring of attention_backend='fa4-sparse'",
-     "command": "<cuda venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k 'gpu and sparse'  # on authorized H100; then benchmarks/run.py --device cuda --arms packed,packed-fa4-sparse",
-     "status": "prepared-not-run", "blocker": "no CUDA device on this Mac; GPU parity pending; no H100 authorization", "timings": None},
+     "requires": "CUDA SM90 + K2b merged source + K5 build + built artifact loadable via CORE_EVAL_LOCAL_KERNELS + I1-FA4 wiring of the 'fa4-sparse' name in evaluate()",
+     "command": "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --arms packed,packed-fa4-sparse  # NOW a runner arm (packed-fa4-sparse); isolated parity first: -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k 'gpu and sparse'",
+     "status": "prepared-not-run — wired as runner arm 'packed-fa4-sparse' (same artifact gate; recorded unsupported with the original error until I1-FA4 wiring — never faked)",
+     "blocker": "no CUDA device on this Mac; GPU parity pending; no built artifact; no H100 authorization", "timings": None},
     {"name": "direct-fa3",
      "hypothesis": "Direct FA3 two-range branch tile traversal over original contiguous K/V (K3a option A, pending user approval for K3b).",
      "requires": "user approval of K3a option A + SM90a + K3b implementation",
      "command": "<cuda venv>/bin/python benchmarks/run.py --device cuda --arms packed,packed-fa3-direct --repeats 5  # only after K3b is approved+merged and H100 is authorized",
      "status": "prepared-not-run", "blocker": "K3b awaits user approval of the K3a design record; no CUDA device", "timings": None},
     {"name": "metal-direct",
-     "hypothesis": "Direct native Metal shared-prefix attention (K4a source merged, MPS correctness verified) — independent M2 experiment, NEVER compared against H100.",
-     "requires": "MPS + K5 local Metal build + I1 wiring; serialized quiet timing slot (Q-METAL)",
-     "command": "<venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_metal_attn.py -q  # MPS, serialized; then benchmarks/run.py --device mps --arms ordinary,packed-metal",
-     "status": "prepared-not-run", "blocker": "K5 Metal build artifact + I1 wiring pending (Q-METAL reserved slot)", "timings": None},
+     "hypothesis": "Direct native Metal shared-prefix attention (K4a source merged, I1 wiring merged) — independent M2 experiment, NEVER compared against H100.",
+     "requires": "MPS + K4a dev binding (CORE_EVAL_METAL_DEV_JIT=1 / CORE_EVAL_METALLIB) or built CORE_EVAL_LOCAL_KERNELS artifact; serialized quiet timing slot (Q-METAL)",
+     "command": "CORE_EVAL_METAL_DEV_JIT=1 <venv>/bin/python benchmarks/run.py --device mps --arms ordinary,packed,packed-metal --repeats 2  # NOW wired as runner arm 'packed-metal' (attention_backend='metal'); off-MPS recorded unsupported, never faked. Isolated: -m pytest kernels/shared_prefix_attn/tests/test_metal_attn.py -q (MPS, serialized)",
+     "status": "wired as runner arm 'packed-metal' (attention_backend='metal', I1 merged; Q-METAL PR #23 passed on M2: parity 9.5e-7, CORE identical, real kernel dispatch via dev-binding(jit))",
+     "blocker": "none on MPS with the dev binding/AOT artifact; not a CUDA arm — MPS results are never compared to H100", "timings": None},
     {"name": "output-kernel-candidate",
      "hypothesis": "Candidate-only output projection (S2a): candidate weight rows only, no full-vocab LSE — rank-only proxy; winner agreement + additive-invariant margins, never absolute NLL drift.",
-     "requires": "CUDA + S2a/S2b merged source + K5 build + I2 wiring of a rank scoring mode",
-     "command": "<cuda venv>/bin/python -m pytest kernels/output_scoring/tests/test_output_scoring.py -q  # GPU checks pending; then benchmarks/run.py --device cuda --arms ordinary,rank-kernel",
-     "status": "prepared-not-run", "blocker": "no CUDA device; I2 wiring pending", "timings": None},
+     "requires": "CUDA + S2a/S2b merged source + K5 build + built artifact via CORE_EVAL_LOCAL_KERNELS; candidate-only RANK mode additionally needs scoring='rank' wired in evaluate() (still contract-rejected)",
+     "command": "CORE_EVAL_LOCAL_KERNELS=<built kernels/output_scoring artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --arms reference,ordinary,scoring-cuda  # runner arm 'scoring-cuda' (scoring_backend='cuda', I2 merged) runs the exact S2a/S2b path; isolated parity: -m pytest kernels/output_scoring/tests/test_output_scoring.py -q",
+     "status": "prepared-not-run — wired as runner arm 'scoring-cuda' (scoring_backend='cuda', CUDA only, CORE_EVAL_LOCAL_KERNELS artifact gate); candidate-only rank mode remains the contract-rejected 'rank' arm",
+     "blocker": "no CUDA device on this Mac; no built output_scoring artifact; no H100 authorization", "timings": None},
     {"name": "output-kernel-exact",
      "hypothesis": "Exact streamed/selected full-vocab LSE per unique predictor state (S2b), one trunk pass, LM argmax without repeat trunk.",
-     "requires": "CUDA + S2b + K5 build + I2 wiring",
-     "command": "<cuda venv>/bin/python -m pytest kernels/output_scoring/tests/test_output_scoring.py -q -k exact  # on authorized H100",
-     "status": "prepared-not-run", "blocker": "no CUDA device; I2 wiring pending", "timings": None},
+     "requires": "CUDA + S2b + K5 build + built artifact via CORE_EVAL_LOCAL_KERNELS",
+     "command": "CORE_EVAL_LOCAL_KERNELS=<built kernels/output_scoring artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --arms reference,ordinary,packed,scoring-cuda --repeats 5  # runner arm 'scoring-cuda'; isolated exact parity: -m pytest kernels/output_scoring/tests/test_output_scoring.py -q -k exact",
+     "status": "prepared-not-run — wired as runner arm 'scoring-cuda' (scoring_backend='cuda' exact path, I2 merged; artifact gate as above)",
+     "blocker": "no CUDA device on this Mac; no built artifact; no H100 authorization", "timings": None},
     {"name": "scoring-rank-evaluator",
      "hypothesis": "Rank-only shared-state proxy through the PUBLIC evaluator: S1 score_questions(mode='rank') exists and is tested, but C7 evaluate() enables scoring='exact' only in E1/E2 — wiring is an I2 follow-up.",
      "requires": "I2 wiring of scoring='rank' for shared-state single-token options",
@@ -454,6 +612,8 @@ class Runner:
         self.workdir = Path(args.workdir).resolve()
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.device = torch.device(args.device)
+        self.device_ok, self.device_error = device_availability(self.device)
+        self.local_artifact, self.local_artifact_reason = local_kernel_artifact()
         self.config = args.config
         self.cap = CONFIG_CAPS[self.config]
         self.cap_arg = -1 if self.cap is None else int(self.cap)
@@ -471,8 +631,8 @@ class Runner:
         self.model = make_tiny_model(
             a.seed, a.vocab, a.d_model, a.layers, a.heads, a.kv_heads, a.head_dim, a.max_context
         )
-        if self.device.type != "cpu":
-            self.model.to(self.device)
+        if self.device_ok and self.device.type != "cpu":
+            self.model.to(self.device)  # on an unavailable cuda device the model stays on CPU: every arm is recorded unsupported, never faked
         t2 = time.perf_counter()
         # one C4 adapter around the already-in-memory model; evaluate() accepts
         # it directly, and adapter.stats gives actual per-call attention
@@ -487,6 +647,12 @@ class Runner:
               f"attn_impl={self.adapter.capabilities.attn_impl} "
               f"gqa={self.adapter.capabilities.gqa} "
               f"max_context_cap={self.adapter.capabilities.max_context}", flush=True)
+        print(f"[setup] device={self.device} ok={self.device_ok} error={self.device_error} "
+              f"cuda_available={torch.cuda.is_available()} "
+              f"mps_available={torch.backends.mps.is_available()} "
+              f"CORE_EVAL_LOCAL_KERNELS={os.environ.get('CORE_EVAL_LOCAL_KERNELS', '')!r} "
+              f"local_kernel_artifact={self.local_artifact} "
+              f"probe_reason={self.local_artifact_reason}", flush=True)
         # reader backend: auto-detect; record the ACTUAL backend, never claim silently
         if a.reader == "auto":
             self.backend = "rust" if D.rust_module_available() else "python"
@@ -571,7 +737,8 @@ class Runner:
             model=self.adapter, tokenizer=self.tok, dataset=ds, device=self.device,
             cap=self.cap_arg, max_rows=a.max_rows, max_context=ctx,
             strategy=spec["strategy"], attention_backend=spec["attention_backend"],
-            scoring=spec["scoring"], strict=True, audit=audit,
+            scoring=spec["scoring"], scoring_backend=spec.get("scoring_backend", "torch"),
+            strict=True, audit=audit,
         )
         # actual substituted-attention call instrumentation (host-side only)
         attn_before = len(self.adapter.stats.attention_calls)
@@ -589,13 +756,18 @@ class Runner:
         else:
             res = evaluate(**common)
         calls = self.adapter.stats.attention_calls[attn_before:]
+        if spec["attention_backend"] == "torch":
+            tile_note = ("torch oracle: dense (T,T) mask per call — that is the executed-tile "
+                         "volume of the ORACLE, not of a sparse kernel; sparse-kernel tile counts "
+                         "are only measured by the prepared FA4/FA3 arms")
+        else:
+            tile_note = (f"attention_backend={spec['attention_backend']!r}: actual kernel dispatch "
+                         f"counts land in EvalResult.attention_backend_detail (reported below); "
+                         f"sparse-kernel tile counts only from the prepared FA4/FA3 arms")
         self.arm_attention[name] = {
             "op_calls": len(calls),  # substituted C5 op invocations (layers x batches)
             "query_tokens_executed": sum(int(c["T"]) for c in calls),
-            # torch oracle executes a dense (T, T) per call — that is the
-            # executed-tile volume of the ORACLE, not of a sparse kernel
-            "tile_note": ("torch oracle: dense (T,T) mask per call; sparse-kernel "
-                          "tile counts are only measured by the prepared FA4/FA3 arms"),
+            "tile_note": tile_note,
         }
         return res
 
@@ -607,11 +779,27 @@ class Runner:
         bos = int(self.tok.get_bos_token_id())
         results, statuses = {}, {}
         for name in a.arms:
+            spec = ARM_SPECS[name]
+            if not self.device_ok:
+                # e.g. --device cuda on a GPU-less host: original torch error
+                # surfaced, arm recorded unsupported, never faked
+                statuses[name] = (f"unsupported: device {self.device.type} unavailable on this "
+                                  f"host: {self.device_error}")
+                print(f"[audit] arm {name}: {statuses[name]}", flush=True)
+                continue
+            if spec.get("requires_local_kernels") and self.local_artifact is None:
+                # fa4 / cuda-scoring arms: only with a BUILT artifact loadable
+                # via the official kernels loader (I1-style); else prepared
+                statuses[name] = (f"prepared-not-run: no built kernel artifact loadable via "
+                                  f"CORE_EVAL_LOCAL_KERNELS ({self.local_artifact_reason}); "
+                                  f"explicit command: {spec.get('prepared_command')}")
+                print(f"[audit] arm {name}: {statuses[name]}", flush=True)
+                continue
             try:
                 res = self.run_arm(name, ds, audit=True)
                 results[name] = res
                 statuses[name] = "ok"
-            except Exception as e:  # E1 rejects scoring="rank" by contract
+            except Exception as e:  # E1 rejects scoring="rank"; I1/I2 reject unavailable backends with the original error chained
                 statuses[name] = f"unsupported: {type(e).__name__}: {e}"
                 print(f"[audit] arm {name}: {statuses[name]}", flush=True)
         self.parity = validate_audit(results, statuses, ds, a, ctx, bos)
@@ -655,9 +843,17 @@ class Runner:
         arms = {}
         for name in self.args.arms:
             entry = {"params": dict(ARM_SPECS[name]), "status": self.arm_status.get(name)}
+            if ARM_SPECS[name].get("prepared_command"):
+                entry["prepared_command"] = ARM_SPECS[name]["prepared_command"]
             res = self.audit_results.get(name)
             if res is not None:
                 entry["core"] = res.core
+                # I1/I2 actual-dispatch evidence: requested+used backend names and
+                # kernel execution counts (never faked)
+                entry["attention_backend"] = res.attention_backend
+                entry["attention_backend_detail"] = res.attention_backend_detail
+                entry["scoring_backend"] = res.scoring_backend
+                entry["scoring_backend_detail"] = res.scoring_backend_detail
                 entry["per_task"] = {
                     t: {k: getattr(ta, k) for k in
                         ("task", "kind", "n_evaluated", "n_correct", "a_t", "b_t", "c_t", "N_t", "n_selected")}
@@ -717,6 +913,17 @@ class Runner:
             "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "git": git,
             "args": vars(self.args),
+            "hardware": {
+                "device": self.device.type,
+                "device_ok": self.device_ok,
+                "device_error": self.device_error,  # original torch error when unavailable
+                "cuda_available": bool(torch.cuda.is_available()),
+                "cuda_device_count": (torch.cuda.device_count() if torch.cuda.is_available() else 0),
+                "mps_available": bool(torch.backends.mps.is_available()),
+                "local_kernels_env": os.environ.get("CORE_EVAL_LOCAL_KERNELS", ""),
+                "local_kernel_artifact": self.local_artifact,
+                "local_kernel_artifact_reason": self.local_artifact_reason,
+            },
             "limits_enforced": {
                 "max_layers": MAX_LAYERS, "max_dmodel_over_depth": MAX_DMODEL_OVER_DEPTH,
                 "max_heads": MAX_HEADS, "max_rows_per_forward": MAX_ROWS_PER_FORWARD,
@@ -756,6 +963,13 @@ class Runner:
         self.setup()
         ds = self.timed_loads()
         self.audit_pass(ds)
+        if not self.device_ok:
+            # e.g. --device cuda without a GPU: clean failure (exit 1, no
+            # traceback); every arm was recorded unsupported with the original
+            # torch error; no timings fabricated
+            self.failures.append(
+                f"device {self.device.type} unavailable on this host: {self.device_error} "
+                f"— every arm recorded unsupported, nothing faked")
         self.timing_pass(ds)
         rep = self.report(ds)
         outdir = self.workdir / "results"
@@ -1614,8 +1828,11 @@ def parse_args(argv=None):
     p.add_argument("--workdir", default=None,
                    help="disposable workdir (git-ignored .tmp) for bundle/artifact/cache/results; "
                         "default .tmp/codex/<experiment>/run1")
-    p.add_argument("--device", default="cpu", choices=["cpu", "mps"],
-                   help="cpu default; mps only where available and serialized; no CUDA without authorization")
+    p.add_argument("--device", default="cpu", choices=["cpu", "mps", "cuda"],
+                   help="cpu default; mps only where available and serialized; cuda only on an "
+                        "authorized GPU host (TODO §13 Q-H100) — plumbed to evaluate(device=...); "
+                        "without CUDA the run fails cleanly with the original torch error and "
+                        "every arm recorded unsupported (never faked)")
     p.add_argument("--config", default="cap16", choices=sorted(CONFIG_CAPS), help="staged artifact config (b1)")
     p.add_argument("--max-rows", type=int, default=MAX_ROWS_PER_FORWARD, help="row budget per forward")
     p.add_argument("--max-context", type=int, default=MAX_LOGICAL_CONTEXT, help="token/logical-context budget")
@@ -1664,6 +1881,10 @@ def parse_args(argv=None):
         p.error("--repeats >= 1 and --warmups >= 0 required")
     if args.device == "mps" and not torch.backends.mps.is_available():
         p.error("--device mps requested but torch.backends.mps.is_available() is False on this host")
+    # NOTE: --device cuda is intentionally NOT rejected here: it is plumbed to
+    # evaluate(device=...); on a GPU-less host the Runner records every arm
+    # "unsupported" with the original torch error (device_availability probe)
+    # and exits cleanly with a written report — never faked.
     if args.vocab < 128:
         p.error("--vocab must be >= 128 (tiny char tokenizer ids start at 36, specials 0..3)")
     if args.experiment == "b1":

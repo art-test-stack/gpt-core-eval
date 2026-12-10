@@ -146,7 +146,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | I2 | E1, S2a/S2b + relevant K5 (all merged) | scoring.py/model.py/evaluator.py integration, scoped tests | in_progress (worker i2, rewrite/i2) |
 | B0 | E1 (merged) | benchmarks/run.py, optional reference.py | merged (PR #19, squash f2d4d7a) |
 | B1 | B0, E2 (both merged) | Same benchmark paths (benchmarks/run.py), add reviewed arms incrementally | merged (PR #20, squash 9b6281f; packed arm run CPU/MPS, GPU arms prepared) |
-| Q-METAL | I1 Metal (merged), B1 arms (merged) | Local qualification only; no source edits during timing; serialized MPS timing slot | in_progress (worker qmetal, rewrite/qmetal) |
+| Q-METAL | I1 Metal (merged), B1 arms (merged) | Local qualification only; no source edits during timing | merged (PR #23, squash e598222; M2 passed: parity 9.5e-7, CORE identical, real kernel dispatch; AOT arm pending toolchain) |
 | Q-H100 | Relevant I1/I2, B1 arms; authorization for execution only | Prepared qualification commands; execute only when authorized | pending |
 | R1 | D1 | Separate worktree: dataset/rank.py, tests/test_rank.py | merged (PR #7, squash 9d27117) |
 | R2 | R1, E2, D3 (all merged) | data.py/evaluator.py, tests/test_evaluator.py by exclusive handoff | merged (PR #21, squash 01f3eba) |

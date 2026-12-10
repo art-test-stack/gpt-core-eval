@@ -245,7 +245,7 @@ MAX_DMODEL_OVER_DEPTH = 32
 MAX_HEADS = 2
 
 # Parity tolerances (reported; breaching them fails the audit).
-NLL_DRIFT_FAIL = 1e-3      # max |option NLL drift| between arms (exact modes)
+NLL_DRIFT_FAIL = 1e-3      # max token NLL, option NLL, or proxy margin drift
 CORE_DRIFT_FAIL = 1e-6     # max |CORE drift| between arms
 WINNER_AGREEMENT_FAIL = 1.0  # winner/LM agreement must be exactly 1.0
 
@@ -860,11 +860,10 @@ class Runner:
                 for key, detail in (("attention", res.attention_backend_detail),
                                     ("scoring", res.scoring_backend_detail)):
                     detail = detail or {}
-                    kernel_calls = int(detail.get("kernel_calls", 0))
-                    if detail.get("backend") in ("metal", "cuda"):
-                        kernel_calls -= int(detail.get("warmup_kernel_calls", 0))
+                    probe_calls = int(detail.get("warmup_kernel_calls", 0))
                     evidence[key] = {"backend": detail.get("backend"),
-                                     "kernel_calls": kernel_calls}
+                                     "kernel_calls": int(detail.get("kernel_calls", 0)) - probe_calls,
+                                     "probe_kernel_calls": probe_calls}
                 timed_runs[name].append({
                     "counts": counts[name], "backend_calls": evidence,
                     "attention": {"op_calls": len(calls),
@@ -913,31 +912,31 @@ class Runner:
         # packed-vs-ordinary accounting on identical inputs (same logical tokens)
         packing = {}
         ord_arms = [n for n in self.args.arms
-                    if n in self.audit_results and ARM_SPECS[n]["kind"] == "ordinary"]
+                    if n in self.timed_counts and ARM_SPECS[n]["kind"] == "ordinary"]
         pack_arms = [n for n in self.args.arms
-                     if n in self.audit_results and ARM_SPECS[n]["kind"] == "packed"]
+                     if n in self.timed_counts and ARM_SPECS[n]["kind"] == "packed"]
         for pn in pack_arms:
-            pc = self.audit_results[pn].counts
+            pc = self.timed_counts[pn]
             for on in ord_arms:
-                oc = self.audit_results[on].counts
+                oc = self.timed_counts[on]
                 packing[f"{pn}_vs_{on}"] = {
-                    "unique_tokens_packed": pc.unique_tokens,
-                    "unique_tokens_ordinary": oc.unique_tokens,
-                    "logical_tokens_packed": pc.logical_tokens,
-                    "logical_tokens_ordinary": oc.logical_tokens,
-                    "logical_tokens_equal_same_inputs": pc.logical_tokens == oc.logical_tokens,
-                    "token_saving_ratio": (1.0 - pc.unique_tokens / oc.unique_tokens)
-                                          if oc.unique_tokens else None,
-                    "forwards_packed": pc.forwards, "forwards_ordinary": oc.forwards,
-                    "attention_op_calls_packed": pc.attention_calls,
-                    "attention_op_calls_ordinary": oc.attention_calls,
-                    "head_calls_packed": pc.head_calls, "head_calls_ordinary": oc.head_calls,
-                    "projected_states_packed": pc.projected_states,
-                    "projected_states_ordinary": oc.projected_states,
-                    "max_width_packed": pc.max_width, "max_width_ordinary": oc.max_width,
-                    "cropped_rows_packed": pc.cropped_rows, "cropped_rows_ordinary": oc.cropped_rows,
-                    "questions_skipped_packed": pc.questions_skipped,
-                    "questions_skipped_ordinary": oc.questions_skipped,
+                    "unique_tokens_packed": pc["unique_tokens"],
+                    "unique_tokens_ordinary": oc["unique_tokens"],
+                    "logical_tokens_packed": pc["logical_tokens"],
+                    "logical_tokens_ordinary": oc["logical_tokens"],
+                    "logical_tokens_equal_same_inputs": pc["logical_tokens"] == oc["logical_tokens"],
+                    "token_saving_ratio": (1.0 - pc["unique_tokens"] / oc["unique_tokens"])
+                                          if oc["unique_tokens"] else None,
+                    "forwards_packed": pc["forwards"], "forwards_ordinary": oc["forwards"],
+                    "attention_op_calls_packed": pc["attention_calls"],
+                    "attention_op_calls_ordinary": oc["attention_calls"],
+                    "head_calls_packed": pc["head_calls"], "head_calls_ordinary": oc["head_calls"],
+                    "projected_states_packed": pc["projected_states"],
+                    "projected_states_ordinary": oc["projected_states"],
+                    "max_width_packed": pc["max_width"], "max_width_ordinary": oc["max_width"],
+                    "cropped_rows_packed": pc["cropped_rows"], "cropped_rows_ordinary": oc["cropped_rows"],
+                    "questions_skipped_packed": pc["questions_skipped"],
+                    "questions_skipped_ordinary": oc["questions_skipped"],
                 }
         git = {}
         try:
@@ -977,6 +976,8 @@ class Runner:
                 "device_sync": "sync_device() at every measurement boundary (cuda/mps synchronize)",
                 "setup_vs_warm": "artifact build, model build, adapter wrap, warm cache load and "
                                  "--warmups untimed passes all precede timed runs",
+                "timed_scope": "end-to-end arm latency, including per-evaluation backend loading and "
+                               "hardware probes; probe calls are counted separately from workload calls",
                 "interleaving": "repetition-outer / arm-inner matched repeats (no cold-first bias)",
                 "report": "median AND individuals per arm and per cold/warm load",
                 "actual_counts": "forwards, head_calls, attention op calls + query tokens, rows, "
@@ -1282,7 +1283,8 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         if not skipped_equal:
             failures.append(f"parity {baseline} vs {name}: skipped question IDs/tasks differ")
         n = winners_ok = lm_total = lm_match = 0
-        max_nll = 0.0
+        max_token_nll = max_option_nll = 0.0
+        max_token_qid = max_option_qid = None
         nll_questions = proxy_questions = 0
         max_margin_drift = 0.0
         near_ties, flips = [], []
@@ -1322,9 +1324,13 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
                     failures.append(f"parity {baseline} vs {name}: event NLL length mismatch for {qid}")
                     continue
                 for x, y in zip(a.event_nlls, b.event_nlls):
-                    max_nll = max(max_nll, abs(x - y))
+                    drift = abs(x - y)
+                    if max_token_qid is None or drift > max_token_nll:
+                        max_token_nll, max_token_qid = drift, qid
                 for x, y in zip(a.option_scores, b.option_scores):
-                    max_nll = max(max_nll, abs(x - y))
+                    drift = abs(x - y)
+                    if max_option_qid is None or drift > max_option_nll:
+                        max_option_nll, max_option_qid = drift, qid
         agreement = winners_ok / n if n else float("nan")
         lm_agreement = lm_match / lm_total if lm_total else float("nan")
         core_drift = abs(results[baseline].core - res.core)
@@ -1370,15 +1376,21 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         if task_core_drift > CORE_DRIFT_FAIL:
             failures.append(
                 f"parity {baseline} vs {name}: per-task CORE drift {task_core_drift} > {CORE_DRIFT_FAIL}")
-        if max_nll > NLL_DRIFT_FAIL:
-            failures.append(f"parity {baseline} vs {name}: option NLL drift {max_nll} > {NLL_DRIFT_FAIL}")
+        if max_token_nll > NLL_DRIFT_FAIL:
+            failures.append(
+                f"parity {baseline} vs {name}: token NLL drift {max_token_nll} > {NLL_DRIFT_FAIL} ({max_token_qid})")
+        if max_option_nll > NLL_DRIFT_FAIL:
+            failures.append(
+                f"parity {baseline} vs {name}: option NLL drift {max_option_nll} > {NLL_DRIFT_FAIL} ({max_option_qid})")
         if max_margin_drift > NLL_DRIFT_FAIL:
             failures.append(f"parity {baseline} vs {name}: proxy margin drift {max_margin_drift} > {NLL_DRIFT_FAIL}")
         if not all(task_counts_equal.values()):
             failures.append(f"parity {baseline} vs {name}: per-task counts differ")
         parity["per_arm"][name] = {
             "winner_agreement": agreement, "lm_decision_agreement": lm_agreement,
-            "max_option_nll_drift": max_nll, "core_drift": core_drift,
+            "max_token_nll_drift": max_token_nll, "max_token_nll_drift_question_id": max_token_qid,
+            "max_option_nll_drift": max_option_nll, "max_option_nll_drift_question_id": max_option_qid,
+            "core_drift": core_drift,
             "nll_questions_compared": nll_questions, "proxy_questions_compared": proxy_questions,
             "proxy_max_margin_drift": max_margin_drift, "proxy_near_ties": near_ties, "proxy_flips": flips,
             "per_task_core_drift": task_core_drift,

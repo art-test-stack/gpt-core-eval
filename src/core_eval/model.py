@@ -327,6 +327,37 @@ class ModelAdapter:
         """Native loss semantics on projected logits (fp32 upcast inside, as native)."""
         return self.backend.native_loss(self.model, logits, labels, reduction=reduction)
 
+    def select_hidden(self, hidden: torch.Tensor, keys: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Select and deduplicate predictor states from one trunk output (I2).
+
+        ``hidden`` is ``(B, T, D)`` from :meth:`forward_hidden`; ``keys`` is a 1D
+        int64 tensor of flat predictor keys into the ``(B, T)`` grid (ordinary:
+        ``row * T + col``; packed: packed positions — the SAME operation for both
+        strategies, no fork).  Returns ``(hidden_u, inverse)`` with ``hidden_u``
+        the ``(U, D)`` unique predictor states (first occurrence of each key) and
+        ``inverse`` ``(S,)`` such that ``keys == unique_keys[inverse]``; scoring
+        then runs once per unique state.  No head call is executed here — the
+        full vocabulary projection stays skipped (``stats.head_calls`` is not
+        touched).
+        """
+        if not isinstance(hidden, torch.Tensor) or hidden.dim() != 3:
+            raise ValueError(f"hidden must be a 3D tensor (B, T, D), got {type(hidden).__name__}")
+        k = torch.as_tensor(keys, dtype=torch.long, device=hidden.device)
+        if k.dim() != 1:
+            raise ValueError(f"keys must be a 1D tensor of flat predictor keys, got shape {tuple(k.shape)}")
+        hidden_flat = hidden.reshape(-1, hidden.shape[-1])
+        sel = hidden_flat[k]  # (S, D) selected predictor states
+        uniq, inverse = torch.unique(k, return_inverse=True)
+        # first occurrence of each unique key -> deduplicated predictor states
+        # (float scatter: exact for indices < 2**24, MPS-safe)
+        n_sel = sel.shape[0]
+        firstf = torch.full((uniq.numel(),), float(n_sel), dtype=torch.float32, device=hidden.device)
+        firstf.scatter_reduce_(
+            0, inverse, torch.arange(n_sel, dtype=torch.float32, device=hidden.device), reduce="amin"
+        )
+        hidden_u = sel[firstf.to(torch.long)]  # (U, D) unique predictor states
+        return hidden_u, inverse.reshape(-1)
+
 
 # ---------------------------------------------------------------------- #
 # HF-style backend (transformers, lazily imported; duck-typed detection)  #

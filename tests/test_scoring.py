@@ -437,3 +437,120 @@ def test_deduplicate_selected_positions():
     assert uniq.tolist() == [2, 5, 9]
     assert inv.shape == keys.shape
     assert uniq[inv].tolist() == keys.tolist()
+
+
+# ---------------------------------------------------------------------------
+# I2 — scoring backend dispatch (TODO §11 I2): torch reference, cuda routing,
+# strict selection semantics, labels, and parity with the reviewed S2a/S2b module
+# ---------------------------------------------------------------------------
+
+def test_scoring_backend_dispatch_torch_matches_s1_and_labels():
+    from core_eval.scoring import (
+        SCORING_BACKENDS,
+        get_scoring_backend,
+        score_questions_backend,
+    )
+
+    assert SCORING_BACKENDS == ("torch", "cuda")
+    b = get_scoring_backend("torch")
+    assert b.name == "torch" and b.impl == "s1-native-head"
+    head, hidden, questions = shared_state_questions(n_options=4, n_questions=2)
+
+    # the backend-pluggable entry point is EXACTLY the S1 path, in both modes
+    for mode in ("exact", "rank"):
+        a1 = ScoringAudit()
+        r_direct = score_questions(hidden, head, questions, mode=mode, audit=a1)
+        a2 = ScoringAudit()
+        r_back = score_questions_backend(b, hidden, head, questions, mode=mode, audit=a2)
+        assert r_back.kind == r_direct.kind
+        assert r_back.kind == (RESULT_NLL if mode == "exact" else RESULT_RANKING_PROXY)
+        assert r_back.winner_list() == r_direct.winner_list()
+        assert r_back.question_ids == r_direct.question_ids
+        for x, y in zip(r_back.option_scores, r_direct.option_scores):
+            assert torch.equal(x, y)
+        assert a2.snapshot() == a1.snapshot()  # identical audit counters
+
+    # proxy/normalized labeling + normalizations: one LSE per unique shared
+    # state in exact mode, ZERO LSE in rank mode; candidate pairs counted
+    a_ex = ScoringAudit()
+    r_ex = score_questions_backend(b, hidden, head, questions, mode="exact", audit=a_ex)
+    assert r_ex.kind == RESULT_NLL and a_ex.n_lse == 2  # 2 unique shared states
+    a_rk = ScoringAudit()
+    r_rk = score_questions_backend(b, hidden, head, questions, mode="rank", audit=a_rk)
+    assert r_rk.kind == RESULT_RANKING_PROXY and a_rk.n_lse == 0
+    assert a_rk.n_events == 8 and a_rk.n_candidate_rows_projected > 0
+    assert r_ex.winner_list() == r_rk.winner_list()  # proxy agrees on this fixture
+
+    # unknown backend names are rejected with the supported list (original error)
+    with pytest.raises(ValueError, match="unknown scoring_backend.*torch.*cuda"):
+        get_scoring_backend("fa4")
+
+
+def test_scoring_backend_cuda_routing_strict_and_recorded_fallback(monkeypatch):
+    """Routing proof (no CUDA on this host): the cuda backend is selected ONLY
+    for CUDA devices — on CPU it raises with the original reason chained under
+    strict (default); strict=False falls back to the torch backend with the
+    actual used backend + reason recorded.  A CUDA device without a built K5
+    artifact gets a clear unsupported error; a bogus artifact path chains the
+    ORIGINAL loader error."""
+    from core_eval.scoring import UnsupportedBackendError as SBE
+    from core_eval.scoring import get_scoring_backend
+
+    # CPU device: never dispatched there
+    with pytest.raises(SBE, match="CUDA"):
+        get_scoring_backend("cuda", device=torch.device("cpu"))
+    # ... even if a CUDA device were present: routing is by the actual device
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    with pytest.raises(SBE, match="CUDA"):
+        get_scoring_backend("cuda", device=torch.device("cpu"))
+    # explicit non-strict fallback: recorded, never silent
+    b = get_scoring_backend("cuda", device=torch.device("cpu"), strict=False)
+    assert b.name == "torch"  # actual used backend
+    st = b.stats()
+    assert st["backend"] == "torch" and st["fallback_reason"] and "cuda" in st["fallback_reason"]
+    assert st["kernel_calls"] == 0  # no kernel was executed
+    # CUDA device but no built artifact: clear unsupported error (K5 contract)
+    monkeypatch.delenv("CORE_EVAL_LOCAL_KERNELS", raising=False)
+    with pytest.raises(SBE, match="CORE_EVAL_LOCAL_KERNELS"):
+        get_scoring_backend("cuda", device=torch.device("cuda"))
+    # bogus artifact path: the ORIGINAL loader error is chained as __cause__
+    monkeypatch.setenv("CORE_EVAL_LOCAL_KERNELS", "/nonexistent/artifact")
+    with pytest.raises(SBE) as ei:
+        get_scoring_backend("cuda", device=torch.device("cuda"))
+    assert ei.value.__cause__ is not None
+
+
+def test_reviewed_s2_module_integrated_matches_s1_on_identical_states():
+    """The reviewed S2a/S2b module under kernels/output_scoring/cuda/ is the I2
+    integration target; on CPU its exact ops route to the recorded torch mirror
+    (backend 'torch', never silent), and its math must match S1 on identical
+    selected hidden states: one LSE per unique state, exact NLL per target, LM
+    argmax.  The S2a candidate op itself is CUDA-only (no CPU dispatch)."""
+    from core_eval.scoring import _load_reviewed_output_scoring_module
+
+    mod = _load_reviewed_output_scoring_module()
+    head, hidden, questions = shared_state_questions(n_options=3, n_questions=2)
+    pairs = torch.cat([opt.events for q in questions for opt in q.options], dim=0)
+    states, targets = pairs[:, 0].long(), pairs[:, 1].long()
+    kw = dict(bias=head.bias, valid_vocab=head.valid_vocab, compute_dtype=head.compute_dtype,
+              output_dtype=head.output_dtype, softcap=head.softcap)
+
+    res = mod.exact_token_nll(hidden, head.weight, states, targets, **kw)
+    assert res.plan.backend == "torch"  # CPU mirror, recorded in the plan
+    assert res.plan.n_lse == 2 and res.plan.n_full_reductions == 2  # one LSE per unique state
+    a = ScoringAudit()
+    ref = token_nll(hidden, head, pairs, audit=a)
+    assert a.n_lse == 2
+    maxdiff = float((res.nll - ref).abs().max())
+    assert maxdiff < 1e-6, f"S2b mirror vs S1 exact NLL max diff {maxdiff}"
+
+    am = mod.exact_lm_argmax(hidden, head.weight, **kw)
+    assert am.plan.backend == "torch" and am.plan.n_lse == 0
+    assert torch.equal(am.argmax, lm_argmax(hidden, head))
+
+    # the S2a rank-only candidate op is CUDA-only: CPU tensors are rejected with
+    # the reviewed module's ORIGINAL routing error (the S1 torch path is used
+    # elsewhere, never a silent dispatch)
+    with pytest.raises(mod.UnsupportedBackendError, match="CUDA"):
+        mod.candidate_scores(hidden, head.weight, states, targets, **kw)

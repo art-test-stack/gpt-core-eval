@@ -1844,3 +1844,153 @@ def test_r2_validation_errors(strat_artifact, tok, model, tmp_path):
     make_rank_sidecar(strat_artifact, "badcov", bad, manifest=D.load_manifest(strat_artifact, "full"))
     with pytest.raises(EvaluatorError, match="ID coverage"):
         evaluate(model, tok, (strat_artifact, "full"), device="cpu", ranks="badcov", stratified_cap=4)
+
+
+# --------------------------------------------------------------------------- #
+# I2 — output-scoring backend integration (TODO §11 I2)                        #
+#                                                                          #
+# Prepared (NOT run here — no CUDA on this Mac) GPU parity/benchmark         #
+# commands for Q-H100, after a K5 build of kernels/output_scoring with the   #
+# official kernel-builder on the CUDA host:                                  #
+#   kernels build kernels/output_scoring   # -> built artifact, e.g.        #
+#     <build>/output-scoring                                                  #
+#   CORE_EVAL_LOCAL_KERNELS=<build>/output-scoring <cudavenv>/bin/python \   #
+#     -m pytest kernels/output_scoring/tests/test_output_scoring.py -q       #
+#   CORE_EVAL_LOCAL_KERNELS=<build>/output-scoring PYTHONPATH=src \          #
+#     <cudavenv>/bin/python -m pytest tests/test_evaluator.py tests/test_scoring.py -q  #
+#   CORE_EVAL_LOCAL_KERNELS=<build>/output-scoring PYTHONPATH=src \          #
+#     <cudavenv>/bin/python -c "...evaluate(model, tok, ds, device='cuda',  #
+#     strategy='packed', attention_backend='torch', scoring_backend='cuda') #
+#     vs scoring_backend='torch' on identical inputs: winners/LM/core equal,#
+#     NLL drift within fp tolerance; result.scoring_backend_detail shows      #
+#     backend='cuda', kernel_calls>0, lse_calls == unique states..."         #
+# --------------------------------------------------------------------------- #
+
+
+def test_scoring_backend_name_and_strict_rejection(prepared, tok):
+    """Unknown scoring_backend names are rejected; scoring_backend='cuda' on
+    non-CUDA hardware is rejected BEFORE any forward with the original error
+    (no silent fallback under strict)."""
+    from core_eval.scoring import UnsupportedBackendError as ScoringUnsupported
+
+    model = make_model()
+    adapter = ModelAdapter(model, tok)
+    with pytest.raises(EvaluatorError, match="scoring_backend"):
+        evaluate(adapter, tok, prepared, device="cpu", scoring_backend="fa4")
+    with pytest.raises(ScoringUnsupported, match="CUDA"):
+        evaluate(adapter, tok, prepared, device="cpu", scoring_backend="cuda")
+    assert adapter.stats.trunk_calls == 0   # rejected before any forward ran
+    assert adapter.stats.head_calls == []   # and before any head/projection
+
+
+def test_scoring_backend_cuda_nonstrict_fallback_recorded(prepared, model, tok):
+    """strict=False: requesting 'cuda' on CPU falls back to the S1 torch path with
+    the ACTUAL used backend + reason recorded in scoring_backend_detail; results
+    are identical to the explicit torch run (winners, per-token NLLs, LM, core)."""
+    r_torch = evaluate(model, tok, prepared, device="cpu", scoring_backend="torch", audit=True)
+    r_fb = evaluate(model, tok, prepared, device="cpu", scoring_backend="cuda", strict=False, audit=True)
+    assert r_fb.scoring_backend == "torch"  # actual used backend reported
+    d = r_fb.scoring_backend_detail
+    assert d["requested"] == "cuda" and d["backend"] == "torch" and d["impl"] == "s1-native-head"
+    assert d["fallback_reason"] and "cuda" in d["fallback_reason"]
+    assert d["kernel_calls"] == 0  # no kernel executed
+    assert r_fb.core == r_torch.core
+    a_fb = {a.question_id: a for a in r_fb.audit}
+    a_t = {a.question_id: a for a in r_torch.audit}
+    assert set(a_fb) == set(a_t)
+    for q in a_fb:
+        assert a_fb[q].winner == a_t[q].winner and a_fb[q].correct == a_t[q].correct
+        assert a_fb[q].event_nlls == a_t[q].event_nlls
+        assert a_fb[q].greedy_tokens == a_t[q].greedy_tokens
+        assert a_fb[q].option_scores == a_t[q].option_scores
+
+
+def test_integrated_selected_scoring_counts_and_no_full_head(prepared, model, tok):
+    """I2 acceptance on CPU: integrated selected scoring on identical inputs —
+    ONE trunk forward per batch and the native full head NEVER executed
+    (instrumented), one LSE normalization per unique projected predictor state,
+    scored events == actual scored tokens, and correct MC/schema/LM behavior vs
+    the pinned stock reference (native full forward)."""
+    # instrumented run (no audit -> the native head is never called at all)
+    adapter = ModelAdapter(model, tok)
+    r = evaluate(adapter, tok, prepared, device="cpu", attention_backend="native")
+    assert r.counts.forwards == r.counts.batches          # one trunk forward per batch
+    assert adapter.stats.head_calls == []                  # full projection skipped
+    assert r.scoring_backend == "torch"
+    assert r.scoring_backend_detail["requested"] == "torch"
+    assert r.scoring_backend_detail["backend"] == "torch"
+    n_events = sum(row.score_end - row.score_start for row in prepared.rows())
+    assert r.counts.scoring_events == n_events             # actual scored (state, target) pairs
+    assert r.counts.scoring_lse == r.counts.scoring_states > 0  # one LSE per unique state
+    # parity run (audit) vs the pinned stock reference on the same model/inputs
+    r_a = evaluate(model, tok, prepared, device="cpu", attention_backend="native", audit=True)
+    outcomes, agg, core, per_token = stock_reference(model, tok, prepared)
+    audit = {a.question_id: a for a in r_a.audit}
+    assert set(audit) == set(outcomes)
+    max_nll = 0.0
+    for qid, (task, kind, gold, ok, winner, means) in outcomes.items():
+        a = audit[qid]
+        assert a.winner == winner and a.correct == ok, qid
+        for got, want in zip(a.option_scores, means):
+            max_nll = max(max_nll, abs(got - want))
+        for got, want in zip(a.event_nlls, per_token[qid]):
+            max_nll = max(max_nll, abs(got - want))
+    assert max_nll < 1e-5
+    assert r_a.core == pytest.approx(core, abs=1e-12)
+    assert r_a.core == r.core  # the audit option does not change results
+    print(f"I2 CPU integrated scoring: core {r.core:.6f} == stock {core:.6f}; max NLL diff "
+          f"{max_nll:.2e}; forwards {r.counts.forwards} == batches {r.counts.batches}; "
+          f"full-head calls {len(adapter.stats.head_calls)}; scoring_lse {r.counts.scoring_lse} "
+          f"== scoring_states {r.counts.scoring_states}; scoring_events {r.counts.scoring_events}")
+
+
+def test_packed_and_ordinary_share_the_same_scoring_op(prepared, model, tok):
+    """The packed path uses the SAME scoring op as ordinary (no fork): identical
+    winners/core, same actual backend, and one-LSE-per-unique-state accounting
+    in both; packed dedups the shared prompt predictor (<= states than ordinary)."""
+    r_ord = evaluate(model, tok, prepared, device="cpu", strategy="ordinary",
+                     attention_backend="native", audit=True)
+    r_pk = evaluate(model, tok, prepared, device="cpu", strategy="packed",
+                    attention_backend="torch", audit=True)
+    assert r_ord.core == r_pk.core
+    assert r_ord.scoring_backend == r_pk.scoring_backend == "torch"
+    assert r_pk.scoring_backend_detail["backend"] == "torch"
+    a_o = {a.question_id: a for a in r_ord.audit}
+    a_p = {a.question_id: a for a in r_pk.audit}
+    assert set(a_o) == set(a_p)
+    for q in a_o:
+        assert a_o[q].winner == a_p[q].winner and a_o[q].correct == a_p[q].correct, q
+    assert r_ord.counts.scoring_events == r_pk.counts.scoring_events
+    assert r_ord.counts.scoring_lse == r_ord.counts.scoring_states
+    assert r_pk.counts.scoring_lse == r_pk.counts.scoring_states
+    assert r_pk.counts.scoring_states <= r_ord.counts.scoring_states  # shared predictor deduped
+    assert r_pk.counts.unique_tokens < r_pk.counts.logical_tokens      # prefix stored once
+
+
+def test_combine_results_merges_scoring_backend_evidence(big_prepared, model, tok):
+    """Distributed: per-rank results combine with summed scoring counts and the
+    merged actual-backend detail (backend must agree across ranks)."""
+    ranks = [evaluate(model, tok, big_prepared, device="cpu", attention_backend="native",
+                      rank_id=r, world_size=2) for r in (0, 1)]
+    comb = combine_results(ranks)
+    single = evaluate(model, tok, big_prepared, device="cpu", attention_backend="native")
+    assert comb.core == single.core
+    assert comb.scoring_backend == "torch"
+    assert comb.scoring_backend_detail["backend"] == "torch"
+    assert comb.scoring_backend_detail["requested"] == "torch"
+    assert comb.counts.scoring_lse == sum(r.counts.scoring_lse for r in ranks)
+    assert comb.counts.scoring_events == sum(r.counts.scoring_events for r in ranks)
+    assert comb.counts.scoring_states == sum(r.counts.scoring_states for r in ranks)
+    assert comb.counts.scoring_lse == comb.counts.scoring_states
+    # a strict=False fallback still reports the ACTUAL used backend ("torch")...
+    fb = evaluate(model, tok, big_prepared, device="cpu", attention_backend="native",
+                  scoring_backend="cuda", strict=False, rank_id=0, world_size=2)
+    assert fb.scoring_backend == "torch"
+    assert fb.scoring_backend_detail["requested"] == "cuda"
+    # ...so it still combines with a torch-backend rank (same ACTUAL backend)
+    assert combine_results([fb, ranks[1]]).core == comb.core
+    # ...but results with differing ACTUAL scoring backends cannot be combined
+    import dataclasses
+    fake = dataclasses.replace(ranks[0], scoring_backend="cuda", rank_id=9)
+    with pytest.raises(EvaluatorError, match="scoring_backend"):
+        combine_results([ranks[0], fake])

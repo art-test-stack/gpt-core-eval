@@ -44,11 +44,36 @@ Exact and rank-only results differ by an additive constant (the per-state LSE);
 they are compared via :func:`compare_results` using winner agreement and
 additive-invariant gaps/margins, and near-tie flips are measured and reported,
 not hidden.
+
+I2 (TODO §11): pluggable scoring backends.  :func:`score_questions_backend`
+runs the SAME flatten / rank-validation / reduction pipeline for every backend;
+only the per-event score primitive differs:
+
+* :class:`TorchScoringBackend` (``"torch"``, default) — the S1 native/reference
+  path above (:func:`token_nll` exact / candidate-row projection rank /
+  :func:`lm_match` LM), used on every device including CPU/MPS;
+* :class:`CudaScoringBackend` (``"cuda"``) — the reviewed S2a/S2b output-scoring
+  kernels (``kernels/output_scoring/cuda/``) connected to the actual selected
+  hidden states: exact conditional NLL = one streamed full-vocab LSE per UNIQUE
+  predictor state (:func:`exact_state_lse` reuse) plus the S2a candidate op for
+  the per-pair target logits; rank mode = candidate op only, zero LSE; LM =
+  :func:`exact_lm_argmax` on the selected states (no second trunk forward).  The
+  CUDA kernels execute ONLY on CUDA devices and are loaded exclusively through
+  the K5 contract (official ``kernels.get_local_kernel`` on
+  ``CORE_EVAL_LOCAL_KERNELS`` when a built artifact exists; otherwise a clear
+  unsupported error — no runtime compilation, no hand-copied ``.so``).
+  :func:`get_scoring_backend` enforces STRICT selection semantics: unknown names
+  are rejected, and an unavailable ``"cuda"`` backend raises
+  :class:`UnsupportedBackendError` with the original error chained; only with
+  ``strict=False`` does it fall back to the torch backend, with the actual used
+  backend and the reason recorded in the backend's ``stats()``.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional, Sequence
 
 import torch
@@ -58,11 +83,15 @@ __all__ = [
     "NativeHead",
     "ScoringError",
     "UnsupportedHeadError",
+    "UnsupportedBackendError",
     "ScoringAudit",
     "OptionEvents",
     "QuestionSpec",
     "ScoringResult",
     "ProxyComparison",
+    "TorchScoringBackend",
+    "CudaScoringBackend",
+    "SCORING_BACKENDS",
     "RESULT_NLL",
     "RESULT_RANKING_PROXY",
     "candidate_logits",
@@ -72,6 +101,8 @@ __all__ = [
     "lm_match",
     "deduplicate",
     "score_questions",
+    "score_questions_backend",
+    "get_scoring_backend",
     "compare_results",
 ]
 
@@ -90,6 +121,14 @@ class ScoringError(ValueError):
 
 class UnsupportedHeadError(ScoringError):
     """The native head uses a configuration this baseline does not support."""
+
+
+class UnsupportedBackendError(RuntimeError):
+    """A requested scoring backend cannot be loaded or is unsupported on this
+    hardware/config (I2).  The original load/exec error is chained as
+    ``__cause__`` (strict mode surfaces it); no silent fallback happens — only
+    an explicit ``strict=False`` fallback to the torch backend records the
+    actual used backend and the reason."""
 
 
 @dataclass(frozen=True)
@@ -429,6 +468,180 @@ class ScoringResult:
         return self.winners.tolist()
 
 
+def _flatten_events(specs: Sequence[QuestionSpec], device, head: NativeHead):
+    """Flatten per-question option events into batch-wide ``(E, 2)`` pairs.
+
+    Returns ``(all_pairs, slot, qidx_of_slot, counts, n_slots)`` where ``slot``
+    maps each event to its flattened option slot and ``counts`` is the per-slot
+    scored-token count (in ``head.output_dtype``).
+    """
+    flat_pairs: list[torch.Tensor] = []
+    slot_of_event: list[int] = []
+    qidx_of_slot: list[int] = []
+    n_slots = 0
+    for qi, q in enumerate(specs):
+        for opt in q.options:
+            ev = opt.events
+            if ev.shape[0] > 0:
+                flat_pairs.append(ev)
+            for _ in range(ev.shape[0]):
+                slot_of_event.append(n_slots)
+            qidx_of_slot.append(qi)
+            n_slots += 1
+    if flat_pairs:
+        all_pairs = torch.cat(flat_pairs, dim=0).to(device)
+    else:
+        all_pairs = torch.empty(0, 2, dtype=torch.long, device=device)
+    counts = torch.tensor(
+        [opt.events.shape[0] for q in specs for opt in q.options],
+        dtype=head.output_dtype,
+        device=device,
+    )
+    slot = torch.tensor(slot_of_event, dtype=torch.long, device=device)
+    return all_pairs, slot, qidx_of_slot, counts, n_slots
+
+
+def _validate_rank_mode(specs, all_pairs, counts, slot, qidx_of_slot, n_slots, device) -> None:
+    """Rank-mode validation with a constant number of scalar host reads (no
+    per-option sync): every option must have exactly one event and, per
+    question, all options must share one predictor state."""
+    if counts.numel() > 0 and not bool((counts == 1).all()):
+        for q in specs:
+            for opt in q.options:
+                if opt.events.shape[0] != 1:
+                    raise ScoringError(
+                        f"rank mode is only valid for single-token options; question {q.question_id!r} "
+                        f"option {opt.option} has {opt.events.shape[0]} scored tokens — use mode='exact'"
+                    )
+    if n_slots > 0 and all_pairs.shape[0] > 0:
+        slot_state = torch.empty(n_slots, dtype=torch.long, device=device)
+        slot_state[slot] = all_pairs[:, 0]
+        q_of_slot = torch.tensor(qidx_of_slot, dtype=torch.long, device=device)
+        n_q = len(specs)
+        big = torch.iinfo(torch.long).max
+        smin = torch.full((n_q,), big, dtype=torch.long, device=device)
+        smax = torch.full((n_q,), -big, dtype=torch.long, device=device)
+        smin.scatter_reduce_(0, q_of_slot, slot_state, reduce="amin", include_self=True)
+        smax.scatter_reduce_(0, q_of_slot, slot_state, reduce="amax", include_self=True)
+        has_opts = torch.tensor([len(q.options) > 0 for q in specs], dtype=torch.bool, device=device)
+        if bool(has_opts.any()) and not bool(((smin == smax) | ~has_opts).all()):
+            for qi, q in enumerate(specs):
+                if len(q.options) == 0:
+                    continue
+                st = {int(s) for s in q.options[0].events[:, 0].tolist()} if q.options[0].events.shape[0] else set()
+                for opt in q.options:
+                    if int(opt.events[0, 0]) not in st:
+                        raise ScoringError(
+                            f"rank mode requires all options of question {q.question_id!r} to share one "
+                            "predictor state (the normalizer cancels only within one state) — use mode='exact'"
+                        )
+
+
+def _torch_event_scores(
+    hidden: torch.Tensor, head: NativeHead, all_pairs: torch.Tensor, *, mode: str, audit: ScoringAudit
+) -> torch.Tensor:
+    """S1 Torch/native per-event scores: exact conditional NLL (one LSE per
+    unique state) in ``mode="exact"``, rank-only candidate-logit proxy (zero
+    LSE) in ``mode="rank"``."""
+    if mode == "exact":
+        if all_pairs.shape[0] == 0:
+            return torch.empty(0, dtype=head.output_dtype, device=hidden.device)
+        return token_nll(hidden, head, all_pairs, audit=audit)
+    # Rank-only: project only candidate weight rows, once, for all questions
+    # at once; zero LSE.
+    states = all_pairs[:, 0]
+    cands = all_pairs[:, 1]
+    used_states, s_inv = torch.unique(states, return_inverse=True)
+    uniq_cands, c_inv = torch.unique(cands, return_inverse=True)
+    logits = head.project(hidden[used_states], rows=uniq_cands)  # (S, K) one matmul
+    pair_logits = logits[s_inv, c_inv]
+    event_scores = -pair_logits.to(head.output_dtype)  # ranking proxy
+    audit.n_candidate_projections += 1
+    audit.n_states_projected += int(used_states.numel())
+    audit.n_candidate_rows_projected += int(uniq_cands.numel())
+    audit.n_events += all_pairs.shape[0]
+    audit.event_scores = event_scores
+    return event_scores
+
+
+def _reduce_events(specs, event_scores, counts, slot, n_slots, head: NativeHead, mode: str):
+    """Reduce per-event scores to per-option means and on-device winners.
+
+    Shared by every scoring backend (I2: no reduction fork).  First option wins
+    an exact tie; empty spans score NaN and never win unless all are empty.
+    """
+    sums = torch.zeros(n_slots, dtype=head.output_dtype, device=event_scores.device)
+    if n_slots > 0 and event_scores.shape[0] > 0:
+        sums.index_add_(0, slot, event_scores)
+    with torch.no_grad():
+        means = sums / counts  # 0/0 -> NaN for empty spans (never a winner unless all empty)
+    option_scores: list[torch.Tensor] = []
+    winner_parts: list[torch.Tensor] = []
+    offset = 0
+    inf = torch.tensor(float("inf"), dtype=head.output_dtype, device=event_scores.device)
+    for q in specs:
+        n = len(q.options)
+        s = means[offset : offset + n]
+        option_scores.append(s)
+        if n == 0:
+            winner_parts.append(torch.tensor([-1], dtype=torch.long, device=event_scores.device))
+        else:
+            decision = torch.where(torch.isnan(s), inf, s)
+            winner_parts.append(decision.argmin().to(torch.long).reshape(1))
+        offset += n
+    winners = (
+        torch.cat(winner_parts)
+        if winner_parts
+        else torch.empty(0, dtype=torch.long, device=event_scores.device)
+    )
+    return option_scores, winners
+
+
+def score_questions_backend(
+    backend,
+    hidden: torch.Tensor,
+    head: NativeHead,
+    questions: Sequence[QuestionSpec],
+    *,
+    mode: str = "exact",
+    audit: Optional[ScoringAudit] = None,
+) -> ScoringResult:
+    """Score a batch of questions through a scoring backend, reduce to decisions.
+
+    Same contract as :func:`score_questions`, but the per-event scores come from
+    ``backend.event_scores`` (I2: :class:`TorchScoringBackend` S1 reference or
+    :class:`CudaScoringBackend` S2a/S2b kernels).  Flattening, rank-mode
+    validation and the reduction to decisions are shared by every backend.
+
+    ``hidden`` is ``(U, d)`` — the unique predictor states of the batch
+    (deduplicated by the caller via :func:`deduplicate` where safe).  All
+    reductions happen on device; no per-option host sync occurs.  Audit
+    counters (including ``n_lse``) are recorded on the optional ``audit``.
+    """
+    if mode not in ("exact", "rank"):
+        raise ScoringError(f"mode must be 'exact' or 'rank', got {mode!r}")
+    head.validate()
+    if not isinstance(hidden, torch.Tensor) or hidden.dim() != 2 or not torch.is_floating_point(hidden):
+        raise ScoringError("hidden must be a 2D floating tensor (U, d) of unique predictor states")
+    u = hidden.shape[0]
+    if audit is None:
+        audit = ScoringAudit()
+    specs = list(questions)
+    all_pairs, slot, qidx_of_slot, counts, n_slots = _flatten_events(specs, hidden.device, head)
+    all_pairs = _as_pairs(all_pairs, u, head, name="question events")
+    if mode == "rank":
+        _validate_rank_mode(specs, all_pairs, counts, slot, qidx_of_slot, n_slots, hidden.device)
+    event_scores = backend.event_scores(hidden, head, all_pairs, mode=mode, audit=audit)
+    option_scores, winners = _reduce_events(specs, event_scores, counts, slot, n_slots, head, mode)
+    return ScoringResult(
+        kind=RESULT_NLL if mode == "exact" else RESULT_RANKING_PROXY,
+        question_ids=tuple(q.question_id for q in specs),
+        option_scores=option_scores,
+        winners=winners,
+        audit=audit,
+    )
+
+
 def score_questions(
     hidden: torch.Tensor,
     head: NativeHead,
@@ -449,139 +662,315 @@ def score_questions(
     one matmul and no LSE is computed; it is rejected unless every option has
     exactly one event and all options of a question share one state.
 
+    This is the S1 Torch/native reference backend
+    (:class:`TorchScoringBackend`); see :func:`score_questions_backend` for the
+    backend-pluggable entry point used by the evaluator (I2).
+
     All reductions happen on device; no per-option host sync occurs.  Audit
     counters (including ``n_lse``) are recorded on the optional ``audit``.
     """
-    if mode not in ("exact", "rank"):
-        raise ScoringError(f"mode must be 'exact' or 'rank', got {mode!r}")
-    head.validate()
-    if not isinstance(hidden, torch.Tensor) or hidden.dim() != 2 or not torch.is_floating_point(hidden):
-        raise ScoringError("hidden must be a 2D floating tensor (U, d) of unique predictor states")
-    u = hidden.shape[0]
-    if audit is None:
-        audit = ScoringAudit()
+    return score_questions_backend(TorchScoringBackend(), hidden, head, questions, mode=mode, audit=audit)
 
-    specs = list(questions)
-    flat_pairs: list[torch.Tensor] = []
-    slot_of_event: list[int] = []
-    qidx_of_slot: list[int] = []
-    n_slots = 0
-    for qi, q in enumerate(specs):
-        for opt in q.options:
-            ev = opt.events
-            if ev.shape[0] > 0:
-                flat_pairs.append(ev)
-            for _ in range(ev.shape[0]):
-                slot_of_event.append(n_slots)
-            qidx_of_slot.append(qi)
-            n_slots += 1
-    if flat_pairs:
-        all_pairs = torch.cat(flat_pairs, dim=0).to(hidden.device)
-    else:
-        all_pairs = torch.empty(0, 2, dtype=torch.long, device=hidden.device)
-    all_pairs = _as_pairs(all_pairs, u, head, name="question events")
 
-    counts = torch.tensor(
-        [opt.events.shape[0] for q in specs for opt in q.options],
-        dtype=head.output_dtype,
-        device=hidden.device,
-    )
-    slot = torch.tensor(slot_of_event, dtype=torch.long, device=hidden.device)
+# --------------------------------------------------------------------------- #
+# I2 — scoring backend dispatch (TODO §11 I2)                                #
+#                                                                          #
+# ``get_scoring_backend(name, ...)` resolves the evaluator's                  #
+# ``scoring_backend`` selector.  "torch" is the S1 native/reference path     #
+# (every device); "cuda" is the reviewed S2a/S2b kernel backend, dispatched   #
+# ONLY on CUDA devices and loaded ONLY through the K5 local-artifact loader  #
+# (official ``kernels.get_local_kernel`` on ``CORE_EVAL_LOCAL_KERNELS``).     #
+# Unknown names are rejected; unsupported hardware/config raises             #
+# :class:`UnsupportedBackendError` with the original error chained; only an  #
+# explicit ``strict=False`` falls back to the torch backend, recording the    #
+# actual used backend and reason in ``stats()``.                               #
+# --------------------------------------------------------------------------- #
 
-    if mode == "rank":
-        # Device-side validation with a constant number of scalar host reads
-        # (no per-option sync): every option must have exactly one event and,
-        # per question, all options must share one predictor state.
-        if counts.numel() > 0 and not bool((counts == 1).all()):
-            for q in specs:
-                for opt in q.options:
-                    if opt.events.shape[0] != 1:
-                        raise ScoringError(
-                            f"rank mode is only valid for single-token options; question {q.question_id!r} "
-                            f"option {opt.option} has {opt.events.shape[0]} scored tokens — use mode='exact'"
-                        )
-        if n_slots > 0 and all_pairs.shape[0] > 0:
-            slot_state = torch.empty(n_slots, dtype=torch.long, device=hidden.device)
-            slot_state[slot] = all_pairs[:, 0]
-            q_of_slot = torch.tensor(qidx_of_slot, dtype=torch.long, device=hidden.device)
-            n_q = len(specs)
-            big = torch.iinfo(torch.long).max
-            smin = torch.full((n_q,), big, dtype=torch.long, device=hidden.device)
-            smax = torch.full((n_q,), -big, dtype=torch.long, device=hidden.device)
-            smin.scatter_reduce_(0, q_of_slot, slot_state, reduce="amin", include_self=True)
-            smax.scatter_reduce_(0, q_of_slot, slot_state, reduce="amax", include_self=True)
-            has_opts = torch.tensor([len(q.options) > 0 for q in specs], dtype=torch.bool, device=hidden.device)
-            if bool(has_opts.any()) and not bool(((smin == smax) | ~has_opts).all()):
-                for qi, q in enumerate(specs):
-                    if len(q.options) == 0:
-                        continue
-                    st = {int(s) for s in q.options[0].events[:, 0].tolist()} if q.options[0].events.shape[0] else set()
-                    for opt in q.options:
-                        if int(opt.events[0, 0]) not in st:
-                            raise ScoringError(
-                                f"rank mode requires all options of question {q.question_id!r} to share one "
-                                "predictor state (the normalizer cancels only within one state) — use mode='exact'"
-                            )
+SCORING_BACKENDS = ("torch", "cuda")
 
-    if mode == "exact":
-        if all_pairs.shape[0] == 0:
-            event_scores = torch.empty(0, dtype=head.output_dtype, device=hidden.device)
-            audit.n_events += 0
-        else:
-            event_scores = token_nll(hidden, head, all_pairs, audit=audit)
-        sums = torch.zeros(n_slots, dtype=head.output_dtype, device=hidden.device)
-        if n_slots > 0 and event_scores.shape[0] > 0:
-            sums.index_add_(0, slot, event_scores)
-        with torch.no_grad():
-            means = sums / counts  # 0/0 -> NaN for empty spans (never a winner unless all empty)
-    else:
-        # Rank-only: project only candidate weight rows, once, for all
-        # questions at once; zero LSE.
-        states = all_pairs[:, 0]
-        cands = all_pairs[:, 1]
-        used_states, s_inv = torch.unique(states, return_inverse=True)
-        uniq_cands, c_inv = torch.unique(cands, return_inverse=True)
-        logits = head.project(hidden[used_states], rows=uniq_cands)  # (S, K) one matmul
-        pair_logits = logits[s_inv, c_inv]
-        event_scores = -pair_logits.to(head.output_dtype)  # ranking proxy
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_OUTPUT_SCORING_CUDA_BINDING = _REPO_ROOT / "kernels" / "output_scoring" / "cuda" / "output_scoring.py"
+
+#: cache of the imported reviewed S2a/S2b host module, per (path, mtime)
+_OS_DEV_MODULE_CACHE: dict = {}
+
+
+class TorchScoringBackend:
+    """S1 Torch/native scoring backend (C6) — the explicit reference path.
+
+    Exact mode: :func:`token_nll` (one full trimmed-vocab projection, one LSE
+    per unique state, exact conditional NLL per actual target).  Rank mode:
+    candidate weight rows only, zero LSE.  LM: :func:`lm_match` on the same
+    selected states.  Used on every device (CPU/MPS/CUDA) and as the recorded
+    fallback when ``strict=False`` and the requested backend is unavailable.
+    """
+
+    name = "torch"
+    impl = "s1-native-head"
+
+    def __init__(self) -> None:
+        self.fallback_reason: Optional[str] = None
+
+    def event_scores(self, hidden, head, pairs, *, mode, audit):
+        return _torch_event_scores(hidden, head, pairs, mode=mode, audit=audit)
+
+    def lm_matches(self, hidden, head, pairs):
+        return lm_match(hidden, head, pairs)
+
+    def stats(self) -> dict:
+        return {
+            "backend": self.name,
+            "impl": self.impl,
+            "requested": self.name,
+            "fallback_reason": self.fallback_reason,
+            "kernel_calls": 0,
+            "candidate_calls": 0,
+            "lse_calls": 0,
+            "argmax_calls": 0,
+            "last_dispatch": None,
+        }
+
+
+def _load_reviewed_output_scoring_module():
+    """Import (and cache) the reviewed S2a/S2b host module
+    ``kernels/output_scoring/cuda/output_scoring.py`` (read-only input)."""
+    if not _OUTPUT_SCORING_CUDA_BINDING.is_file():
+        raise UnsupportedBackendError(
+            f"the reviewed S2a/S2b host binding {_OUTPUT_SCORING_CUDA_BINDING} is not "
+            "present in this checkout"
+        )
+    key = (str(_OUTPUT_SCORING_CUDA_BINDING), _OUTPUT_SCORING_CUDA_BINDING.stat().st_mtime_ns)
+    if key not in _OS_DEV_MODULE_CACHE:
+        import importlib.util
+        import sys
+
+        spec = importlib.util.spec_from_file_location(
+            "core_eval_output_scoring_cuda_binding", _OUTPUT_SCORING_CUDA_BINDING
+        )
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod  # dataclass decorators need sys.modules[__module__]
+        spec.loader.exec_module(mod)
+        _OS_DEV_MODULE_CACHE[key] = mod
+    return _OS_DEV_MODULE_CACHE[key]
+
+
+def _artifact_ops(pkg):
+    """Find the extension ops (``candidate_scores``/``state_lse``/``state_argmax``)
+    on a loaded kernel-builder artifact package."""
+    for cand in (pkg, getattr(pkg, "output_scoring", None), getattr(pkg, "cuda", None)):
+        if cand is not None and all(
+            callable(getattr(cand, f, None)) for f in ("candidate_scores", "state_lse", "state_argmax")
+        ):
+            return cand
+    return None
+
+
+def _load_k5_artifact_ops():
+    """Load the BUILT output-scoring artifact through the official K5 loader.
+
+    ``CORE_EVAL_LOCAL_KERNELS`` points at the locally built kernel-builder
+    artifact (``get_local_kernel``); no runtime compilation and no hand-copied
+    ``.so`` is ever used.  Returns ``(ops, artifact_path)``; raises
+    :class:`UnsupportedBackendError` with the original error chained otherwise.
+    """
+    local = os.environ.get("CORE_EVAL_LOCAL_KERNELS", "")
+    if not local:
+        raise UnsupportedBackendError(
+            "scoring_backend='cuda' needs a locally BUILT kernel-builder artifact of "
+            "kernels/output_scoring loaded through the official kernels loader (K5): set "
+            "CORE_EVAL_LOCAL_KERNELS=<built artifact path>; no artifact is bundled and no "
+            "runtime compilation is performed"
+        )
+    try:
+        from kernels import get_local_kernel  # official HF kernels loader (K5)
+    except Exception as e:
+        raise UnsupportedBackendError(
+            f"CORE_EVAL_LOCAL_KERNELS={local!r} set but the official `kernels` loader is "
+            f"not importable: {e}"
+        ) from e
+    candidates = [Path(local)]
+    sub = Path(local) / "kernels" / "output_scoring"
+    if sub.is_dir():
+        candidates.append(sub)
+    last: Optional[Exception] = None
+    for cand in candidates:
+        try:
+            pkg = get_local_kernel(cand)
+        except Exception as e:
+            last = e
+            continue
+        ops = _artifact_ops(pkg)
+        if ops is not None:
+            return ops, str(cand)
+        last = UnsupportedBackendError(
+            f"artifact at {cand} does not expose candidate_scores/state_lse/state_argmax"
+        )
+    raise UnsupportedBackendError(
+        f"official get_local_kernel failed for all candidate paths "
+        f"{[str(c) for c in candidates]} (K5 build pending?): {last}"
+    ) from last
+
+
+class CudaScoringBackend:
+    """Reviewed S2a/S2b output-scoring kernel backend (CUDA devices only).
+
+    Connects the kernel ops to the actual selected hidden states (no full
+    projection, no second trunk forward): exact conditional NLL per actual
+    target via :func:`exact_state_lse` (ONE streamed full trimmed-vocab LSE per
+    UNIQUE predictor state, reused across all its targets) plus the S2a
+    candidate op for the per-pair target logits; rank mode = the candidate op
+    only (``n_lse == 0``); LM decisions via :func:`exact_lm_argmax` on the
+    selected states.  The kernel extension is the K5-built local artifact
+    (``CORE_EVAL_LOCAL_KERNELS`` + ``get_local_kernel``) injected into the
+    reviewed host module, whose plans/routing/stats then drive the artifact
+    kernels; a tiny warmup dispatch at load separates load errors from
+    per-batch exec errors and surfaces the original error chained.
+    """
+
+    name = "cuda"
+
+    def __init__(self, *, device=None):
+        dev = torch.device(device) if device is not None else torch.device("cuda")
+        cuda_ok = False
+        try:
+            cuda_ok = bool(torch.cuda.is_available()) and torch.cuda.device_count() > 0
+        except Exception:
+            cuda_ok = False
+        if dev.type != "cuda" or not cuda_ok:
+            raise UnsupportedBackendError(
+                f"scoring_backend='cuda' dispatches the reviewed S2a/S2b output-scoring CUDA "
+                f"kernels, which execute ONLY on CUDA devices; got device={dev}, "
+                f"torch.cuda.is_available()={cuda_ok}; use scoring_backend='torch' (the S1 "
+                "native/reference path) on this hardware — no fallback is performed silently"
+            )
+        self.device = dev
+        self.module = _load_reviewed_output_scoring_module()
+        ops, self.artifact = _load_k5_artifact_ops()
+        self.impl = f"k5-local-artifact({self.artifact})"
+        # the K5 artifact provides the extension ops; inject it into the reviewed
+        # host module so its plans/routing/stats drive the artifact kernels
+        self.module._ext = ops
+        self.module._get_extension = lambda: ops
+        self._warmup()
+
+    def _warmup(self) -> None:
+        """One tiny dispatch per op at load: proves the artifact kernels really
+        execute and surfaces original errors chained, before any batch."""
+        try:
+            d = 8
+            h = torch.zeros(2, d, device=self.device)
+            w = torch.zeros(4, d, device=self.device)
+            s = torch.tensor([0, 1], dtype=torch.long, device=self.device)
+            t = torch.tensor([0, 1], dtype=torch.long, device=self.device)
+            self.module.candidate_scores(
+                h, w, s, t, valid_vocab=4, compute_dtype=torch.float32, output_dtype=torch.float32
+            )
+            self.module.exact_state_lse(
+                h, w, valid_vocab=4, compute_dtype=torch.float32, output_dtype=torch.float32
+            )
+            self.module.exact_lm_argmax(
+                h, w, valid_vocab=4, compute_dtype=torch.float32, output_dtype=torch.float32
+            )
+        except Exception as e:
+            raise UnsupportedBackendError(
+                f"cuda scoring backend load/exec probe failed (artifact={self.artifact}): "
+                f"{type(e).__name__}: {e}"
+            ) from e
+        self._warmup_calls = int(self.module.kernel_stats()["kernel_calls"])
+
+    def _head_kwargs(self, head: NativeHead) -> dict:
+        return dict(
+            bias=head.bias,
+            valid_vocab=head.valid_vocab,
+            compute_dtype=head.compute_dtype,
+            output_dtype=head.output_dtype,
+            softcap=head.softcap,
+        )
+
+    def event_scores(self, hidden, head, pairs, *, mode, audit):
+        """Per-event scores from the S2a/S2b kernels: exact ``nll =
+        lse[state] - logit[state, target]`` (one LSE per unique state) or the
+        negated candidate logit in rank mode (zero LSE)."""
+        head.validate()
+        mod = self.module
+        s = torch.as_tensor(pairs[:, 0], dtype=torch.long, device=hidden.device)
+        t = torch.as_tensor(pairs[:, 1], dtype=torch.long, device=hidden.device)
+        kw = self._head_kwargs(head)
+        if mode == "exact":
+            if pairs.shape[0] == 0:
+                return torch.empty(0, dtype=head.output_dtype, device=hidden.device)
+            res = mod.exact_token_nll(hidden, head.weight, s, t, **kw)
+            audit.n_lse += int(res.plan.n_lse)  # == n_unique_states: one per unique state
+            audit.n_full_projections += 1
+            audit.n_states_projected += int(res.plan.n_unique_states)
+            audit.vocab_per_projection = head.vocab_size
+            audit.n_events += int(res.plan.n_pairs)
+            audit.event_scores = res.nll
+            return res.nll
+        res = mod.candidate_scores(hidden, head.weight, s, t, **kw)
+        n_uniq_cands = int(torch.unique(t).numel()) if t.numel() else 0
         audit.n_candidate_projections += 1
-        audit.n_states_projected += int(used_states.numel())
-        audit.n_candidate_rows_projected += int(uniq_cands.numel())
-        audit.n_events += all_pairs.shape[0]
+        audit.n_states_projected += int(res.plan.n_states)
+        audit.n_candidate_rows_projected += n_uniq_cands
+        audit.n_events += int(res.plan.n_pairs)
+        event_scores = -res.logits.to(head.output_dtype)
         audit.event_scores = event_scores
-        sums = torch.zeros(n_slots, dtype=head.output_dtype, device=hidden.device)
-        if n_slots > 0 and event_scores.shape[0] > 0:
-            sums.index_add_(0, slot, event_scores)
-        with torch.no_grad():
-            means = sums / counts
+        return event_scores
 
-    # Per-question option score tensors and on-device winners (first wins ties).
-    option_scores: list[torch.Tensor] = []
-    winner_parts: list[torch.Tensor] = []
-    offset = 0
-    inf = torch.tensor(float("inf"), dtype=head.output_dtype, device=hidden.device)
-    for q in specs:
-        n = len(q.options)
-        s = means[offset : offset + n]
-        option_scores.append(s)
-        if n == 0:
-            winner_parts.append(torch.tensor([-1], dtype=torch.long, device=hidden.device))
-        else:
-            decision = torch.where(torch.isnan(s), inf, s)
-            winner_parts.append(decision.argmin().to(torch.long).reshape(1))
-        offset += n
-    winners = (
-        torch.cat(winner_parts)
-        if winner_parts
-        else torch.empty(0, dtype=torch.long, device=hidden.device)
-    )
-    return ScoringResult(
-        kind=RESULT_NLL if mode == "exact" else RESULT_RANKING_PROXY,
-        question_ids=tuple(q.question_id for q in specs),
-        option_scores=option_scores,
-        winners=winners,
-        audit=audit,
-    )
+    def lm_matches(self, hidden, head, pairs):
+        """Native LM greedy argmax per unique state (streamed, first index wins
+        ties), matched against the actual targets — no repeated trunk pass."""
+        head.validate()
+        if pairs.shape[0] == 0:
+            return torch.empty(0, dtype=torch.bool, device=hidden.device)
+        am = self.module.exact_lm_argmax(hidden, head.weight, **self._head_kwargs(head)).argmax
+        s = torch.as_tensor(pairs[:, 0], dtype=torch.long, device=hidden.device)
+        t = torch.as_tensor(pairs[:, 1], dtype=torch.long, device=hidden.device)
+        return am[s] == t
+
+    def stats(self) -> dict:
+        ks = self.module.kernel_stats()
+        return {
+            "backend": self.name,
+            "impl": self.impl,
+            "requested": self.name,
+            "fallback_reason": None,
+            "artifact": self.artifact,
+            "kernel_calls": int(ks["kernel_calls"]),
+            "candidate_calls": int(ks["candidate_calls"]),
+            "lse_calls": int(ks["lse_calls"]),
+            "argmax_calls": int(ks["argmax_calls"]),
+            "last_dispatch": ks["last_dispatch"],
+            "warmup_kernel_calls": int(getattr(self, "_warmup_calls", 0)),
+        }
+
+
+def get_scoring_backend(name, *, device=None, strict: bool = True):
+    """Resolve a ``scoring_backend`` name to a scoring backend (I2 dispatch).
+
+    ``"torch"`` -> :class:`TorchScoringBackend` (S1 native/reference, any
+    device); ``"cuda"`` -> :class:`CudaScoringBackend` (S2a/S2b kernels, CUDA
+    devices only, K5 local artifact).  Unknown names raise ``ValueError``;
+    an unavailable ``"cuda"`` backend raises :class:`UnsupportedBackendError`
+    with the original error chained when ``strict`` (the default); with
+    ``strict=False`` it falls back to the torch backend and records the actual
+    used backend + reason in ``stats()["fallback_reason"]``.
+    """
+    if name == "torch":
+        return TorchScoringBackend()
+    if name == "cuda":
+        try:
+            return CudaScoringBackend(device=device)
+        except UnsupportedBackendError as e:
+            if strict:
+                raise
+            b = TorchScoringBackend()
+            b.fallback_reason = (
+                f"requested scoring_backend='cuda' is unavailable ({e}); using the S1 "
+                "torch/native reference scoring path"
+            )
+            return b
+    raise ValueError(f"unknown scoring_backend {name!r}; supported: {list(SCORING_BACKENDS)}")
 
 
 @dataclass(frozen=True)

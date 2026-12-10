@@ -2343,6 +2343,11 @@ def test_r2_skipped_question_breaks_variance(tmp_path, tok, model):
     assert math.isnan(tr.var_a) and "skipped" in tr.var_reason
     assert not res.stratified.estimable and math.isnan(res.stratified.se)
     assert res.stratified.interval95 is None
+    combined = combine_results([
+        evaluate(model, tok, (art, "full"), device="cpu", attention_backend="native",
+                 ranks="hand", stratified_cap=2, rank_id=r, world_size=2) for r in range(2)])
+    assert combined.warnings == res.warnings
+    assert not combined.stratified.estimable and combined.stratified.n_selected == 2
     correct = {a.question_id: a.correct for a in res.audit}
     exp_a = 1.0 if correct["mcrop/1"] else 0.0
     assert tr.a_hat_t == pytest.approx(exp_a) and tr.raw_a_t == pytest.approx(exp_a)
@@ -2399,16 +2404,18 @@ def test_r2_alpha_weights_0_1_intermediate_and_no_extra_forward(strat_artifact, 
           f"forwards alpha-run {ra.counts.forwards} == stock {r_full.counts.forwards}")
 
 
-def test_r2_distributed_combine_stratified(strat_artifact, tok, model):
+@pytest.mark.parametrize("cap", [2, 4, 99])
+def test_r2_distributed_combine_stratified(strat_artifact, tok, model, cap):
     W = 2
     ranks_res = [
         evaluate(model, tok, (strat_artifact, "full"), device="cpu", attention_backend="native",
-                 ranks="hand", stratified_cap=4, rank_id=r, world_size=W)
+                 ranks="hand", stratified_cap=cap, rank_id=r, world_size=W)
         for r in range(W)
     ]
+    ranks_res[0].warnings.append("rank-local diagnostic")
     comb = combine_results(ranks_res)
     single = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
-                      attention_backend="native", ranks="hand", stratified_cap=4)
+                      attention_backend="native", ranks="hand", stratified_cap=cap)
     assert comb.selection == "stratified" and comb.stratified is not None
     assert comb.core == single.core
     # merged per-stratum counts sum to the single-rank totals; estimators recomputed
@@ -2418,12 +2425,14 @@ def test_r2_distributed_combine_stratified(strat_artifact, tok, model):
                (sr.n_selected, sr.n_evaluated, sr.n_correct)
         assert tr.a_hat_t == pytest.approx(sr.a_hat_t)
         assert tr.c_t == pytest.approx(sr.c_t)
-        assert tr.var_a == pytest.approx(sr.var_a)
+        assert tr.var_a == pytest.approx(sr.var_a, nan_ok=True)
     assert comb.stratified.c_alpha == pytest.approx(single.stratified.c_alpha)
-    assert comb.stratified.var == pytest.approx(single.stratified.var)
+    assert comb.stratified.var == pytest.approx(single.stratified.var, nan_ok=True)
     assert comb.stratified.estimable == single.stratified.estimable
     assert comb.stratified.rank_content_sha256 == single.stratified.rank_content_sha256
-    assert comb.stratified.n_selected == single.stratified.n_selected == 12
+    assert comb.stratified.n_selected == single.stratified.n_selected == {2: 6, 4: 12, 99: 14}[cap]
+    assert comb.stratified.warnings == single.stratified.warnings
+    assert comb.warnings == ["rank-local diagnostic", *single.warnings]
     print(f"R2 distributed: W=2 combined c_alpha={comb.stratified.c_alpha:.6f} == single-rank "
           f"{single.stratified.c_alpha:.6f}, var={comb.stratified.var:.6f}, "
           f"n_selected={comb.stratified.n_selected}")

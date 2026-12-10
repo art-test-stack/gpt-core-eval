@@ -1745,7 +1745,9 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
         audit.sort(key=lambda rec: rec.question_id)
     skipped = [s for r in results for s in r.skipped]
     cropped = [c for r in results for c in r.cropped]
-    warnings = [w for r in results for w in r.warnings]
+    # Stratified notices are derived from counts and regenerated globally below.
+    warnings = [w for r in results for w in r.warnings
+                if r.stratified is None or w not in r.stratified.warnings]
 
     # R2: merge per-rank stratified reports by summing per-stratum counts and
     # re-running the SAME estimator finalization (no inference involved)

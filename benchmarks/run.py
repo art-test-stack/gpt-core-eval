@@ -1420,8 +1420,7 @@ def build_r3_artifact(workdir: Path, rows_per_task: int, configs=("full", "cap16
 
 def _hash_bow(text: str, dim: int):
     """Deterministic hashed bag-of-words (sha256, process-independent) over the
-    prompt text: char 3-grams + whole words.  Prompt text only — the R1 pipeline
-    never reads choices/gold/full, so no answer leakage into embeddings."""
+    raw question/context text: char 3-grams + whole words."""
     import numpy as np
 
     v = np.zeros(dim, dtype=np.float64)
@@ -1437,12 +1436,12 @@ def _hash_bow(text: str, dim: int):
 
 def build_r3_embeddings(artifact: Path, out_npz: Path, dim: int) -> dict:
     """Supplied embedding matrix (R1 ``matrix:<path.npz>``) over the full
-    config's question IDs, built from the ``prompt`` column only."""
+    config's question IDs and verified raw question/context text."""
     import numpy as np
 
     from dataset import rank as R
 
-    _manifest, tasks = R.load_population(artifact, "full", columns=("task", "question_id", "prompt"))
+    manifest, tasks = R.load_population(artifact, "full")
     qids, rows = [], []
     for _t, entries in tasks.items():
         for qid, prompt in entries:
@@ -1458,9 +1457,9 @@ def build_r3_embeddings(artifact: Path, out_npz: Path, dim: int) -> dict:
         "dim": int(dim),
         "n_question_ids": len(qids),
         "sha256": hashlib.sha256(out_npz.read_bytes()).hexdigest(),
-        "preprocessing": ("sha256-hashed bag-of-words (char 3-grams + words) over the "
-                          "full-config 'prompt' column only; R1 L2-normalizes; "
-                          "choices/gold/full are never read (no answer leakage)"),
+        "rank_text_sha256": manifest["rank_text"]["sha256"],
+        "preprocessing": ("sha256-hashed bag-of-words (char 3-grams + words) over verified "
+                          "raw MC queries, LM contexts and sorted unlabeled schema contexts; R1 L2-normalizes"),
     }
 
 
@@ -1556,24 +1555,47 @@ def _r3_cell_record(res, arm, cap, seed, name, seconds):
     }
 
 
+def _r3_point_reasons(cell, expected_tasks):
+    """Explain why a seed lacks a complete point estimate, independently of SE."""
+    reasons = []
+    if set(cell["per_task"]) != set(expected_tasks):
+        reasons.append("task population mismatch")
+    for task, result in cell["per_task"].items():
+        if not result.get("complete", False) or result.get("missing_strata") or result.get("uncovered_strata"):
+            reasons.append(f"{task}: incomplete stratum coverage")
+        if result.get("n_skipped", 0) or result["n_evaluated"] != result["n_selected"]:
+            reasons.append(f"{task}: selected questions skipped")
+        if not math.isfinite(result["c_t"]):
+            reasons.append(f"{task}: nonfinite point estimate")
+    if cell["counts"]["questions_skipped"]:
+        reasons.append("selected questions skipped")
+    if not all(math.isfinite(cell[key]) for key in ("estimate_core_alpha0", "estimate_core_alpha1")):
+        reasons.append("nonfinite aggregate point estimate")
+    return reasons
+
+
 def _r3_cell_stats(cells, truth, runtime_cells=None):
-    """Aggregate one (arm, cap) across SEEDS (``cells`` holds ONE cell per seed
+    """Aggregate one (arm, cap) across matched complete SEEDS (``cells`` holds ONE cell per seed
     — the timing repeats are not independent samples and must not enter
     bias/variance/coverage; ``runtime_cells`` holds all repeats and is used for
-    the runtime stats only): bias/variance/RMSE of the alpha=0 CORE estimate
+    runtime/work stats only): bias/variance/RMSE of the alpha=0 CORE estimate
     vs the full-population truth, alpha=1 error, mean reported SE, 95%
-    interval coverage when estimable, per-task bias/RMSE and per-task interval
-    coverage, runtime and matched-compute counts."""
+    interval coverage when independently eligible, per-task bias/RMSE and interval
+    coverage. Runtime and actual work use every measured cell, including excluded seeds."""
     n = len(cells)
     runtime_cells = runtime_cells if runtime_cells is not None else cells
     errs = [c["estimate_core_alpha0"] - truth["core"] for c in cells]
-    bias = sum(errs) / n
+    bias = sum(errs) / n if n else float("nan")
     var = (sum((e - bias) ** 2 for e in errs) / (n - 1)) if n > 1 else float("nan")
-    rmse = math.sqrt(sum(e * e for e in errs) / n)
+    rmse = math.sqrt(sum(e * e for e in errs) / n) if n else float("nan")
     errs1 = [c["estimate_core_alpha1"] - truth["core_alpha1"] for c in cells]
-    bias1 = sum(errs1) / n
-    rmse1 = math.sqrt(sum(e * e for e in errs1) / n)
-    est = [c for c in cells if c["estimable"] and c["interval95"] is not None]
+    bias1 = sum(errs1) / n if n else float("nan")
+    rmse1 = math.sqrt(sum(e * e for e in errs1) / n) if n else float("nan")
+    est = [c for c in cells if c["estimable"] and c["interval95"] is not None
+           and c["se"] is not None and math.isfinite(c["se"])
+           and all(math.isfinite(bound) for bound in c["interval95"])
+           and ((c["se"] > 0 and c["interval95"][0] < c["interval95"][1])
+                or c["n_selected"] == c["n_population"])]
     mean_se = (sum(c["se"] for c in est) / len(est)) if est else float("nan")
     # containment with a small numerical tolerance: a census cell (se == 0)
     # recomputes the truth through a different float path (stratum-weighted
@@ -1588,15 +1610,14 @@ def _r3_cell_stats(cells, truth, runtime_cells=None):
     per_task = {}
     for t, tt in truth["per_task"].items():
         te = [c["per_task"][t]["c_t"] - tt["c_t"] for c in cells if t in c["per_task"]]
-        if not te:
-            continue
-        tb = sum(te) / len(te)
-        tr = math.sqrt(sum(e * e for e in te) / len(te))
+        tb = sum(te) / len(te) if te else float("nan")
+        tr = math.sqrt(sum(e * e for e in te) / len(te)) if te else float("nan")
         iv = []
         for c in cells:
             pt = c["per_task"].get(t)
-            if pt and pt.get("complete") and pt.get("var_a") == pt.get("var_a") \
-                    and pt.get("n_evaluated", 0) > 0 and pt.get("b_t", 0.0) != 1.0:
+            if pt and pt.get("complete") and math.isfinite(pt.get("var_a", float("nan"))) \
+                    and pt.get("n_evaluated", 0) > 0 and pt.get("b_t", 0.0) != 1.0 \
+                    and (pt["var_a"] > 0 or pt["n_evaluated"] == pt["N_t"]):
                 half = 1.959963984540054 * math.sqrt(pt["var_a"]) / (1.0 - pt["b_t"])
                 iv.append(pt["c_t"] - half - 1e-9 <= tt["c_t"] <= pt["c_t"] + half + 1e-9)
         per_task[t] = {
@@ -1607,19 +1628,23 @@ def _r3_cell_stats(cells, truth, runtime_cells=None):
     counts = {}
     for k in ("forwards", "rows", "questions_evaluated", "logical_tokens", "unique_tokens",
               "batches", "head_calls", "max_width", "cropped_rows", "questions_skipped"):
-        vals = sorted(c["counts"][k] for c in cells)
-        counts[k] = {"median": statistics.median(vals), "min": vals[0], "max": vals[-1]}
+        vals = sorted(c["counts"][k] for c in runtime_cells)
+        counts[k] = {"median": statistics.median(vals) if vals else float("nan"),
+                     "min": vals[0] if vals else None, "max": vals[-1] if vals else None}
     return {
         "n_seeds": n,
+        "matched_seeds": [c["seed"] for c in cells],
+        "n_runtime_cells": len(runtime_cells),
         "core_alpha0": {"bias": bias, "variance": var, "rmse": rmse,
                         "mean_reported_se": mean_se, "coverage95": coverage,
                         "n_estimable": len(est)},
         "core_alpha1": {"bias": bias1, "rmse": rmse1},
         "per_task": per_task,
-        "runtime_seconds": {"median": statistics.median(secs), "min": secs[0], "max": secs[-1],
+        "runtime_seconds": {"median": statistics.median(secs) if secs else float("nan"),
+                            "min": secs[0] if secs else None, "max": secs[-1] if secs else None,
                             "individuals": secs},
         "counts": counts,
-        "n_selected_set": sorted({c["n_selected"] for c in cells}),
+        "n_selected_set": sorted({c["n_selected"] for c in runtime_cells}),
     }
 
 
@@ -1657,7 +1682,7 @@ def run_r3(args) -> int:
     artifact = build_r3_artifact(workdir, args.r3_rows_per_task)
     emb = build_r3_embeddings(artifact, workdir / "r3_embeddings.npz", args.r3_embed_dim)
     print(f"[r3] supplied embeddings: {emb['n_question_ids']} ids dim={emb['dim']} "
-          f"sha256={emb['sha256'][:16]}... (prompt column only)", flush=True)
+          f"sha256={emb['sha256'][:16]}... (verified raw question/context text)", flush=True)
 
     ds_full = D.load_prepared(artifact, "full", tokenizer=tok, max_context=args.max_context,
                               cache_dir=workdir / "cache-full", backend="python")
@@ -1803,26 +1828,28 @@ def run_r3(args) -> int:
                   f"(last estimate core0={grid[-1]['estimate_core_alpha0']:.6f})", flush=True)
 
     # -- aggregate stats per (arm, cap) -------------------------------------- #
-    stats = {}
-    for arm in ("random", "stratified"):
-        for cap in caps:
-            cells = [c for c in grid if c["arm"] == arm and c["cap"] == cap]
-            # one cell per SEED for the estimator statistics (repeats are
-            # deterministic duplicates of the same selection, not independent
-            # samples); all repeats feed the runtime stats
-            seen, stat_cells = set(), []
-            for c in cells:
-                if c["seed"] not in seen:
-                    seen.add(c["seed"])
-                    stat_cells.append(c)
-            stats[f"{arm}@cap{cap}"] = _r3_cell_stats(stat_cells, truth, runtime_cells=cells)
-    # matched-compute check: identical per-task selected counts across arms at
-    # the same cap (n_selected comes from min(cap, N_t), identical by design)
-    matched = {}
+    stats, matched = {}, {}
     for cap in caps:
-        per_arm = {arm: stats[f"{arm}@cap{cap}"]["n_selected_set"] for arm in ("random", "stratified")}
-        matched[f"cap{cap}"] = {"per_arm_n_selected": per_arm,
-                                "equal_across_arms": per_arm["random"] == per_arm["stratified"]}
+        measured, first = {}, {}
+        for arm in ("random", "stratified"):
+            measured[arm] = [c for c in grid if c["arm"] == arm and c["cap"] == cap]
+            first[arm] = {}
+            for cell in measured[arm]:
+                first[arm].setdefault(cell["seed"], cell)
+        reasons = {seed: {arm: _r3_point_reasons(first[arm][seed], truth["per_task"])
+                          for arm in first} for seed in seeds}
+        eligible = [seed for seed, reason in reasons.items() if not any(reason.values())]
+        for arm in first:
+            stats[f"{arm}@cap{cap}"] = _r3_cell_stats(
+                [first[arm][seed] for seed in eligible], truth, runtime_cells=measured[arm])
+        per_arm = {arm: stats[f"{arm}@cap{cap}"]["n_selected_set"] for arm in first}
+        matched[f"cap{cap}"] = {
+            "per_arm_n_selected": per_arm,
+            "equal_across_arms": per_arm["random"] == per_arm["stratified"],
+            "matched_point_estimate_seeds": eligible,
+            "excluded_point_estimate_seeds": {seed: reason for seed, reason in reasons.items()
+                                               if any(reason.values())},
+        }
         if per_arm["random"] != per_arm["stratified"]:
             failures.append(f"cap {cap}: n_selected differs across arms {per_arm} (matched caps broken)")
 
@@ -1867,15 +1894,16 @@ def run_r3(args) -> int:
                            "replacement; the R2 estimator reduces to the SRSWOR sample mean "
                            "with finite-population variance"),
             "stratified_arm": ("R1 nested ranks from k-means strata over supplied hashed-BoW "
-                               "embeddings of the prompt column only (no gold/choices/full)"),
+                               "embeddings of verified raw question/context text, with rank-text and matrix digests"),
             "stock_protocol": ("cap16 artifact evaluated separately; its prompts are "
                                "cap-dependent by construction and are NOT part of the fair "
                                "comparison"),
             "no_adaptive_allocation": True,
-            "metrics": ("error vs full-population truth: bias/variance/RMSE of the alpha=0 "
+            "metrics": ("matched seeds with complete point estimates in both arms: error vs full-population "
+                        "truth, bias/variance/RMSE of the alpha=0 "
                         "CORE estimate (alpha=1 also recorded), mean reported SE, 95% "
                         "interval coverage when estimable, per-task bias/RMSE + coverage, "
-                        "runtime (median of timed repeats) and execution counts"),
+                        "runtime and execution counts from all measured cells"),
         },
         "artifact": {"path": str(artifact),
                      "full_fingerprint": ds_full.manifest_fingerprint,

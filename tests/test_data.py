@@ -1139,3 +1139,294 @@ def test_d3_rust_dispatch_and_measured_cold_warm_collation(tmp_path, d3_rust_bin
           % (s_cold.parquet_rows_read, s_cold.parquet_files_hashed, s_cold.tokenize_calls,
              s_cold.tokenized_sequences, s_cold.cache_writes, s_warm.parquet_rows_read, s_warm.tokenize_calls,
              s_cli.rust_convert_seconds * 1e3, s_mod.rust_convert_seconds * 1e3))
+
+
+# ---------------------------------------------------------------------------
+# R2 — R1 rank sidecar read/validate/select (core_eval.data.load_rank_sidecar)
+# ---------------------------------------------------------------------------
+
+#: deterministic hand-specified sidecar rows: taskA N_t=4 in 2 strata of 2
+#: (ranks interleaved 1..4), taskB N_t=2 in a single stratum.
+RANK_ROWS = [
+    dict(task="taskA", question_id="taskA/0", stratum=0, rank=1),
+    dict(task="taskA", question_id="taskA/1", stratum=1, rank=2),
+    dict(task="taskA", question_id="taskA/2", stratum=0, rank=3),
+    dict(task="taskA", question_id="taskA/3", stratum=1, rank=4),
+    dict(task="taskB", question_id="taskB/0", stratum=0, rank=1),
+    dict(task="taskB", question_id="taskB/1", stratum=0, rank=2),
+]
+
+RANK_TASKS = [
+    dict(task="taskA", type="mc", dataset_uri="a.jsonl", N_t=4, n_selected=4, random_baseline=0.5),
+    dict(task="taskB", type="mc", dataset_uri="b.jsonl", N_t=2, n_selected=2, random_baseline=0.5),
+]
+
+
+def rank_rows_artifact() -> list[dict]:
+    """C1 rows whose question IDs match RANK_ROWS exactly (full config)."""
+    rows = []
+    for i in range(4):
+        rows.append(dict(task="taskA", question_id=f"taskA/{i}", source_index=i, type="mc",
+                         prompt=f"A{i}? ", choices=[f"A{i}? x", f"A{i}? y"], gold=0, full="",
+                         demo_ids=[], delimiter=" "))
+    for i in range(2):
+        rows.append(dict(task="taskB", question_id=f"taskB/{i}", source_index=i, type="mc",
+                         prompt=f"B{i}? ", choices=[f"B{i}? x", f"B{i}? y"], gold=0, full="",
+                         demo_ids=[], delimiter=" "))
+    return rows
+
+
+def _clustering_from_rows(rows: list[dict]) -> list[dict]:
+    by_task: dict[str, list[dict]] = {}
+    for r in rows:
+        by_task.setdefault(r["task"], []).append(r)
+    out = []
+    for task, rs in by_task.items():
+        strata: dict[int, int] = {}
+        for r in rs:
+            strata[r["stratum"]] = strata.get(r["stratum"], 0) + 1
+        out.append({"task": task, "N_t": len(rs), "H_t": len(strata),
+                    "strata": [{"stratum": h, "N": n} for h, n in sorted(strata.items())]})
+    return out
+
+
+def make_rank_sidecar(root, name, rows, *, manifest=None, config="full", seed=0,
+                      meta_overrides=None, write_meta=True, parquet_rows=None) -> Path:
+    """Write an R1-format rank sidecar under ``<root>/ranks/`` (parquet + json).
+
+    The json metadata is built consistently with ``rows`` (clustering strata
+    counts, num_rows, content hash via the SAME algorithm as
+    data.rank_content_hash, per-file sha256); ``meta_overrides`` is a dict of
+    dotted-path overrides for negative tests; ``parquet_rows`` (when given)
+    writes DIFFERENT rows into the parquet than the metadata describes (tamper
+    tests).  Returns the .json path (or the .parquet path when
+    ``write_meta=False``).
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    root = Path(root)
+    rdir = root / "ranks"
+    rdir.mkdir(parents=True, exist_ok=True)
+    schema = pa.schema([
+        ("task", pa.string()), ("question_id", pa.string()),
+        ("stratum", pa.int32()), ("rank", pa.int32()),
+    ])
+    pq_path = rdir / f"{name}.parquet"
+    pq.write_table(pa.Table.from_pylist([dict(r) for r in (parquet_rows or rows)], schema=schema),
+                   pq_path, compression="snappy")
+    if not write_meta:
+        return pq_path
+    meta = {
+        "schema_version": D.RANK_SCHEMA_VERSION,
+        "artifact": "core-eval opt-in stratified sampling ranks (test fixture)",
+        "name": name,
+        "config": config,
+        "seed": seed,
+        "dataset": {
+            "manifest": f"manifests/{config}.json",
+            "config": config,
+            "fingerprint": (manifest or {}).get("fingerprint"),
+            "content_sha256": (manifest or {}).get("content_sha256"),
+            "num_rows": (manifest or {}).get("num_rows"),
+        },
+        "embedding": {"kind": "supplied_matrix", "source": "matrix:test", "model": None,
+                      "revision": None, "dim": 8},
+        "clustering": {"algorithm": "lloyd-kmeans", "tasks": _clustering_from_rows(rows)},
+        "sampling": {"scheme": "nested ranks; cap n selects ranks <= min(n, N_t)", "seed": seed},
+        "num_rows": len(rows),
+        "files": [{"path": f"ranks/{name}.parquet", "sha256": D._sha256_file(pq_path),
+                   "rows": len(rows)}],
+        "content_sha256": D.rank_content_hash(rows),
+        "redistribution_status": "test fixture",
+    }
+    for dotted, value in (meta_overrides or {}).items():
+        cur = meta
+        parts = dotted.split(".")
+        for p in parts[:-1]:
+            cur = cur.setdefault(p, {})
+        cur[parts[-1]] = value
+    jpath = rdir / f"{name}.json"
+    jpath.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return jpath
+
+
+@pytest.fixture()
+def rank_artifact(tmp_path) -> Path:
+    art = make_artifact(tmp_path / "art", "full", None, rank_rows_artifact(), RANK_TASKS)
+    man = D.load_manifest(art, "full")
+    make_rank_sidecar(art, "hand", RANK_ROWS, manifest=man, seed=3)
+    return art
+
+
+def test_r2_rank_sidecar_load_validate_select(rank_artifact):
+    man = D.load_manifest(rank_artifact, "full")
+    # explicit .json path
+    sc = D.load_rank_sidecar(rank_artifact / "ranks" / "hand.json", manifest=man, config="full")
+    assert sc.name == "hand" and sc.seed == 3 and sc.config == "full"
+    assert sc.task_sizes == {"taskA": 4, "taskB": 2}
+    assert sc.strata_sizes == {"taskA": {0: 2, 1: 2}, "taskB": {0: 2}}
+    assert sc.by_task["taskA"]["taskA/0"] == (0, 1)
+    assert sc.by_task["taskA"]["taskA/3"] == (1, 4)
+    assert sc.content_sha256 == D.rank_content_hash(RANK_ROWS)
+    assert sc.dataset_fingerprint == man["fingerprint"]
+    assert sc.dataset_content_sha256 == man["content_sha256"]
+    assert sc.files and sc.files[0]["path"] == "ranks/hand.parquet"
+    # bare name resolved under the artifact root (R1 layout ranks/<name>.json)
+    sc2 = D.load_rank_sidecar(D.resolve_rank_path("hand", rank_artifact), manifest=man)
+    assert sc2.content_sha256 == sc.content_sha256 and sc2.parquet_path == sc.parquet_path
+    # .parquet path picks up the sibling .json metadata
+    sc3 = D.load_rank_sidecar(rank_artifact / "ranks" / "hand.parquet", manifest=man)
+    assert sc3.seed == 3
+    # nested selection: cap n selects ranks <= min(n, N_t), ordered by rank;
+    # every larger cap includes every smaller cap
+    s1, s2, s4, s99 = sc.select(1), sc.select(2), sc.select(4), sc.select(99)
+    assert s1 == {"taskA": ["taskA/0"], "taskB": ["taskB/0"]}
+    assert s2 == {"taskA": ["taskA/0", "taskA/1"], "taskB": ["taskB/0", "taskB/1"]}
+    assert s4 == s99 == {"taskA": ["taskA/0", "taskA/1", "taskA/2", "taskA/3"],
+                        "taskB": ["taskB/0", "taskB/1"]}
+    for t in s99:
+        assert set(s1[t]) <= set(s2[t]) <= set(s4[t])
+    with pytest.raises(DataError):
+        sc.select(0)
+    # stratum_of lookup
+    assert sc.stratum_of("taskA/2") == ("taskA", 0, 3)
+    with pytest.raises(KeyError):
+        sc.stratum_of("nope/0")
+    # bare parquet WITHOUT metadata: permutation still enforced, metadata checks skipped
+    bare = make_rank_sidecar(Path(rank_artifact).parent / "bare", "bare", RANK_ROWS, write_meta=False)
+    sc4 = D.load_rank_sidecar(bare)  # no manifest, no meta
+    assert sc4.meta is None and sc4.seed is None
+    assert sc4.task_sizes == {"taskA": 4, "taskB": 2}
+    assert sc4.select(2)["taskA"] == ["taskA/0", "taskA/1"]
+    print(f"sidecar load ok: tasks={sc.task_sizes} strata={sc.strata_sizes} "
+          f"content={sc.content_sha256[:19]}... nested select verified")
+
+
+def test_r2_rank_sidecar_rejections(rank_artifact, tmp_path):
+    man = D.load_manifest(rank_artifact, "full")
+    good = rank_artifact / "ranks" / "hand.json"
+    D.load_rank_sidecar(good, manifest=man)  # ok
+
+    # swapped ranks in the parquet (still a permutation) but metadata describes the
+    # original rows -> content hash mismatch
+    swapped = [dict(r) for r in RANK_ROWS]
+    swapped[0]["rank"], swapped[1]["rank"] = 2, 1
+    p = make_rank_sidecar(tmp_path / "sw", "sw", RANK_ROWS, manifest=man, parquet_rows=swapped)
+    with pytest.raises(DataError, match="content hash mismatch"):
+        D.load_rank_sidecar(p, manifest=man)
+    # duplicate rank -> not a permutation
+    dup = [dict(r) for r in RANK_ROWS]
+    dup[1]["rank"] = 1
+    p = make_rank_sidecar(tmp_path / "dup", "dup", dup, manifest=man)
+    with pytest.raises(DataError, match="permutation"):
+        D.load_rank_sidecar(p, manifest=man)
+    # duplicate question_id
+    dupid = [dict(r) for r in RANK_ROWS]
+    dupid[1]["question_id"] = "taskA/0"
+    p = make_rank_sidecar(tmp_path / "dupid", "dupid", dupid, manifest=man)
+    with pytest.raises(DataError, match="duplicate question_id"):
+        D.load_rank_sidecar(p, manifest=man)
+    # schema_version
+    p = make_rank_sidecar(tmp_path / "sv", "sv", RANK_ROWS, manifest=man,
+                          meta_overrides={"schema_version": 2})
+    with pytest.raises(DataError, match="schema_version"):
+        D.load_rank_sidecar(p, manifest=man)
+    # dataset fingerprint mismatch vs manifest
+    p = make_rank_sidecar(tmp_path / "fp", "fp", RANK_ROWS, manifest=man,
+                          meta_overrides={"dataset.fingerprint": "other-fp"})
+    with pytest.raises(DataError, match="fingerprint"):
+        D.load_rank_sidecar(p, manifest=man)
+    # strata metadata mismatch vs rows
+    p = make_rank_sidecar(tmp_path / "cl", "cl", RANK_ROWS, manifest=man,
+                          meta_overrides={"clustering.tasks": [{"task": "taskA", "N_t": 4, "H_t": 1,
+                                                               "strata": [{"stratum": 0, "N": 4}]},
+                                                              {"task": "taskB", "N_t": 2, "H_t": 1,
+                                                               "strata": [{"stratum": 0, "N": 2}]}]})
+    with pytest.raises(DataError, match="N_\\(t,h\\)"):
+        D.load_rank_sidecar(p, manifest=man)
+    # file sha256 mismatch in metadata
+    p = make_rank_sidecar(tmp_path / "fs", "fs", RANK_ROWS, manifest=man,
+                          meta_overrides={"files": [{"path": "ranks/fs.parquet", "sha256": "0" * 64, "rows": 6}]})
+    with pytest.raises(DataError, match="sha256 mismatch"):
+        D.load_rank_sidecar(p, manifest=man)
+    # manifest N_t mismatch
+    bad_tasks = [dict(t) for t in RANK_TASKS]
+    bad_tasks[0]["N_t"] = 5
+    art_bad = make_artifact(tmp_path / "art_bad", "full", None, rank_rows_artifact(), bad_tasks)
+    make_rank_sidecar(art_bad, "hand", RANK_ROWS, manifest=D.load_manifest(art_bad, "full"))
+    with pytest.raises(DataError, match="manifest N_t"):
+        D.load_rank_sidecar(art_bad / "ranks" / "hand.json", manifest=D.load_manifest(art_bad, "full"))
+    # task set mismatch between sidecar and manifest
+    p = make_rank_sidecar(tmp_path / "ts", "ts", RANK_ROWS[:4], manifest=man)  # only taskA rows
+    with pytest.raises(DataError, match="task set"):
+        D.load_rank_sidecar(p, manifest=man)
+    # missing files / bad resolve
+    with pytest.raises(DataError):
+        D.load_rank_sidecar(tmp_path / "nope.json", manifest=man)
+    with pytest.raises(DataError):
+        D.resolve_rank_path("does-not-exist", rank_artifact)
+    with pytest.raises(DataError):
+        D.resolve_rank_path("hand")  # bare name without artifact root
+    # tampered parquet on disk (byte flip) -> file sha + content hash mismatch
+    pq = rank_artifact / "ranks" / "hand.parquet"
+    raw = bytearray(pq.read_bytes())
+    raw[len(raw) // 2] ^= 0xFF
+    pq.write_bytes(bytes(raw))
+    with pytest.raises(DataError):
+        D.load_rank_sidecar(good, manifest=man)
+
+
+def test_r2_rank_content_hash_matches_r1(rank_artifact):
+    """Cross-check: data.rank_content_hash is byte-identical to R1's
+    dataset/rank.py implementation, and R1's own validator accepts our sidecar."""
+    pytest.importorskip("numpy", reason="R1 module needs numpy (bench extra)")
+    sys.path.insert(0, str(REPO))
+    from dataset import rank as R1
+
+    assert R1.rank_content_hash(RANK_ROWS) == D.rank_content_hash(RANK_ROWS)
+    assert R1.RANK_COLUMNS == D.RANK_COLUMNS and R1.RANK_SCHEMA_VERSION == D.RANK_SCHEMA_VERSION
+    rep = R1.validate_rank_set(rank_artifact / "ranks" / "hand.json", rank_artifact, config="full")
+    assert rep["ok"], rep["checks"]
+    # R1's own nested selection agrees with the RankSidecar selection
+    rows, _meta = R1.load_rank_sidecar(rank_artifact / "ranks" / "hand.json")
+    sel_r1 = R1.selection_for_cap(rows, 2)
+    sc = D.load_rank_sidecar(rank_artifact / "ranks" / "hand.json",
+                            manifest=D.load_manifest(rank_artifact, "full"))
+    assert {t: list(v) for t, v in sel_r1.items()} == sc.select(2)
+
+
+def test_r2_prepared_fingerprint_independent_of_sidecar(rank_artifact, tmp_path):
+    """Rank-only changes never invalidate prepared rows: adding/replacing a rank
+    sidecar under the artifact root leaves the C2 prepared fingerprint (and the
+    warm cache) untouched."""
+    tok = TinyTokenizer()
+    cache = tmp_path / "cache"
+    s1 = LoadStats()
+    load_prepared(rank_artifact, "full", tokenizer=tok, cache_dir=cache, stats=s1)
+    assert s1.cache_hit is False
+    fp = s1.fingerprint
+    # write a SECOND sidecar with different ranks/seed into the same artifact
+    # (per-task reversed ranks: still a permutation 1..N_t within every task)
+    alt = []
+    n_by_task = {"taskA": 4, "taskB": 2}
+    for r in RANK_ROWS:
+        rr = dict(r)
+        rr["rank"] = n_by_task[r["task"]] - r["rank"] + 1
+        alt.append(rr)
+    make_rank_sidecar(rank_artifact, "alt", alt,
+                      manifest=D.load_manifest(rank_artifact, "full"), seed=9)
+    s2 = LoadStats()
+    load_prepared(rank_artifact, "full", tokenizer=tok, cache_dir=cache, rank_id=7, stats=s2)
+    assert s2.fingerprint == fp and s2.cache_hit is True
+    assert s2.parquet_rows_read == 0 and s2.tokenize_calls == 0
+    # still exactly one cache entry (.corebin only)
+    files = list(cache.iterdir())
+    assert len(files) == 1 and files[0].name == fp + ".corebin"
+    # both sidecars still load and select differently (rank artifact identity is
+    # tracked separately from the prepared fingerprint)
+    man = D.load_manifest(rank_artifact, "full")
+    sc_hand = D.load_rank_sidecar(rank_artifact / "ranks" / "hand.json", manifest=man)
+    sc_alt = D.load_rank_sidecar(rank_artifact / "ranks" / "alt.json", manifest=man)
+    assert sc_hand.content_sha256 != sc_alt.content_sha256
+    assert sc_hand.select(1) != sc_alt.select(1)

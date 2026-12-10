@@ -908,6 +908,10 @@ class PreparedDataset:
         # so downstream (E1) can aggregate without touching raw rendered rows
         self.config: str = ""
         self.task_table: list[dict] = []
+        # manifest content identity (also available on warm cache hits): lets
+        # R2 validate a rank sidecar's dataset fingerprint without any parquet
+        self.manifest_fingerprint: str = ""
+        self.manifest_content_sha256: str = ""
         d = data
         self.n_rows = d.n_rows
         self.strings = d.strings
@@ -1349,6 +1353,8 @@ def load_prepared(
         # downstream aggregation (E1) without any raw rendered-row access
         ds.config = config
         ds.task_table = [dict(t) for t in man.get("tasks", []) if isinstance(t, dict)]
+        ds.manifest_fingerprint = str(man.get("fingerprint") or "")
+        ds.manifest_content_sha256 = str(man.get("content_sha256") or "")
         ds._rank_id = rank_id  # noqa: SLF001 - informational only, not part of fingerprint
         return ds
 
@@ -1369,3 +1375,285 @@ def load_prepared(
     ds = _read_backend(cpath, backend, max_context=max_context, task_types=task_types, strict=strict, stats=stats)
     stats.load_seconds = time.perf_counter() - t0
     return _attach_manifest_identity(ds)
+
+
+# ---------------------------------------------------------------------------
+# R1 rank sidecar loading / validation / nested selection (task R2, opt-in)
+# ---------------------------------------------------------------------------
+#
+# The runtime NEVER imports ``dataset/rank.py`` (dataset rendering is a
+# separate one-time workflow); the small read/validate side of the R1 sidecar
+# contract is re-implemented here over the documented format:
+#
+#   <dataset_dir>/ranks/<name>.parquet   columns: task, question_id, stratum(i32), rank(i32)
+#   <dataset_dir>/ranks/<name>.json      metadata: schema_version, name, config, seed,
+#                                        dataset {fingerprint, content_sha256, num_rows},
+#                                        clustering {tasks: [{task, N_t, H_t, strata:[{stratum, N}]}]},
+#                                        num_rows, files[] sha256, content_sha256
+#
+# The rank content hash algorithm below is byte-identical to R1's
+# ``dataset/rank.py::rank_content_hash`` (verified by tests against R1), so
+# tampering with the parquet is detected here as well.  Loading a sidecar
+# reads only the small parquet + json -- never the rendered rows -- and it is
+# independent of the prepared cache: rank-only changes never invalidate
+# prepared rows (the C2 fingerprint excludes them by design).
+
+RANK_SCHEMA_VERSION = 1
+RANK_COLUMNS = ["task", "question_id", "stratum", "rank"]
+
+
+def _canonical_rank_bytes(row: dict) -> bytes:
+    """Byte-identical to R1 ``dataset/rank.py::canonical_rank_bytes``."""
+    return (
+        json.dumps({k: row[k] for k in RANK_COLUMNS}, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+
+
+def rank_content_hash(rows: Sequence[dict]) -> str:
+    """sha256 over canonical rank rows sorted by (task, rank) — R1-compatible."""
+    h = hashlib.sha256()
+    h.update(
+        json.dumps({"schema_version": RANK_SCHEMA_VERSION, "columns": RANK_COLUMNS},
+                   separators=(",", ":")).encode("utf-8")
+        + b"\n"
+    )
+    for row in sorted(rows, key=lambda r: (r["task"], r["rank"])):
+        h.update(_canonical_rank_bytes(row))
+    return "sha256:" + h.hexdigest()
+
+
+@dataclass(frozen=True)
+class RankSidecar:
+    """A validated R1 rank sidecar keyed by stable question IDs.
+
+    ``by_task`` maps task -> question_id -> (stratum, rank); ``strata_sizes``
+    maps task -> stratum -> N_{t,h} (the FULL stratum population, counted
+    from the validated rows and cross-checked against the metadata);
+    ``task_sizes`` maps task -> N_t (cross-checked against the artifact
+    manifest when given).  Population sizes always come from this verified
+    metadata, never from observed sample counts.
+    """
+
+    name: str
+    path: Path            # metadata .json path (or the .parquet for a bare sidecar)
+    parquet_path: Path
+    by_task: dict[str, dict[str, tuple[int, int]]]
+    strata_sizes: dict[str, dict[int, int]]
+    task_sizes: dict[str, int]
+    seed: int | None
+    config: str
+    dataset_fingerprint: str
+    dataset_content_sha256: str
+    content_sha256: str   # rank content hash ("sha256:...")
+    files: tuple[dict, ...]
+    meta: dict | None
+
+    def select(self, cap: int) -> dict[str, list[str]]:
+        """Nested selection: per task, question IDs with rank <= min(cap, N_t),
+        ordered by rank.  Structural nesting: every larger cap includes every
+        smaller cap's selection."""
+        cap = int(cap)
+        if cap < 1:
+            raise DataError(f"stratified cap must be >= 1, got {cap}")
+        out: dict[str, list[str]] = {}
+        for task, qmap in self.by_task.items():
+            lim = min(cap, len(qmap))
+            sel = sorted((r for r in qmap.items() if r[1][1] <= lim), key=lambda kv: kv[1][1])
+            out[task] = [qid for qid, _ in sel]
+        return out
+
+    def stratum_of(self, question_id: str) -> tuple[str, int, int]:
+        """(task, stratum, rank) for a question ID (KeyError if unknown)."""
+        for task, qmap in self.by_task.items():
+            hit = qmap.get(question_id)
+            if hit is not None:
+                return task, hit[0], hit[1]
+        raise KeyError(question_id)
+
+
+def resolve_rank_path(ranks: str | os.PathLike, artifact_root: str | os.PathLike | None = None) -> Path:
+    """Resolve a rank sidecar reference to a concrete file path.
+
+    ``ranks`` is either an explicit path to a ``<name>.json`` / ``<name>.parquet``
+    file, or a bare sidecar ``name`` resolved as ``<artifact_root>/ranks/<name>.json``
+    (the R1 layout).  Bare names require ``artifact_root``.
+    """
+    s = str(ranks)
+    p = Path(s)
+    if p.suffix in (".json", ".parquet"):
+        if p.is_file():
+            return p
+        raise DataError(f"rank sidecar file not found: {p}")
+    if p.is_file():  # explicit path without a standard suffix
+        return p
+    if artifact_root is None:
+        raise DataError(
+            f"ranks={s!r} is a bare sidecar name but no artifact root is known "
+            "(pass an explicit ranks/<name>.json path when the dataset is a PreparedDataset)"
+        )
+    cand = Path(artifact_root) / "ranks" / f"{s}.json"
+    if not cand.is_file():
+        raise DataError(f"rank sidecar not found: {cand} (bare name {s!r} under {artifact_root})")
+    return cand
+
+
+def load_rank_sidecar(
+    path: str | os.PathLike,
+    *,
+    manifest: dict | None = None,
+    config: str = "full",
+) -> RankSidecar:
+    """Load and strictly validate an R1 rank sidecar (R2 read side).
+
+    Validates: parquet has the RANK_COLUMNS; question IDs are globally unique;
+    ranks are a complete permutation of 1..N_t within every task; stratum
+    population sizes N_{t,h} counted from the rows match the sidecar metadata
+    (when present); the rank content hash and per-file sha256 recompute; when
+    ``manifest`` (the full-config artifact manifest) is given, the task set and
+    per-task N_t match it and the sidecar's recorded dataset fingerprint /
+    content_sha256 match the manifest.  Any violation raises :class:`DataError`.
+    """
+    import pyarrow.parquet as pq
+
+    p = Path(path)
+    if p.suffix == ".json":
+        if not p.is_file():
+            raise DataError(f"rank metadata not found: {p}")
+        try:
+            meta = json.loads(p.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as e:
+            raise DataError(f"rank metadata {p} is not valid JSON: {e}") from e
+        pq_path = p.with_suffix(".parquet")
+    elif p.suffix == ".parquet":
+        pq_path = p
+        meta_path = p.with_suffix(".json")
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else None
+    else:
+        raise DataError(f"rank sidecar must be a .json or .parquet path, got {p}")
+    if not pq_path.is_file():
+        raise DataError(f"rank parquet not found: {pq_path}")
+
+    try:
+        table = pq.read_table(pq_path)
+    except Exception as e:
+        raise DataError(f"rank parquet {pq_path} is unreadable/corrupt: {e}") from e
+    missing = [c for c in RANK_COLUMNS if c not in table.schema.names]
+    if missing:
+        raise DataError(f"rank parquet {pq_path} lacks columns {missing}; expected {RANK_COLUMNS}")
+    rows = table.select(RANK_COLUMNS).to_pylist()
+    for r in rows:
+        r["task"] = str(r["task"])
+        r["question_id"] = str(r["question_id"])
+        r["stratum"] = int(r["stratum"])
+        r["rank"] = int(r["rank"])
+
+    by_task: dict[str, dict[str, tuple[int, int]]] = {}
+    strata_sizes: dict[str, dict[int, int]] = {}
+    seen: set[str] = set()
+    for r in rows:
+        qid = r["question_id"]
+        if qid in seen:
+            raise DataError(f"duplicate question_id in rank sidecar: {qid}")
+        seen.add(qid)
+        qmap = by_task.setdefault(r["task"], {})
+        if qid in qmap:
+            raise DataError(f"duplicate question_id in rank sidecar: {qid}")
+        qmap[qid] = (r["stratum"], r["rank"])
+        ssz = strata_sizes.setdefault(r["task"], {})
+        ssz[r["stratum"]] = ssz.get(r["stratum"], 0) + 1
+    for task, qmap in by_task.items():
+        ranks = sorted(v[1] for v in qmap.values())
+        if ranks != list(range(1, len(qmap) + 1)):
+            raise DataError(
+                f"task {task!r}: ranks are not a complete permutation of 1..{len(qmap)}"
+            )
+        if any(s < 0 for s in strata_sizes[task]):
+            raise DataError(f"task {task!r}: negative stratum id")
+    task_sizes = {t: len(q) for t, q in by_task.items()}
+
+    # ---- metadata cross-checks (when present) ----
+    seed = None
+    ds_fp = ""
+    ds_sha = ""
+    files: tuple[dict, ...] = ()
+    content_sha256 = rank_content_hash(rows)
+    name = p.stem
+    if meta is not None:
+        if not isinstance(meta, dict):
+            raise DataError(f"rank metadata {p} must be a JSON object")
+        if meta.get("schema_version") != RANK_SCHEMA_VERSION:
+            raise DataError(f"unsupported rank schema_version {meta.get('schema_version')!r}")
+        if meta.get("config") not in (None, config):
+            raise DataError(f"rank sidecar built for config {meta.get('config')!r}, expected {config!r}")
+        name = str(meta.get("name") or p.stem)
+        seed = meta.get("seed")
+        if seed is not None:
+            seed = int(seed)
+        ds = meta.get("dataset") or {}
+        ds_fp = str(ds.get("fingerprint") or "")
+        ds_sha = str(ds.get("content_sha256") or "")
+        if meta.get("num_rows") is not None and int(meta["num_rows"]) != len(rows):
+            raise DataError(f"rank metadata num_rows {meta['num_rows']} != {len(rows)} parquet rows")
+        want = meta.get("content_sha256")
+        if want is not None and want != content_sha256:
+            raise DataError(f"rank content hash mismatch: metadata {want} != recomputed {content_sha256}")
+        files = tuple(meta.get("files") or ())
+        base = p.parent
+        for fe in files:
+            fp = Path(fe["path"])
+            fpath = fp if fp.is_absolute() else base / fp.name
+            if not fpath.is_file():
+                raise DataError(f"rank metadata lists missing file {fe['path']}")
+            if "sha256" in fe and _sha256_file(fpath) != fe["sha256"]:
+                raise DataError(f"rank file {fe['path']} sha256 mismatch (tampered)")
+        # strata/population counts in metadata must match the rows
+        cm = {t.get("task"): t for t in (meta.get("clustering") or {}).get("tasks", [])}
+        for task, qmap in by_task.items():
+            tmeta = cm.get(task)
+            if tmeta is None:
+                raise DataError(f"rank metadata missing clustering entry for task {task!r}")
+            if tmeta.get("N_t") is not None and int(tmeta["N_t"]) != len(qmap):
+                raise DataError(
+                    f"task {task!r}: metadata N_t {tmeta['N_t']} != {len(qmap)} rank rows"
+                )
+            meta_counts = {int(s["stratum"]): int(s["N"]) for s in tmeta.get("strata", [])}
+            if meta_counts != strata_sizes[task]:
+                raise DataError(
+                    f"task {task!r}: metadata N_(t,h) {meta_counts} != row counts {strata_sizes[task]}"
+                )
+
+    # ---- manifest cross-checks (when given): verified population sizes ----
+    if manifest is not None:
+        man_tasks = {str(t["task"]): t for t in manifest.get("tasks", []) if isinstance(t, dict)}
+        if set(man_tasks) != set(by_task):
+            raise DataError(
+                f"rank sidecar task set {sorted(by_task)} != manifest task set {sorted(man_tasks)}"
+            )
+        for task, t in man_tasks.items():
+            if t.get("N_t") is not None and int(t["N_t"]) != task_sizes[task]:
+                raise DataError(
+                    f"task {task!r}: manifest N_t {t['N_t']} != rank population {task_sizes[task]}"
+                )
+        if meta is not None:
+            if ds_fp and manifest.get("fingerprint") and ds_fp != manifest.get("fingerprint"):
+                raise DataError(
+                    f"rank sidecar dataset fingerprint {ds_fp} != manifest {manifest.get('fingerprint')}"
+                )
+            if ds_sha and manifest.get("content_sha256") and ds_sha != manifest.get("content_sha256"):
+                raise DataError("rank sidecar dataset content_sha256 != manifest content_sha256")
+
+    return RankSidecar(
+        name=name,
+        path=p,
+        parquet_path=pq_path,
+        by_task=by_task,
+        strata_sizes=strata_sizes,
+        task_sizes=task_sizes,
+        seed=seed,
+        config=config,
+        dataset_fingerprint=ds_fp,
+        dataset_content_sha256=ds_sha,
+        content_sha256=content_sha256,
+        files=files,
+        meta=meta,
+    )

@@ -82,13 +82,49 @@ Eval mode is set for the whole run and the previous train/eval state is
 restored on normal AND exceptional exit.  The package never imports
 ``transformers`` or GPT-Lab — the runtime stays model-agnostic; pass a
 :class:`~core_eval.model.ModelAdapter` as ``model`` for non-HF families.
+
+R2 (opt-in stratified selection, estimators and uncertainty — TODO §12; stock
+protocol is UNCHANGED unless opted in):
+
+* ``evaluate(..., ranks=<sidecar name or path>, stratified_cap=n)`` selects, per
+  task, the prepared full-population rows whose R1 rank is ``<= min(n, N_t)``
+  (nested: larger caps include smaller caps), keyed by stable ``question_id``.
+  Row/option/score identity is preserved (selection happens on the prepared
+  full rows after the cache-first load), and rank-only changes never invalidate
+  the prepared cache (the C2 fingerprint excludes them by design).  The
+  selection protocol, rank artifact fingerprint (content hash + file hashes +
+  dataset fingerprint), cap, seed, and actual sample/population/coverage counts
+  are tracked in :attr:`EvalResult.stratified`; missing strata are reported
+  explicitly and a too-small cap for full stratum coverage is exposed as an
+  incomplete (not falsely unbiased) estimate, never silently filled from other
+  strata.
+* Estimators (computed from the same per-question results — NO extra forward):
+  per task ``a_hat_t = sum_h (N_th/N_t) a_hat_th`` with full population sizes
+  ``N_t``/``N_{t,h}`` from verified sidecar+manifest metadata (never sample
+  counts), ``c_t = (a_hat_t - b_t)/(1 - b_t)``; standard equal-task CORE remains
+  the default.  Opt-in ``alpha`` gives ``w_t(alpha)=N_t^alpha/sum_j(N_j^alpha)``
+  and ``C_alpha = sum_t w_t c_t`` (alpha=0 equal-task, alpha=1
+  population-weighted), labeled separately in :attr:`EvalResult.weighted`;
+  :meth:`EvalResult.core_at_alpha` / :meth:`StratifiedReport.c_at_alpha`
+  recompute another alpha from the same results without inference.  Weights
+  normalize over the explicitly evaluated task set.
+* Finite-population variance per task
+  ``Var(a_hat_t) = sum_h (N_th/N_t)^2 (1 - n_th/N_th) s_th^2 / n_th`` (census
+  strata contribute zero; ``s_th^2`` the binary sample variance), aggregated as
+  ``Var = sum_t (w_t/(1-b_t))^2 Var(a_hat_t)``; SE and a clearly labeled
+  approximate interval are reported only when estimable (n=0 or noncensus n=1
+  strata lack variance info; skipped examples break the fixed-n design).  This
+  SE is ESTIMATION uncertainty of the sampling design only — it does not include
+  numerical kernel drift or model-to-model paired change.  Full-population
+  (cap >= N_t) alpha=0 equals stock full CORE for the same inputs/demos.
 """
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
-from typing import Optional, Sequence
+from typing import Mapping, Optional, Sequence
 
 import torch
 
@@ -119,6 +155,11 @@ __all__ = [
     "ExecutionCounts",
     "QuestionAudit",
     "EvalResult",
+    "StratumReport",
+    "StratifiedTaskReport",
+    "StratifiedReport",
+    "task_weights",
+    "weighted_core_alpha",
     "shard_question_ids",
     "combine_results",
     "evaluate",
@@ -147,6 +188,129 @@ class TaskAggregate:
     c_t: float          # centered score (a_t - b_t) / (1 - b_t)
     N_t: int = 0        # full population from the manifest (informational)
     n_selected: int = 0  # config selection size from the manifest
+
+
+# --------------------------------------------------------------------------- #
+# R2 — stratified estimators, population weighting, finite-population        #
+# variance (opt-in; stock aggregation above is unchanged)                     #
+# --------------------------------------------------------------------------- #
+
+
+def task_weights(n_ts: Mapping[str, int], alpha: float, tasks: Sequence[str]) -> dict[str, float]:
+    """``w_t(alpha) = N_t^alpha / sum_j(N_j^alpha)`` over the explicitly given
+    task set (the evaluated tasks).  ``N_t`` is the FULL population size from
+    verified metadata (manifest/sidecar) — never a sample count.  ``alpha=0``
+    gives equal-task weights 1/|tasks|; ``alpha=1`` population-weighted."""
+    alpha = float(alpha)
+    if alpha < 0:
+        raise EvaluatorError(f"alpha must be >= 0, got {alpha}")
+    sel = list(tasks)
+    if not sel:
+        raise EvaluatorError("task_weights needs a non-empty task set")
+    raw = {t: (1.0 if alpha == 0.0 else float(n_ts.get(t, 0)) ** alpha) for t in sel}
+    s = sum(raw.values())
+    if not s > 0:
+        raise EvaluatorError(f"degenerate weights: sum N_t^{alpha} == 0 over {sel}")
+    return {t: raw[t] / s for t in sel}
+
+
+def weighted_core_alpha(
+    per_task: Mapping[str, TaskAggregate], alpha: float
+) -> tuple[float, dict[str, float]]:
+    """Opt-in weighted CORE ``C_alpha = sum_t w_t c_t`` over the explicitly
+    EVALUATED task set (``n_evaluated > 0``), with ``w_t(alpha)`` from
+    :func:`task_weights` using manifest population sizes ``N_t``.
+
+    ``alpha=0`` reproduces the standard equal-task CORE; ``alpha=1`` is
+    population-weighted centered CORE.  Pure post-processing of per-task
+    results — no inference.  Returns ``(C_alpha, weights)``.
+    """
+    ev = [t for t, ta in per_task.items() if ta.n_evaluated > 0]
+    if not ev:
+        return float("nan"), {}
+    w = task_weights({t: per_task[t].N_t for t in ev}, alpha, ev)
+    c = float(sum(w[t] * per_task[t].c_t for t in ev))
+    return c, w
+
+
+@dataclass
+class StratumReport:
+    """Per-stratum counts and estimate for one task (R2)."""
+
+    stratum: int
+    N_th: int          # full stratum population (verified metadata, not sample)
+    n_selected: int    # planned by the cap (ranks <= min(cap, N_t)) in this shard
+    n_evaluated: int   # actually scored
+    n_correct: int
+    n_skipped: int     # selected but unscorable (crop) — breaks the fixed-n design
+    a_hat_th: float    # stratum accuracy = n_correct / n_evaluated (nan if none)
+
+
+@dataclass
+class StratifiedTaskReport:
+    """Per-task stratified estimate (R2 opt-in protocol)."""
+
+    task: str
+    kind: str
+    N_t: int                 # full task population (manifest, verified vs sidecar)
+    b_t: float               # stock random baseline
+    strata: list[StratumReport]
+    n_selected: int
+    n_evaluated: int
+    n_correct: int
+    n_skipped: int
+    raw_a_t: float           # plain sample accuracy n_correct/n_evaluated (provenance)
+    a_hat_t: float           # stratified estimate sum_h (N_th/N_t) a_hat_th (partial if incomplete)
+    c_t: float               # centered (a_hat_t - b_t)/(1 - b_t)
+    coverage: float          # sum of N_th over cap-covered strata / N_t
+    complete: bool           # every stratum cap-covered and evaluated
+    missing_strata: list[int]    # selected but not evaluated (skipped)
+    uncovered_strata: list[int]  # not entered by the cap (cap too small for full coverage)
+    var_a: float             # finite-population Var(a_hat_t); nan when not estimable
+    var_reason: str          # "" when estimable
+
+
+@dataclass
+class StratifiedReport:
+    """R2 opt-in stratified protocol report (estimation uncertainty only — NOT
+    numerical kernel drift, NOT model-to-model paired change).
+
+    Tracks the selected protocol, the rank artifact fingerprint, cap, seed and
+    the actual sample/population/coverage counts.  ``c_alpha`` is the aggregate
+    ``C_alpha = sum_t w_t c_t`` over the evaluated task set with stratified
+    ``c_t``; ``var``/``se``/``interval95`` are the finite-population sampling
+    uncertainty, reported only when estimable (``estimable``)."""
+
+    protocol: str                      # "stratified"
+    ranks_name: str
+    ranks_path: str
+    rank_content_sha256: str           # rank artifact fingerprint (content hash)
+    rank_files: tuple                  # per-file sha256 records from the sidecar
+    dataset_fingerprint: str
+    dataset_content_sha256: str
+    seed: Optional[int]
+    cap: int                           # stratified per-task cap n
+    alpha: float
+    per_task: dict[str, StratifiedTaskReport]
+    c_alpha: float
+    weights: dict[str, float]
+    var: float                         # aggregate Var(C_alpha); nan if not estimable
+    se: float                          # sqrt(var)
+    interval95: Optional[tuple[float, float]]  # approximate 95% interval, labeled
+    estimable: bool
+    warnings: list[str]
+    n_selected: int                    # total selected questions (this result/shard set)
+    n_population: int                  # total full population over reported tasks
+    sidecar: object = None             # core_eval.data.RankSidecar (for combine_results)
+
+    def c_at_alpha(self, alpha: float) -> float:
+        """Recompute ``C_alpha`` for another alpha from the SAME stratified task
+        results — no inference, no extra forward."""
+        ev = [t for t, r in self.per_task.items() if r.n_evaluated > 0]
+        if not ev:
+            return float("nan")
+        w = task_weights({t: self.per_task[t].N_t for t in ev}, alpha, ev)
+        return float(sum(w[t] * self.per_task[t].c_t for t in ev))
 
 
 @dataclass
@@ -191,7 +355,13 @@ class QuestionAudit:
 
 @dataclass
 class EvalResult:
-    """C7 result: aggregates + execution counts; audit only when requested."""
+    """C7 result: aggregates + execution counts; audit only when requested.
+
+    R2 opt-in fields: ``selection`` is ``"stock"`` unless a rank sidecar was
+    passed; ``stratified`` carries the stratified estimators/uncertainty report
+    (None for the stock protocol); ``weighted`` carries the separately labeled
+    opt-in ``C_alpha`` metric when ``alpha`` was requested (None otherwise).
+    """
 
     core: float
     per_task: dict[str, TaskAggregate]  # task order = manifest order
@@ -207,6 +377,16 @@ class EvalResult:
     rank_id: int
     world_size: int
     load: dict            # loader provenance (fingerprint, cache hit, backend)
+    selection: str = "stock"                        # "stock" | "stratified" (R2 opt-in)
+    stratified: Optional[StratifiedReport] = None   # R2 opt-in report
+    weighted: Optional[dict] = None                 # {"alpha", "C_alpha", "weights", "label"}
+
+    def core_at_alpha(self, alpha: float) -> float:
+        """Recompute the opt-in weighted CORE ``C_alpha`` for another alpha from
+        this result's per-task aggregates — pure post-processing, NO inference
+        (no extra forward).  ``alpha=0`` == the standard equal-task ``core``."""
+        c, _w = weighted_core_alpha(self.per_task, alpha)
+        return c
 
 
 # --------------------------------------------------------------------------- #
@@ -234,7 +414,15 @@ def shard_question_ids(
 
 
 def _load_dataset(dataset, tokenizer, cap, max_context, strict, rank_id):
-    """Resolve ``dataset`` to a PreparedDataset through the D2/D3 runtime loader."""
+    """Resolve ``dataset`` to a PreparedDataset through the D2/D3 runtime loader.
+
+    Returns ``(ds, config, warnings, load, source_root)`` where ``source_root``
+    is the local artifact directory when the dataset was given as a source
+    (None for a ready PreparedDataset or a Hub repo id) — used to resolve bare
+    R2 rank-sidecar names as ``<root>/ranks/<name>.json``.
+    """
+    from pathlib import Path
+
     warnings: list[str] = []
     if isinstance(dataset, PreparedDataset):
         ds = dataset
@@ -256,7 +444,7 @@ def _load_dataset(dataset, tokenizer, cap, max_context, strict, rank_id):
                 raise EvaluatorError(msg)
             warnings.append(msg)
         load = {"source": ds.source, "fingerprint": "", "cache_hit": None, "reader_backend": "given"}
-        return ds, config, warnings, load
+        return ds, config, warnings, load, None
 
     stats = LoadStats()
     if isinstance(dataset, D.ArtifactRef):
@@ -272,6 +460,7 @@ def _load_dataset(dataset, tokenizer, cap, max_context, strict, rank_id):
     if config is None:
         # bare source: select the stock config from cap (cap16/cap500/full)
         config = {16: "cap16", 500: "cap500"}.get(int(cap), "full") if cap is not None else "full"
+    source_root = Path(str(source)) if Path(str(source)).is_dir() else None
     ds = D.load_prepared(
         source, config, tokenizer=tokenizer, max_context=max_context, cap=cap,
         rank_id=rank_id, stats=stats,
@@ -285,7 +474,7 @@ def _load_dataset(dataset, tokenizer, cap, max_context, strict, rank_id):
         "parquet_rows_read": stats.parquet_rows_read,
         "tokenize_calls": stats.tokenize_calls,
     }
-    return ds, config, warnings, load
+    return ds, config, warnings, load, source_root
 
 
 def _native_head(adapter: ModelAdapter, compute_dtype: torch.dtype) -> NativeHead:
@@ -629,6 +818,204 @@ def _core(per_task: dict[str, TaskAggregate]) -> float:
 
 
 # --------------------------------------------------------------------------- #
+# R2 — stratified selection bookkeeping, estimators and finite-pop variance   #
+# --------------------------------------------------------------------------- #
+
+_Z95 = 1.959963984540054  # normal quantile for the labeled approximate interval
+
+
+def _stratified_counts(
+    outcomes: dict[str, tuple[str, str, int, bool, int]],
+    sidecar: "D.RankSidecar",
+    shard_qids: Sequence[str],
+) -> dict[str, dict[int, dict[str, int]]]:
+    """Per task -> per stratum actual counts over this shard's SELECTED questions.
+
+    ``n_selected`` counts selected (rank <= cap) questions of the shard;
+    ``n_evaluated``/``n_correct`` come from the actual outcomes; the rest are
+    ``n_skipped`` (selected but unscorable, e.g. cropped).
+    """
+    counts: dict[str, dict[int, dict[str, int]]] = {}
+    for qid in shard_qids:
+        task, h, _rank = sidecar.stratum_of(qid)
+        c = counts.setdefault(task, {}).setdefault(
+            h, {"n_selected": 0, "n_evaluated": 0, "n_correct": 0, "n_skipped": 0}
+        )
+        c["n_selected"] += 1
+        if qid in outcomes:
+            c["n_evaluated"] += 1
+            c["n_correct"] += 1 if outcomes[qid][3] else 0
+        else:
+            c["n_skipped"] += 1
+    return counts
+
+
+def _finalize_stratified_report(
+    sidecar: "D.RankSidecar",
+    counts: dict[str, dict[int, dict[str, int]]],
+    task_info: Mapping[str, dict],
+    *,
+    alpha: float,
+    proto: dict,
+    warnings: list[str],
+) -> StratifiedReport:
+    """Build the StratifiedReport from per-stratum counts.
+
+    ``task_info``: task -> {"kind", "N_t", "b_t"} (manifest order).  Population
+    sizes ``N_t``/``N_{t,h}`` come from the verified sidecar+manifest metadata,
+    never from sample counts.  Estimators:
+    ``a_hat_t = sum_h (N_th/N_t) a_hat_th`` over evaluated strata (missing strata
+    are reported, never silently estimated from other strata);
+    ``c_t = (a_hat_t - b_t)/(1-b_t)``;
+    ``Var(a_hat_t) = sum_h (N_th/N_t)^2 (1 - n_th/N_th) s_th^2/n_th`` with binary
+    sample variance ``s_th^2 = n p (1-p)/(n-1)``; census strata (n_th == N_th)
+    contribute zero; aggregate ``Var = sum_t (w_t/(1-b_t))^2 Var(a_hat_t)``.
+    """
+    per_task: dict[str, StratifiedTaskReport] = {}
+    rep_warnings: list[str] = []
+    for task, info in task_info.items():
+        strata_N = sidecar.strata_sizes.get(task, {})
+        N_t = int(info.get("N_t") or sidecar.task_sizes.get(task, 0))
+        b_t = float(info.get("b_t", 0.0))
+        kind = str(info.get("kind", ""))
+        crep: dict[int, StratumReport] = {}
+        tcounts = counts.get(task, {})
+        for h in sorted(strata_N):
+            N_th = strata_N[h]
+            c = tcounts.get(h, {"n_selected": 0, "n_evaluated": 0, "n_correct": 0, "n_skipped": 0})
+            n_ev, n_cor = int(c["n_evaluated"]), int(c["n_correct"])
+            a_th = (n_cor / n_ev) if n_ev else float("nan")
+            crep[h] = StratumReport(
+                stratum=h, N_th=N_th,
+                n_selected=int(c["n_selected"]), n_evaluated=n_ev,
+                n_correct=n_cor, n_skipped=int(c["n_skipped"]), a_hat_th=a_th,
+            )
+        n_selected = sum(s.n_selected for s in crep.values())
+        n_evaluated = sum(s.n_evaluated for s in crep.values())
+        n_correct = sum(s.n_correct for s in crep.values())
+        n_skipped = sum(s.n_skipped for s in crep.values())
+        raw_a_t = (n_correct / n_evaluated) if n_evaluated else float("nan")
+        covered = [h for h in crep if crep[h].n_evaluated > 0]
+        if N_t > 0 and covered:
+            a_hat_t = float(sum((crep[h].N_th / N_t) * crep[h].a_hat_th for h in covered))
+        else:
+            a_hat_t = float("nan")
+        missing = sorted(h for h in crep if crep[h].n_selected > 0 and crep[h].n_evaluated == 0)
+        uncovered = sorted(h for h in crep if crep[h].n_selected == 0)
+        complete = bool(strata_N) and not missing and not uncovered
+        coverage = (
+            sum(crep[h].N_th for h in crep if crep[h].n_selected > 0) / N_t if N_t else 0.0
+        )
+        # ---- finite-population variance of a_hat_t ----
+        var_a = float("nan")
+        reason = ""
+        if not strata_N:
+            reason = "task has no strata in the sidecar"
+        elif not complete:
+            reason = (
+                f"incomplete strata coverage (uncovered={uncovered}, missing={missing}): "
+                "estimate is partial, not unbiased; variance not estimable"
+            )
+        elif n_skipped > 0:
+            reason = (
+                f"{n_skipped} selected question(s) skipped (unscorable/cropped): "
+                "fixed-n sampling design broken; variance not estimable"
+            )
+        else:
+            singleton = sorted(
+                h for h in crep if crep[h].n_evaluated != crep[h].N_th and crep[h].n_evaluated == 1
+            )
+            if singleton:
+                reason = f"singleton noncensus strata {singleton} lack variance info (n=1)"
+            elif b_t == 1.0:
+                reason = "random baseline b_t == 1: centering undefined"
+            else:
+                var_a = 0.0
+                for h in crep:
+                    s = crep[h]
+                    if s.n_evaluated == s.N_th:
+                        continue  # census stratum: contributes exactly zero
+                    p = s.a_hat_th
+                    s2 = s.n_evaluated * p * (1.0 - p) / (s.n_evaluated - 1)  # binary sample variance
+                    var_a += (s.N_th / N_t) ** 2 * (1.0 - s.n_evaluated / s.N_th) * s2 / s.n_evaluated
+                reason = ""
+        c_t = _centered(a_hat_t, b_t) if (a_hat_t == a_hat_t and n_evaluated) else float("nan")
+        if uncovered:
+            rep_warnings.append(
+                f"task {task!r}: cap {proto['cap']} does not cover strata {uncovered} "
+                f"(N_th={[crep[h].N_th for h in uncovered]}): stratified estimate is "
+                "INCOMPLETE for this task (limitation exposed, not an unbiased metric)"
+            )
+        if missing:
+            rep_warnings.append(
+                f"task {task!r}: strata {missing} selected but not evaluated (skipped): "
+                "their means are NOT estimated from other strata"
+            )
+        per_task[task] = StratifiedTaskReport(
+            task=task, kind=kind, N_t=N_t, b_t=b_t, strata=list(crep.values()),
+            n_selected=n_selected, n_evaluated=n_evaluated, n_correct=n_correct,
+            n_skipped=n_skipped, raw_a_t=raw_a_t, a_hat_t=a_hat_t, c_t=c_t,
+            coverage=coverage, complete=complete, missing_strata=missing,
+            uncovered_strata=uncovered, var_a=var_a, var_reason=reason,
+        )
+
+    # ---- aggregate over the explicitly evaluated task set ----
+    ev = [t for t, r in per_task.items() if r.n_evaluated > 0]
+    weights: dict[str, float] = {}
+    c_alpha = float("nan")
+    if ev:
+        weights = task_weights({t: per_task[t].N_t for t in ev}, alpha, ev)
+        c_alpha = float(sum(weights[t] * per_task[t].c_t for t in ev))
+    estimable = bool(ev) and all(
+        per_task[t].complete
+        and per_task[t].var_a == per_task[t].var_a
+        and per_task[t].c_t == per_task[t].c_t
+        and per_task[t].b_t != 1.0
+        for t in ev
+    )
+    var = float("nan")
+    if estimable:
+        var = 0.0
+        for t in ev:
+            var += (weights[t] / (1.0 - per_task[t].b_t)) ** 2 * per_task[t].var_a
+    se = math.sqrt(var) if (estimable and var == var and var >= 0) else float("nan")
+    interval95 = (
+        (c_alpha - _Z95 * se, c_alpha + _Z95 * se) if (estimable and se == se) else None
+    )
+    if interval95 is not None:
+        rep_warnings.append(
+            "interval95 is an APPROXIMATE 95% normal interval for the stratified "
+            "estimator under the fixed-n without-replacement design; it is estimation "
+            "uncertainty only (not numerical kernel drift, not paired model change)"
+        )
+    n_selected = sum(r.n_selected for r in per_task.values())
+    n_population = sum(r.N_t for r in per_task.values())
+    return StratifiedReport(
+        protocol="stratified",
+        ranks_name=str(proto["ranks_name"]),
+        ranks_path=str(proto["ranks_path"]),
+        rank_content_sha256=str(proto["rank_content_sha256"]),
+        rank_files=tuple(proto.get("rank_files") or ()),
+        dataset_fingerprint=str(proto.get("dataset_fingerprint") or ""),
+        dataset_content_sha256=str(proto.get("dataset_content_sha256") or ""),
+        seed=proto.get("seed"),
+        cap=int(proto["cap"]),
+        alpha=float(alpha),
+        per_task=per_task,
+        c_alpha=c_alpha,
+        weights=weights,
+        var=var,
+        se=se,
+        interval95=interval95,
+        estimable=estimable,
+        warnings=rep_warnings,
+        n_selected=n_selected,
+        n_population=n_population,
+        sidecar=sidecar,
+    )
+
+
+# --------------------------------------------------------------------------- #
 # Public evaluator                                                            #
 # --------------------------------------------------------------------------- #
 
@@ -649,6 +1036,9 @@ def evaluate(
     audit: bool = False,
     rank_id: int = 0,
     world_size: int = 1,
+    ranks: str | None = None,
+    stratified_cap: int | None = None,
+    alpha: float | None = None,
 ) -> EvalResult:
     """Evaluate an in-memory causal LM on one prepared CORE dataset/config.
 
@@ -663,6 +1053,16 @@ def evaluate(
     contiguous shared-prefix batches (L1 ``plan_packed``) — both share the
     same single scoring/result-reduction path and give the same stock CORE
     within float rounding.
+
+    R2 opt-in (stock protocol unchanged when omitted): ``ranks`` is an R1 rank
+    sidecar name (``<artifact_root>/ranks/<name>.json``) or explicit path; with
+    ``stratified_cap=n`` the evaluator selects, per task, the full-population
+    prepared rows with rank ``<= min(n, N_t)`` (nested).  Requires the ``full``
+    config with ``cap=None`` (R1 sidecars are keyed to the full rendered
+    dataset).  ``alpha`` (>=0) additionally records the separately labeled
+    weighted metric ``C_alpha`` over the evaluated tasks (``alpha=0`` == stock
+    equal-task CORE; recompute any alpha later via :meth:`EvalResult.core_at_alpha`
+    without inference).
     """
     if strategy not in ("ordinary", "packed"):
         raise EvaluatorError(f"strategy must be 'ordinary' or 'packed', got {strategy!r}")
@@ -693,6 +1093,22 @@ def evaluate(
         cap = int(cap)
         if cap == -1:
             cap = None
+    # R2 opt-in parameter validation
+    if alpha is not None:
+        alpha = float(alpha)
+        if not alpha >= 0:
+            raise EvaluatorError(f"alpha must be >= 0, got {alpha}")
+    sidecar = None
+    selected_order: list[str] | None = None
+    if ranks is not None:
+        if stratified_cap is None:
+            raise EvaluatorError(
+                "ranks=... requires stratified_cap=n (per-task cap selecting ranks "
+                "<= min(n, N_t) from the full population)"
+            )
+        stratified_cap = int(stratified_cap)
+        if stratified_cap < 1:
+            raise EvaluatorError(f"stratified_cap must be >= 1, got {stratified_cap}")
 
     # -- adapter (already-in-memory model; no transformers/gpt-lab import) -- #
     if isinstance(model, ModelAdapter):
@@ -708,7 +1124,53 @@ def evaluate(
         adapter.model.to(dev)  # explicit device request
 
     # -- one prepared dataset/config through the D2/D3 runtime loader ------- #
-    ds, config, warnings, load = _load_dataset(dataset, tokenizer, cap, max_context, strict, rank_id)
+    ds, config, warnings, load, source_root = _load_dataset(
+        dataset, tokenizer, cap, max_context, strict, rank_id
+    )
+
+    # -- R2 opt-in: load + validate the rank sidecar and select nested ranks - #
+    stratified_proto: dict | None = None
+    if ranks is not None:
+        if config != "full" or cap is not None:
+            raise EvaluatorError(
+                "stratified selection (ranks=...) requires the FULL population: config "
+                f"'full' with cap=None/-1 (got config={config!r}, cap={cap!r}); R1 rank "
+                "sidecars are keyed to the full rendered dataset"
+            )
+        rank_path = D.resolve_rank_path(ranks, source_root)
+        manifest_view = {
+            "config": config,
+            "fingerprint": ds.manifest_fingerprint,
+            "content_sha256": ds.manifest_content_sha256,
+            "tasks": ds.task_table,
+        }
+        sidecar = D.load_rank_sidecar(rank_path, manifest=manifest_view, config="full")
+        sel = sidecar.select(stratified_cap)
+        rank_qids = {q for qmap in sidecar.by_task.values() for q in qmap}
+        ds_qids = set(_question_order(ds))
+        if ds_qids != rank_qids:
+            miss = sorted(rank_qids - ds_qids)
+            extra = sorted(ds_qids - rank_qids)
+            msg = (
+                f"rank sidecar ID coverage != full prepared population: "
+                f"{len(miss)} rank IDs missing from data (e.g. {miss[:3]}), "
+                f"{len(extra)} data IDs not in ranks (e.g. {extra[:3]})"
+            )
+            if strict:
+                raise EvaluatorError(msg)
+            warnings.append(msg)
+        task_order = [str(t["task"]) for t in ds.task_table] or sorted(sidecar.by_task)
+        selected_order = [q for t in task_order for q in sel.get(t, [])]
+        stratified_proto = {
+            "ranks_name": sidecar.name,
+            "ranks_path": str(rank_path),
+            "rank_content_sha256": sidecar.content_sha256,
+            "rank_files": sidecar.files,
+            "dataset_fingerprint": sidecar.dataset_fingerprint or ds.manifest_fingerprint,
+            "dataset_content_sha256": sidecar.dataset_content_sha256 or ds.manifest_content_sha256,
+            "seed": sidecar.seed,
+            "cap": stratified_cap,
+        }
 
     # -- strict coverage checks on the full prepared dataset ----------------- #
     all_qids = _question_order(ds)
@@ -730,7 +1192,9 @@ def evaluate(
             )
 
     # -- rank shard: disjoint stable question IDs ----------------------------- #
-    shard = shard_question_ids(all_qids, rank_id, world_size)
+    # R2 opt-in: shard the SELECTED (rank <= cap) questions; stock: shard all.
+    shard_source = selected_order if selected_order is not None else all_qids
+    shard = shard_question_ids(shard_source, rank_id, world_size)
     shard_set = set(shard)
     rows = [ds.row(i) for i in range(ds.n_rows) if ds.question_ids[i] in shard_set]
 
@@ -812,6 +1276,45 @@ def evaluate(
     per_task = _aggregate(outcomes, ds, warnings, strict)
     core = _core(per_task)
 
+    # -- R2 opt-in: stratified estimators + uncertainty from the SAME results - #
+    # (pure post-processing of per-question outcomes — NO extra forward)
+    stratified_report: Optional[StratifiedReport] = None
+    selection = "stock"
+    if ranks is not None and sidecar is not None and stratified_proto is not None:
+        selection = "stratified"
+        assert selected_order is not None
+        scounts = _stratified_counts(outcomes, sidecar, shard)
+        task_info = {
+            str(t["task"]): {
+                "kind": str(t.get("type", "")),
+                "N_t": int(t.get("N_t", 0) or 0),
+                "b_t": float(t.get("random_baseline", 0.0)),
+            }
+            for t in ds.task_table
+            if isinstance(t, dict)
+        }
+        for task, N_t in sidecar.task_sizes.items():
+            task_info.setdefault(task, {"kind": "", "N_t": N_t, "b_t": 0.0})
+        stratified_report = _finalize_stratified_report(
+            sidecar, scounts, task_info,
+            alpha=alpha if alpha is not None else 0.0,
+            proto=stratified_proto, warnings=warnings,
+        )
+        warnings.extend(stratified_report.warnings)
+    weighted: Optional[dict] = None
+    if alpha is not None:
+        c_alpha, w = weighted_core_alpha(per_task, alpha)
+        weighted = {
+            "alpha": alpha,
+            "C_alpha": c_alpha,
+            "weights": w,
+            "label": (
+                f"C_alpha(alpha={alpha}) over evaluated tasks with manifest N_t weights "
+                "(opt-in weighted CORE, labeled separately from the stock equal-task "
+                "result.core; alpha=0 == result.core)"
+            ),
+        }
+
     # -- optional audit records (separate from the timed path) ---------------- #
     audit_records: Optional[list[QuestionAudit]] = None
     if audit:
@@ -871,6 +1374,9 @@ def evaluate(
         rank_id=rank_id,
         world_size=world_size,
         load=load,
+        selection=selection,
+        stratified=stratified_report,
+        weighted=weighted,
     )
 
 
@@ -942,6 +1448,66 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
     skipped = [s for r in results for s in r.skipped]
     cropped = [c for r in results for c in r.cropped]
     warnings = [w for r in results for w in r.warnings]
+
+    # R2: merge per-rank stratified reports by summing per-stratum counts and
+    # re-running the SAME estimator finalization (no inference involved)
+    stratified: Optional[StratifiedReport] = None
+    if any(r.stratified is not None for r in results):
+        if strict and any(r.stratified is None for r in results):
+            raise EvaluatorError(
+                "cannot combine: some ranks have stratified reports and some do not"
+            )
+        base_s = base.stratified
+        assert base_s is not None
+        for r in results:
+            s = r.stratified
+            assert s is not None
+            for f in ("protocol", "ranks_name", "rank_content_sha256", "cap", "alpha"):
+                if getattr(s, f) != getattr(base_s, f):
+                    raise EvaluatorError(
+                        f"cannot combine stratified results with differing {f}: "
+                        f"{getattr(s, f)!r} vs {getattr(base_s, f)!r}"
+                    )
+        merged: dict[str, dict[int, dict[str, int]]] = {}
+        for r in results:
+            for task, tr in (r.stratified.per_task.items()):  # type: ignore[union-attr]
+                for sr in tr.strata:
+                    c = merged.setdefault(task, {}).setdefault(
+                        sr.stratum,
+                        {"n_selected": 0, "n_evaluated": 0, "n_correct": 0, "n_skipped": 0},
+                    )
+                    c["n_selected"] += sr.n_selected
+                    c["n_evaluated"] += sr.n_evaluated
+                    c["n_correct"] += sr.n_correct
+                    c["n_skipped"] += sr.n_skipped
+        task_info = {
+            t: {"kind": tr.kind, "N_t": tr.N_t, "b_t": tr.b_t}
+            for t, tr in base_s.per_task.items()
+        }
+        proto = {
+            "ranks_name": base_s.ranks_name,
+            "ranks_path": base_s.ranks_path,
+            "rank_content_sha256": base_s.rank_content_sha256,
+            "rank_files": base_s.rank_files,
+            "dataset_fingerprint": base_s.dataset_fingerprint,
+            "dataset_content_sha256": base_s.dataset_content_sha256,
+            "seed": base_s.seed,
+            "cap": base_s.cap,
+        }
+        stratified = _finalize_stratified_report(
+            base_s.sidecar, merged, task_info,
+            alpha=base_s.alpha, proto=proto, warnings=warnings,
+        )
+        warnings.extend(stratified.warnings)
+    weighted: Optional[dict] = None
+    if base.weighted is not None:
+        c_alpha, w = weighted_core_alpha(per_task, float(base.weighted["alpha"]))
+        weighted = {
+            "alpha": float(base.weighted["alpha"]),
+            "C_alpha": c_alpha,
+            "weights": w,
+            "label": base.weighted["label"],
+        }
     return EvalResult(
         core=_core(per_task),
         per_task=per_task,
@@ -957,4 +1523,7 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
         rank_id=-1,
         world_size=base.world_size,
         load=base.load,
+        selection=base.selection,
+        stratified=stratified,
+        weighted=weighted,
     )

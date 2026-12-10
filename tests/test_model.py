@@ -799,3 +799,44 @@ def test_metal_override_restored_on_exception_hf_mps_if_available(monkeypatch):
     assert calls["n"] == 2  # the error surfaced from the 2nd layer call, unaltered
     assert "sdpa" not in ALL_ATTENTION_FUNCTIONS._local_mapping  # registry restored
     assert model.training is True                                 # train state restored
+
+
+# ---------------------------------------------------------------------- #
+# I2 — selected-hidden-state dedup (TODO §11 I2)                          #
+# ---------------------------------------------------------------------- #
+
+def test_select_hidden_deduplicates_predictor_states_without_head():
+    """ModelAdapter.select_hidden: one trunk forward's hidden states, flat-indexed
+    by predictor keys, are deduplicated to unique states (first occurrence) with an
+    inverse map — the same op for ordinary (row*W+col) and packed (flat) keys —
+    and NO head call is executed (the full projection stays skipped)."""
+    adapter, model = make_hf_adapter()
+    B, T, D = 2, 6, 32
+    ids = _ids(B, T, adapter.vocab_size)
+    out = adapter.forward_hidden(ids)
+    assert out.stats.trunk_calls == 1
+    hidden = out.hidden  # (B, T, D)
+    # keys: row 0 cols {1,3}, row 1 cols {1,3,5}, with a REPEATED key (shared
+    # predictor, e.g. the final shared-prompt token serving several options)
+    keys = torch.tensor([0 * T + 3, 1 * T + 3, 0 * T + 3, 1 * T + 1, 0 * T + 1, 1 * T + 5], dtype=torch.long)
+    head_calls_before = len(adapter.stats.head_calls)
+    hidden_u, inverse = adapter.select_hidden(hidden, keys)
+    assert len(adapter.stats.head_calls) == head_calls_before  # full head skipped
+    uniq, _ = torch.unique(keys, return_inverse=True)
+    assert hidden_u.shape == (int(uniq.numel()), D)  # (U, D) unique states
+    assert inverse.shape == keys.shape
+    # inverse maps back: selected states reconstruct via first occurrence
+    sel = hidden.reshape(-1, D)[keys]
+    assert torch.equal(hidden_u[inverse], sel)
+    # the repeated key maps to ONE state (deduplicated, projected once)
+    assert int((inverse == inverse[0]).sum()) == 2
+    assert torch.equal(hidden_u[inverse[0]], sel[0])
+    # packed-style flat keys through the same op
+    keys_flat = torch.tensor([5, 2, 5, 9], dtype=torch.long)
+    hu2, inv2 = adapter.select_hidden(hidden.reshape(1, B * T, D), keys_flat)
+    assert hu2.shape == (3, D) and torch.equal(hu2[inv2], hidden.reshape(1, B * T, D)[0][keys_flat])
+    # bad inputs rejected
+    with pytest.raises(ValueError, match="3D"):
+        adapter.select_hidden(torch.zeros(4, 4), keys)
+    with pytest.raises(ValueError, match="1D"):
+        adapter.select_hidden(hidden, torch.zeros(2, 2, dtype=torch.long))

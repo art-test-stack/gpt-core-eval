@@ -51,19 +51,33 @@ shared-prefix packed differ only in the L1 layout planner):
    rejected; unsupported hardware/config raises
    :class:`~core_eval.attention.UnsupportedBackendError` with the original
    error chained (no silent fallback).
-4. Scoring goes through S1 only, identically for both strategies: the
-   selected predictor positions are read from the batch (ordinary: row/col
-   pairs; packed: the exact ``score_map``), deduplicated (a shared predictor
-   — e.g. the final shared-prompt token serving every single-token option —
-   is projected once), projected once per unique state by the native head
-   contract (:class:`core_eval.scoring.NativeHead` built from the adapter
-   capabilities) and reduced by :func:`core_eval.scoring.score_questions`
-   (``mode="exact"``) for mc/schema; LM questions are decided by
-   :func:`core_eval.scoring.lm_match` (greedy argmax match over the scored
-   span) reusing the same trunk forward — no repeat trunk.  All reductions
-   stay on device; the only host syncs are the final aggregate lists
-   (winners/correctness), never per-token ``.item()``/``.tolist()`` in the
-   timed path.
+4. Scoring goes through ONE backend-pluggable path, identically for both
+   strategies (no fork): the selected predictor positions are read from the
+   batch (ordinary: row/col pairs; packed: the exact ``score_map``),
+   deduplicated by :meth:`core_eval.model.ModelAdapter.select_hidden` (a
+   shared predictor — e.g. the final shared-prompt token serving every
+   single-token option — is projected once), then scored by
+   :func:`core_eval.scoring.score_questions_backend` with the resolved
+   ``scoring_backend`` (I2, TODO §11) over the native head contract
+   (:class:`core_eval.scoring.NativeHead` built from the adapter
+   capabilities), ``mode="exact"``: one LSE per unique predictor state,
+   exact conditional NLL per actual target.  ``scoring_backend="torch"``
+   (default) is the S1 native/reference path on every device;
+   ``scoring_backend="cuda"`` dispatches the reviewed S2a/S2b output-scoring
+   kernels (``kernels/output_scoring/cuda/``) on CUDA devices only, loaded
+   through the K5 local-artifact loader (``CORE_EVAL_LOCAL_KERNELS`` +
+   ``get_local_kernel``); unknown names are rejected and an unavailable
+   backend raises with the original error chained (strict), or falls back to
+   the torch backend with the actual used backend/reason recorded
+   (``strict=False``).  LM questions are decided by the backend's
+   ``lm_matches`` (native greedy argmax over the scored span) reusing the
+   same trunk forward — no repeat trunk, no full projection.  All
+   reductions stay on device; the only host syncs are the final aggregate
+   lists (winners/correctness), never per-token ``.item()``/``.tolist()`` in
+   the timed path.  Actual scoring work is counted
+   (:attr:`ExecutionCounts.scoring_lse` / ``scoring_events`` /
+   ``scoring_states`` / ``scoring_candidate_rows``) and the actual used
+   backend lands in :attr:`EvalResult.scoring_backend_detail`.
 5. Results are assembled per ACTUAL question/task IDs (questions split across
    microbatches are reassembled through the
    :func:`core_eval.layout.question_row_index` map): mc/schema winner =
@@ -154,9 +168,10 @@ from .scoring import (
     NativeHead,
     OptionEvents,
     QuestionSpec,
+    SCORING_BACKENDS,
     ScoringAudit,
-    lm_match,
-    score_questions,
+    get_scoring_backend,
+    score_questions_backend,
 )
 
 __all__ = [
@@ -340,6 +355,14 @@ class ExecutionCounts:
     unique_tokens: int = 0     # tokens actually fed to the trunk (packed: unique physical
                                # width per batch, prefix shared once; ordinary: == logical)
     max_width: int = 0         # max padded/physical width (separate from logical context)
+    # I2: actual scoring work (from the ScoringAudit, not planned): full-vocab
+    # LSE normalizations (one per unique predictor state in exact mode, 0 rank),
+    # scored (state, target) events / candidate pairs, unique states projected,
+    # unique candidate weight rows projected (rank mode)
+    scoring_lse: int = 0
+    scoring_events: int = 0
+    scoring_states: int = 0
+    scoring_candidate_rows: int = 0
 
 
 @dataclass
@@ -390,6 +413,11 @@ class EvalResult:
     attention_backend_detail: Optional[dict] = None  # I1: actual used backend +
     # execution evidence (impl, kernel_imported/kernel_executed/kernel_calls from the
     # K4a binding's kernel_stats, python_calls, metadata_transfers, batches)
+    scoring_backend: str = "torch"                  # I2: ACTUAL used scoring backend
+    scoring_backend_detail: Optional[dict] = None   # I2: requested backend, impl,
+    # artifact, fallback_reason (strict=False fallback), kernel dispatch counts
+    # (kernel_calls/candidate_calls/lse_calls/argmax_calls/last_dispatch from the
+    # S2a/S2b binding's kernel_stats, warmup_kernel_calls)
     selection: str = "stock"                        # "stock" | "stratified" (R2 opt-in)
     stratified: Optional[StratifiedReport] = None   # R2 opt-in report
     weighted: Optional[dict] = None                 # {"alpha", "C_alpha", "weights", "label"}
@@ -543,13 +571,15 @@ def _run_batches(
     pad_token_id: int,
     strategy: str,
     attn_backend,          # resolved by get_attention_backend (I1): .name + .op_for_batch
+    sc_backend,            # resolved by get_scoring_backend (I2): .event_scores/.lm_matches/.stats
     audit: bool,
 ):
     """Plan, execute and score all batches of this rank (ordinary or packed).
 
     The layout planner and the per-batch input/selection extraction are the
-    ONLY strategy-specific parts; trunk forward, predictor deduplication, S1
-    scoring and result assembly are shared by both strategies.
+    ONLY strategy-specific parts; trunk forward, predictor deduplication,
+    backend scoring (I2: same scoring op for ordinary AND packed — no fork)
+    and result assembly are shared by both strategies.
 
     Returns ``(option_records, lm_records, skipped, cropped, counts,
     audit_parts, batch_logits, qindex, batches)``.  ``option_records`` are
@@ -676,18 +706,10 @@ def _run_batches(
         else:
             op = shared_prefix_attn if attn_backend.name == "torch" else None
         out = adapter.forward_hidden(ids, positions=pos, segments=seg, attention_op=op)
-        hidden = out.hidden  # ordinary (B, W, D); packed (1, T, D): ONE native trunk forward per batch
-        hidden_flat = hidden.reshape(-1, hidden.shape[-1])
-        sel_hidden = hidden_flat[keys]  # (S, D) selected predictor states
-        uniq, inverse = torch.unique(keys, return_inverse=True)
-        # first occurrence of each unique key -> deduplicated predictor states
-        # (float scatter: exact for indices < 2**24, MPS-safe)
-        n_sel = sel_hidden.shape[0]
-        firstf = torch.full((uniq.numel(),), float(n_sel), dtype=torch.float32, device=device)
-        firstf.scatter_reduce_(
-            0, inverse, torch.arange(n_sel, dtype=torch.float32, device=device), reduce="amin"
-        )
-        hidden_u = sel_hidden[firstf.to(torch.long)]  # (U, D) unique predictor states
+        # ordinary (B, W, D); packed (1, T, D): ONE native trunk forward per batch;
+        # selected predictor states deduplicated by the adapter (same op for both
+        # strategies — a shared predictor is projected exactly once)
+        hidden_u, inverse = adapter.select_hidden(out.hidden, keys)  # (U, D), (S,)
 
         # group this batch's scorable rows by question (appearance order)
         groups: dict[str, list[int]] = {}
@@ -713,7 +735,10 @@ def _run_batches(
                 ev_off += b - a
             specs.append(QuestionSpec(question_id=qid, options=tuple(opts)))
 
-        res = score_questions(hidden_u, head, specs, mode="exact", audit=scoring_audit)
+        # I2: one scoring op for every strategy/backend; exact mode, one LSE
+        # per unique predictor state, no full head executed (head_calls counts
+        # scoring projections, not the native full-vocab head)
+        res = score_questions_backend(sc_backend, hidden_u, head, specs, mode="exact", audit=scoring_audit)
         counts.head_calls += 1
         counts.projected_states += int(hidden_u.shape[0])
         flat_scores = [sc for qscores in res.option_scores for sc in qscores]
@@ -722,7 +747,7 @@ def _run_batches(
 
         if lm_parts:
             lm_pairs = torch.cat([p[2] for p in lm_parts], dim=0)
-            match = lm_match(hidden_u, head, lm_pairs)  # one more head projection; NO repeat trunk
+            match = sc_backend.lm_matches(hidden_u, head, lm_pairs)  # native argmax on the same states; NO repeat trunk
             counts.head_calls += 1
             counts.projected_states += int(hidden_u.shape[0])
             off = 0
@@ -757,6 +782,13 @@ def _run_batches(
 
     counts.forwards = adapter.stats.trunk_calls - trunk_before
     counts.attention_calls = len(adapter.stats.attention_calls) - attn_before
+    # I2: actual scoring work executed by the resolved backend (not planned):
+    # full-vocab LSE normalizations, scored (state, target) events/candidate
+    # pairs, unique states projected, unique candidate rows (rank mode)
+    counts.scoring_lse = scoring_audit.n_lse
+    counts.scoring_events = scoring_audit.n_events
+    counts.scoring_states = scoring_audit.n_states_projected
+    counts.scoring_candidate_rows = scoring_audit.n_candidate_rows_projected
     counts.cropped_rows = len(cropped)
     counts.questions_skipped = len(unscorable_qids)
     for q in sorted(unscorable_qids):
@@ -1057,6 +1089,7 @@ def evaluate(
     strategy: str = "ordinary",
     attention_backend: str = "torch",
     scoring: str = "exact",
+    scoring_backend: str = "torch",
     strict: bool = True,
     audit: bool = False,
     rank_id: int = 0,
@@ -1086,7 +1119,21 @@ def evaluate(
     ``CORE_EVAL_LOCAL_KERNELS`` points at a locally built kernel-builder
     artifact).  Unknown names and unsupported hardware/config are rejected
     with the original error; the actual used backend and its kernel execution
-    counts land in ``result.attention_backend_detail``.
+    counts land in ``result.attention_backend_detail``.  ``scoring_backend``
+    selects the output-scoring op (I2, TODO §11): ``"torch"`` (default) is the
+    S1 native/reference path (exact: one LSE per unique deduplicated predictor
+    state; LM argmax on the same selected states; no full head, no second
+    trunk forward) on every device; ``"cuda"`` dispatches the reviewed S2a/S2b
+    output-scoring kernels on CUDA devices only, loaded exclusively through the
+    K5 local-artifact loader (env ``CORE_EVAL_LOCAL_KERNELS`` +
+    ``kernels.get_local_kernel`` on a built artifact — no runtime compilation).
+    Unknown names are rejected; an unavailable ``"cuda"`` backend raises
+    ``core_eval.scoring.UnsupportedBackendError`` with the original error
+    chained under ``strict=True`` (default), or falls back to ``"torch"`` under
+    ``strict=False`` with the actual used backend and reason recorded in
+    ``result.scoring_backend`` / ``result.scoring_backend_detail`` (together
+    with the kernel dispatch counts).  Both strategies (ordinary and packed)
+    use the SAME scoring op — no fork.
 
     R2 opt-in (stock protocol unchanged when omitted): ``ranks`` is an R1 rank
     sidecar name (``<artifact_root>/ranks/<name>.json``) or explicit path; with
@@ -1116,6 +1163,10 @@ def evaluate(
             f"scoring={scoring!r}: only scoring='exact' is enabled (the S1 rank-only "
             "shared-state proxy is an opt-in for a later task; both strategies here "
             "score every actual token exactly)"
+        )
+    if scoring_backend not in SCORING_BACKENDS:
+        raise EvaluatorError(
+            f"scoring_backend must be one of {list(SCORING_BACKENDS)}, got {scoring_backend!r}"
         )
     if not isinstance(max_rows, int) or not 1 <= max_rows <= MAX_ROWS_PER_FORWARD:
         raise EvaluatorError(f"max_rows must be in [1, {MAX_ROWS_PER_FORWARD}], got {max_rows!r}")
@@ -1252,6 +1303,16 @@ def evaluate(
     attn_backend = get_attention_backend(
         attention_backend, device=dev, allow_metal_jit=allow_metal_jit, dtype=compute_dtype
     )
+    # -- I2: resolve the scoring backend ONCE per evaluate() call -------------- #
+    # "torch" -> the S1 native/reference path (every device); "cuda" -> the
+    # reviewed S2a/S2b output-scoring kernels, CUDA devices only, loaded through
+    # the K5 local-artifact loader (CORE_EVAL_LOCAL_KERNELS + get_local_kernel).
+    # Unknown names were rejected above; an unavailable "cuda" backend raises
+    # UnsupportedBackendError with the original error chained (strict — surfaced,
+    # never silently replaced); with strict=False it falls back to the torch
+    # backend and the actual used backend + reason are recorded in the result's
+    # scoring_backend_detail.
+    sc_backend = get_scoring_backend(scoring_backend, device=dev, strict=strict)
     head = _native_head(adapter, compute_dtype)
 
     # -- run with eval mode set and state restored on normal/exceptional exit - #
@@ -1273,11 +1334,13 @@ def evaluate(
                 adapter, head, rows,
                 device=dev, max_rows=max_rows, max_context=ctx, max_width=packed_width or ctx,
                 pad_token_id=bos, strategy=strategy,
-                attn_backend=attn_backend, audit=audit,
+                attn_backend=attn_backend, sc_backend=sc_backend, audit=audit,
             )
     finally:
         adapter.model.train(was_training)
     backend_detail = attn_backend.stats()
+    scoring_detail = sc_backend.stats()
+    scoring_detail["requested"] = scoring_backend  # actual used backend is scoring_detail["backend"]
 
     # -- device-side result assembly (single aggregate sync at the end) ------ #
     q_meta = {m.question_id: m for b in batches for m in b.row_meta}
@@ -1421,6 +1484,9 @@ def evaluate(
         world_size=world_size,
         load=load,
         attention_backend_detail=backend_detail,
+        scoring_backend=sc_backend.name,  # ACTUAL used backend (may differ from the
+        # requested name only under an explicit strict=False fallback, recorded below)
+        scoring_backend_detail=scoring_detail,
         selection=selection,
         stratified=stratified_report,
         weighted=weighted,
@@ -1444,7 +1510,7 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
         raise EvaluatorError("combine_results needs at least one EvalResult")
     base = results[0]
     for r in results:
-        for f in ("config", "strategy", "attention_backend", "scoring", "world_size"):
+        for f in ("config", "strategy", "attention_backend", "scoring", "scoring_backend", "world_size"):
             if getattr(r, f) != getattr(base, f):
                 raise EvaluatorError(
                     f"cannot combine results with differing {f}: "
@@ -1460,7 +1526,8 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
         c = r.counts
         for f in ("batches", "forwards", "head_calls", "projected_states", "attention_calls",
                   "rows", "questions_evaluated", "questions_skipped", "cropped_rows",
-                  "logical_tokens", "unique_tokens"):
+                  "logical_tokens", "unique_tokens",
+                  "scoring_lse", "scoring_events", "scoring_states", "scoring_candidate_rows"):
             setattr(counts, f, getattr(counts, f) + getattr(c, f))
         counts.max_width = max(counts.max_width, c.max_width)
 
@@ -1575,6 +1642,26 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
                   "warmup_kernel_calls"):
             if all(k in d for d in ds):
                 backend_detail[k] = sum(int(d[k]) for d in ds)
+    # I2: merge the actual scoring-backend evidence across ranks (summed kernel
+    # dispatch counts; the ACTUAL used backend must agree)
+    scoring_detail: Optional[dict] = None
+    sdetails = [r.scoring_backend_detail for r in results]
+    if any(d is not None for d in sdetails):
+        if strict and any(d is None for d in sdetails):
+            raise EvaluatorError(
+                "cannot combine: some ranks have scoring_backend_detail and some do not"
+            )
+        sds = [d for d in sdetails if d is not None]
+        if len({d.get("backend") for d in sds}) != 1:
+            raise EvaluatorError(
+                f"cannot combine results with differing scoring backend detail: "
+                f"{[d.get('backend') for d in sds]}"
+            )
+        scoring_detail = dict(sds[0])
+        for k in ("kernel_calls", "candidate_calls", "lse_calls", "argmax_calls",
+                  "warmup_kernel_calls"):
+            if all(k in d for d in sds):
+                scoring_detail[k] = sum(int(d[k]) for d in sds)
     return EvalResult(
         core=_core(per_task),
         per_task=per_task,
@@ -1591,6 +1678,8 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
         world_size=base.world_size,
         load=base.load,
         attention_backend_detail=backend_detail,
+        scoring_backend=base.scoring_backend,
+        scoring_backend_detail=scoring_detail,
         selection=base.selection,
         stratified=stratified,
         weighted=weighted,

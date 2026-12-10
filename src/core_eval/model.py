@@ -396,7 +396,10 @@ class HFBackend:
     """Backend for HF causal LMs (verified against transformers 5.27).
 
     Supported metadata (anything else is rejected in validate()):
-    - attention implementation "sdpa" or "eager" only;
+    - native attention implementation "sdpa" or "eager" only; substituted
+      eager requires registry dispatch (verified with Transformers 5.6.2).
+      Older Llama eager implementations that bypass the registry are rejected
+      by the per-layer interception guard; native eager forwards remain usable;
     - rope positional encoding with rope_type "default" only (checked in both
       config.rope_parameters["rope_type"] and the legacy config.rope_type);
       dynamic/length-dependent and absolute-position modes are rejected;

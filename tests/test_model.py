@@ -561,7 +561,9 @@ def test_gptlab_packed_positions_parity():
 @pytest.mark.parametrize("implementation", ["sdpa", "eager"])
 def test_hf_packed_positions_parity(implementation):
     if implementation == "eager":
-        pytest.importorskip("transformers.masking_utils")
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        if not hasattr(ALL_ATTENTION_FUNCTIONS, "get_interface"):
+            pytest.skip("native eager bypasses the substitution registry")
     model, tok = make_hf_model()
     model.config._attn_implementation = implementation
     adapter = ModelAdapter(model, tok)
@@ -586,6 +588,8 @@ def test_hf_packed_positions_parity(implementation):
 def test_hf_injected_path_avoids_native_dense_mask_and_restores_state(monkeypatch, implementation):
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS as attention
 
+    if implementation == "eager" and not hasattr(attention, "get_interface"):
+        pytest.skip("native eager bypasses the substitution registry")
     masks = getattr(pytest.importorskip("transformers.masking_utils"), "ALL_MASK_ATTENTION_FUNCTIONS", None)
     if masks is None:
         pytest.skip("Transformers mask registry unavailable")
@@ -1249,3 +1253,23 @@ def test_fa4_nested_artifact_dispatch(monkeypatch):
     assert op(q, q, q, segments=None, positions=None, scale=1.0) is q
     assert len(calls) == 1
     assert backend.stats()["kernel_calls"] == 1
+
+
+def test_hf_native_eager_bypass_rejected_and_restored():
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS as attention
+
+    if hasattr(attention, "get_interface"):
+        pytest.skip("registry-dispatched eager is covered by parity tests")
+    model, tok = make_hf_model()
+    model.config._attn_implementation = "eager"
+    adapter = ModelAdapter(model, tok)
+    ids = torch.tensor([[1, 2, 3, 4]])
+    native = adapter.forward_hidden(ids).hidden
+    mapping = dict(attention._local_mapping)
+    hooks = dict(model.model._forward_hooks)
+    with pytest.raises(UnsupportedModelError, match="intercept"):
+        adapter.forward_hidden(ids, attention_op=torch_shared_prefix_attn)
+    assert dict(attention._local_mapping) == mapping
+    assert dict(model.model._forward_hooks) == hooks
+    assert model.config._attn_implementation == "eager"
+    assert torch.equal(adapter.forward_hidden(ids).hidden, native)

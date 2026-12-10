@@ -206,6 +206,7 @@ import os
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -219,7 +220,9 @@ import torch  # noqa: E402
 
 from core_eval import data as D  # noqa: E402
 from core_eval.data import CONFIG_CAPS, LoadStats  # noqa: E402
+from core_eval.attention import UnsupportedBackendError as AttentionUnavailable  # noqa: E402
 from core_eval.evaluator import combine_results, evaluate  # noqa: E402
+from core_eval.scoring import UnsupportedBackendError as ScoringUnavailable  # noqa: E402
 from core_eval.layout import (  # noqa: E402
     MAX_LOGICAL_CONTEXT,
     MAX_ROWS_PER_FORWARD,
@@ -227,7 +230,7 @@ from core_eval.layout import (  # noqa: E402
     plan_ordinary,
     plan_packed,
 )
-from core_eval.model import ModelAdapter  # noqa: E402
+from core_eval.model import ModelAdapter, UnsupportedModelError  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # Laptop limits (AGENTS.md) — enforced, never silently relaxed                  #
@@ -670,7 +673,10 @@ class Runner:
 
     def timed_loads(self):
         a = self.args
-        cache_root = self.workdir / "cache"
+        cache_parent = self.workdir / "cache"
+        cache_parent.mkdir(parents=True, exist_ok=True)
+        cache_run = tempfile.TemporaryDirectory(prefix="run-", dir=cache_parent)
+        cache_root = Path(cache_run.name)
         cold, warm, cold_stats, warm_stats = [], [], [], []
         ds = None
         for rep in range(a.repeats):
@@ -697,6 +703,7 @@ class Runner:
             t1 = time.perf_counter()
             warm.append(t1 - t0)
             warm_stats.append(asdict(s2))
+        cache_run.cleanup()
         # definitions: cold = first load into an EMPTY cache dir (parquet parse +
         # tokenize + atomic cache write + read); warm = load with populated cache
         # (fingerprint hit BEFORE any parsing/tokenization).
@@ -798,11 +805,15 @@ class Runner:
                                   f"explicit command: {spec.get('prepared_command')}")
                 print(f"[audit] arm {name}: {statuses[name]}", flush=True)
                 continue
+            if spec.get("expect_unsupported"):
+                statuses[name] = "unsupported: rank scoring is unavailable in the evaluator"
+                print(f"[audit] arm {name}: {statuses[name]}", flush=True)
+                continue
             try:
                 res = self.run_arm(name, ds, audit=True)
                 results[name] = res
                 statuses[name] = "ok"
-            except Exception as e:  # E1 rejects scoring="rank"; I1/I2 reject unavailable backends with the original error chained
+            except (AttentionUnavailable, ScoringUnavailable, UnsupportedModelError) as e:
                 statuses[name] = f"unsupported: {type(e).__name__}: {e}"
                 print(f"[audit] arm {name}: {statuses[name]}", flush=True)
         self.parity = validate_audit(results, statuses, ds, a, ctx, bos)
@@ -989,9 +1000,10 @@ class Runner:
             for f in self.failures:
                 print("  - " + f, flush=True)
             return 1
-        print("[PASS] all audit checks passed (IDs complete+unique, token IDs/spans/positions/"
-              "score-maps validated for ordinary AND packed layouts, cross-arm parity within "
-              "tolerance incl. per-task CORE)", flush=True)
+        if len(a.arms) == 1:
+            print("[SMOKE PASS] requested arm completed its audit checks", flush=True)
+        else:
+            print("[PASS] requested arms completed audit and cross-arm parity checks", flush=True)
         return 0
 
 
@@ -1166,6 +1178,8 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
     if baseline is None:
         failures.append("no supported arm ran; nothing to compare")
         return parity
+    if len(args.arms) > 1 and len(results) != len(args.arms):
+        failures.append("comparison incomplete: every requested arm must run")
     base = audits[baseline]
     for name, res in results.items():
         if name == baseline:
@@ -1841,7 +1855,7 @@ def parse_args(argv=None):
     p.add_argument("--max-context", type=int, default=MAX_LOGICAL_CONTEXT, help="token/logical-context budget")
     p.add_argument("--repeats", type=int, default=3, help="matched warm repetitions per arm/load (b1)")
     p.add_argument("--warmups", type=int, default=1, help="untimed warmup passes per arm (setup/JIT separation) (b1)")
-    p.add_argument("--arms", default="reference,ordinary,torch-oracle,packed,rank",
+    p.add_argument("--arms", default="reference,ordinary,torch-oracle,packed",
                    help="comma-separated subset of: " + ",".join(ARM_SPECS) + " (b1)")
     p.add_argument("--reader", default="auto", choices=["auto", "python", "rust"],
                    help="prepared-reader backend; auto records the actual backend, rust is strict (b1)")

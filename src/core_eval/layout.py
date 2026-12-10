@@ -1,36 +1,16 @@
-"""Layout planning for CORE evaluation (contract C3, TODO section 14).
+"""Bounded ordinary and contiguous shared-prefix layouts for CORE evaluation.
 
-Two strategies are provided:
+Ordinary rows right-pad beyond every real causal position.
+Packed rows share only their actual cropped same-question prefix, stored once.
+Other questions remain independent. Segments [start, end, prefix_len] partition
+the physical buffer. A sharing branch sees root [0, prefix_len) and its own
+segment. A prefix_len of zero denotes an independent segment. Positions remain logical
+and branch-local, with predictor/target mapping supplied by score_map.
 
-* :func:`plan_ordinary` — ordinary cross-question batching. Answer alternatives
-  are flattened into rows up front; batches are planned under row/token/width
-  limits and right-padded with a pad id.  Right padding can never alter a valid
-  causal position: real tokens keep positions ``0..len-1`` at the left of the
-  row and pad positions are set past the last valid position, so padded keys
-  are never causally visible even if a mask were dropped.
-
-* :func:`pack_shared_prefix` / :func:`plan_packed` — contiguous shared-prefix
-  packing.  Rows of one question share their *actual cropped token prefix*,
-  which is stored exactly once in a single contiguous buffer (``input_ids``),
-  together with branch-local logical ``positions``, compact ``segments`` and an
-  exact ``score_map``.  Rows of different questions never share a prefix: they
-  are packed as independent rows (``prefix_len == 0``) and stay isolated.
-
-Segment semantics (``segments`` is an ``(S, 3)`` int32 tensor of
-``[start, end, prefix_len)`` rows forming an ordered partition of ``[0, T)``):
-
-* segment ``r`` owns packed tokens ``[start, end)``;
-* if ``prefix_len > 0``, the shared root prefix occupies packed positions
-  ``[0, prefix_len)`` (the root segment itself has ``prefix_len == 0``) and
-  every sharing branch has ``start >= prefix_len``;
-* ``prefix_len == 0`` marks an independent row: it sees only its own segment.
-
-Limits (laptop contract): at most ``max_rows`` (default 4) rows per forward
-*including expanded options*, logical context ``<= max_context`` (default 258),
-and the packed/padded physical width is bounded by ``max_width`` / the batch
-token budget and recorded separately from the logical context.  Oversize rows
-are cropped (never silently skipped) and recorded via ``cropped`` /
-``original_length``.
+Limits count expanded option rows. Logical context and physical packed width
+are bounded separately. Planners record crop and row-width metadata. Loss of
+the first scored predictor empties the whole span.
+See Row, OrdinaryBatch, PackedBatch and the public planners for their fields.
 """
 
 from __future__ import annotations

@@ -1,72 +1,21 @@
-"""Output scoring math — Torch/native baseline only (contract C6; TODO §7 S1, §14).
+"""Native selected-head scoring and explicit Torch/CUDA backend dispatch.
 
-Portable Torch implementation of the frozen scoring contract C6 against the
-native head contract C4.  No hardware kernels in this module.
+NativeHead specifies valid vocabulary, bias, compute/output dtype and softcap.
+Projection casts hidden/weight/bias to compute dtype, applies linear projection
+and tanh softcap in compute dtype, then casts to loss/output dtype. Padded
+vocabulary rows are excluded. Unsupported head semantics fail explicitly.
 
-Head contract (C4), taken from the native adapter and never guessed from
-arbitrary model attributes: :class:`NativeHead` carries the *actual* valid
-vocabulary size, the (possibly padded) weight matrix, the optional bias, the
-projection compute dtype, the output dtype (loss precision), the optional tanh
-softcap and the nonlinearity name.  Projection semantics: cast the hidden
-states and the selected weight rows to ``compute_dtype``, one linear
-(``F.linear``) in compute dtype with optional bias in compute dtype, softcap
-``softcap * tanh(logits / softcap)`` in compute dtype, then cast the result to
-``output_dtype``.  Weight rows ``[valid_vocab, V_pad)`` are trimmed padding and
-are never read.  Quantized, nonlinear or loss-downcast mixed-precision heads
-are rejected explicitly with :class:`UnsupportedHeadError`.
+Exact scores use normalized conditional NLL with one LSE per unique predictor
+state. Multi-token option scores are means over actual scored tokens. Rank-only
+candidate projection is legal only for complete single-token choices sharing
+one predictor state. Compare proxies through winners and additive-invariant
+margins. Standalone winners are option positions and first position wins ties.
+Evaluator ties use the lowest option ID.
 
-Scoring primitives (C6):
-
-* :func:`candidate_logits` — rank-only projection of candidate weight rows.
-* :func:`exact_lse` — exactly one full trimmed-vocab LSE per unique predictor
-  state.
-* :func:`token_nll` — exact conditional NLL at each actual target,
-  ``lse[state] - logit[state, target]`` in loss precision, reusing the single
-  per-state LSE across all candidate targets of that state.
-* :func:`lm_argmax` / :func:`lm_match` — native vocabulary argmax reusing the
-  same projection (no second trunk/head execution).
-* :func:`score_questions` — batched reduction to per-question decisions across
-  heterogeneous questions in one call.  All candidate rows of all questions
-  are projected with one matmul; reductions happen on device and only minimal
-  aggregates (per-option mean scores, winner indices) are returned as device
-  tensors — there is no per-option host sync.  Result kinds are labeled
-  ``"nll"`` (exact) vs ``"ranking_proxy"`` (rank-only).
-
-Rank mode is legal *only* for shared-state single-token options: the full-vocab
-normalizer cancels only across options that share one predictor state.  Any
-multi-token option or per-question mixed states in rank mode raise
-:class:`ScoringError`; such rows must use ``mode="exact"``.  Multi-token and
-schema options are always scored as the mean normalized conditional NLL over
-their actual scored tokens.  Different predictor states are never ranked by
-unnormalized target logits, in either mode.
-
-Exact and rank-only results differ by an additive constant (the per-state LSE);
-they are compared via :func:`compare_results` using winner agreement and
-additive-invariant gaps/margins, and near-tie flips are measured and reported,
-not hidden.
-
-I2 (TODO §11): pluggable scoring backends.  :func:`score_questions_backend`
-runs the SAME flatten / rank-validation / reduction pipeline for every backend;
-only the per-event score primitive differs:
-
-* :class:`TorchScoringBackend` (``"torch"``, default) — the S1 native/reference
-  path above (:func:`token_nll` exact / candidate-row projection rank /
-  :func:`lm_match` LM), used on every device including CPU/MPS;
-* :class:`CudaScoringBackend` (``"cuda"``) — the reviewed S2a/S2b output-scoring
-  kernels (``kernels/output_scoring/cuda/``) connected to the actual selected
-  hidden states: exact conditional NLL = one streamed full-vocab LSE per UNIQUE
-  predictor state (:func:`exact_state_lse` reuse) plus the S2a candidate op for
-  the per-pair target logits; rank mode = candidate op only, zero LSE; LM =
-  :func:`exact_lm_argmax` on the selected states (no second trunk forward).  The
-  CUDA kernels execute ONLY on CUDA devices and are loaded exclusively through
-  the K5 contract (official ``kernels.get_local_kernel`` on
-  ``CORE_EVAL_LOCAL_KERNELS`` when a built artifact exists; otherwise a clear
-  unsupported error — no runtime compilation, no hand-copied ``.so``).
-  :func:`get_scoring_backend` enforces STRICT selection semantics: unknown names
-  are rejected, and an unavailable ``"cuda"`` backend raises
-  :class:`UnsupportedBackendError` with the original error chained; only with
-  ``strict=False`` does it fall back to the torch backend, with the actual used
-  backend and the reason recorded in the backend's ``stats()``.
+Backends consume selected hidden states without another trunk forward and
+report actual projections/reductions. Unknown names fail. Only explicit
+strict=False permits recorded fallback. Built CUDA artifacts use the existing
+loader, without runtime compilation. See NativeHead and public scoring functions.
 """
 
 from __future__ import annotations
@@ -662,20 +611,6 @@ def score_questions(
     """
     return score_questions_backend(TorchScoringBackend(), hidden, head, questions, mode=mode, audit=audit)
 
-
-# --------------------------------------------------------------------------- #
-# I2 — scoring backend dispatch (TODO §11 I2)                                #
-#                                                                          #
-# ``get_scoring_backend(name, ...)` resolves the evaluator's                  #
-# ``scoring_backend`` selector.  "torch" is the S1 native/reference path     #
-# (every device); "cuda" is the reviewed S2a/S2b kernel backend, dispatched   #
-# ONLY on CUDA devices and loaded ONLY through the K5 local-artifact loader  #
-# (official ``kernels.get_local_kernel`` on ``CORE_EVAL_LOCAL_KERNELS``).     #
-# Unknown names are rejected; unsupported hardware/config raises             #
-# :class:`UnsupportedBackendError` with the original error chained; only an  #
-# explicit ``strict=False`` falls back to the torch backend, recording the    #
-# actual used backend and reason in ``stats()``.                               #
-# --------------------------------------------------------------------------- #
 
 SCORING_BACKENDS = ("torch", "cuda")
 

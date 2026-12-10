@@ -1,97 +1,21 @@
-"""Runtime data path for CORE evaluation: rendered-row loading (C1), the
-prepared ``corebin`` v1 cache (C2) and flat-record collation.  Task D2.
+"""Runtime rendered-row loading, corebin v1 cache and flat-record collation.
 
-Pinned stock references (inspected, exact revisions):
+Stock encoding prepends one BOS to raw content, preserves literal content
+specials, and disables automatic EOS. Lengths and masks identify content.
+Physical padding uses declared PAD and falls back to BOS. Preparation preserves
+option order and continuation spans. Left cropping keeps the tail. Loss of the
+first scored token's predictor empties the whole span for explicit skipping.
 
-* nanochat ``karpathy/nanochat@92d63d4e8bb4df75c3b71618f31ddde2378b2bcd``
-  (master), files ``nanochat/core_eval.py`` and ``nanochat/tokenizer.py``;
-  CORE eval bundle ``https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip``
-  (sha256 ``90a7c19e28ee7a52b4f6e1f87658deb9fde7f63deba2379045bdb1fe9ea5d200``).
-* GPT-Lab ``art-test-stack/gpt-lab@3a2b132a442c0896edd6c2f976c3ca43e885bf5c``,
-  file ``src/gpt_lab/evaluate/core.py`` (adapted from the nanochat file above;
-  identical tokenization/scoring semantics).
+Cache identity covers dataset/config, tokenizer encoding, context/crop policy
+and format/preparation versions. Warm hits bypass Parquet parsing and tokenization.
+Cache keys exclude rank selection. Unknown encoding state bypasses persistent
+reuse. Known preloaded identity conflicts fail validation. Invalid entries
+rebuild via atomic temp-file, fsync and replace writes. Bare corebin has unknown
+preparation identity.
 
-Stock tokenization preserved here (nanochat ``core_eval.py`` @ the pin):
-
-* stock ``tokenizer(prompts, prepend=bos)`` semantics are reproduced through
-  explicitly supported raw-content encoding, followed by one local BOS prepend.
-  Native ``prepend_bos=False``, stock ``prepend=None`` and HF
-  ``add_special_tokens=False`` disable automatic specials. No EOS is appended,
-  and legitimate special-token IDs already in the content are preserved;
-* mc: one row per option (answer order preserved); the scored span starts at
-  the common *prefix* length of the option token sequences
-  (``find_common_length(direction='left')``);
-* schema: one row per option; the scored span is the common *suffix*
-  (``direction='right'``), i.e. ``[len - suffix_len, len)``;
-* lm: two prompts are rendered (without/with continuation); stock asserts the
-  without-continuation tokens are a strict prefix of the with-continuation
-  tokens, keeps only the with-continuation row and scores
-  ``[len(without), len(with))``.  LM rows are a single row per question with
-  ``gold = -1``; scoring is greedy argmax over the span (contract C6).
-* representation of alternatives: mc/schema expand to one prepared row per
-  option, written consecutively under the same ``question_id`` in original
-  answer order (``option`` = index within that group).  Multi-token options
-  are scored over their whole ``[score_start, score_end)`` span; single-token
-  options of one question share the same predictor state (token
-  ``score_start - 1``), which is what makes rank-only scoring well defined
-  (C6).  The predictor of token ``i`` is always ``i - 1``; no negative
-  predictors exist because ``score_start >= 1`` is enforced.
-* crop behavior (stock ``evaluate_example``): when a row exceeds the context
-  limit, keep the *last* ``max_context`` tokens and shift the span down by
-  the cropped amount.  If the first scored token's predictor (``score_start -
-  1``) does not survive the crop (``score_start < 1`` after shifting), the row
-  is explicitly *unscorable*: the span is stored empty (``score_start ==
-  score_end == 1``) with ``cropped = 1`` and is skipped/recorded by the
-  evaluator — never silently scored.  This matches the layout-level crop in
-  ``core_eval.layout._crop_row``.
-* stock pads right with BOS (``stack_sequences``). ``get_pad_token_id`` resolves
-  the tokenizer's declared PAD ID, falling back to BOS when PAD is unavailable.
-  Callers pass that effective ID to collation; lengths and masks identify real
-  content, including content whose IDs equal PAD, EOS or BOS.
-
-``corebin`` v1 binary layout (little-endian, readable by Python and Rust)::
-
-    header (48 bytes):
-      0   8   magic = b"COREBIN\\0"
-      8   u32 format_version = 1
-      12  u32 n_rows
-      16  u32 n_strings
-      20  u32 reserved = 0
-      24  u64 total_tokens     (= len(token_ids) = row_offsets[n_rows])
-      32  u64 strings_bytes    (= string_offsets[n_strings])
-      40  u64 total_size       (= exact file size incl. header and trailer)
-    token_ids       i32 * total_tokens
-    row_offsets     i64 * (n_rows + 1)     # [0]=0, monotonic, [n_rows]=total_tokens
-    row_qid         i32 * n_rows           # index into the string table
-    row_task        i32 * n_rows
-    row_score_start i32 * n_rows
-    row_score_end   i32 * n_rows
-    row_gold        i32 * n_rows           # -1 for lm rows
-    row_cropped     u8  * n_rows           # 0/1
-    string_offsets  i64 * (n_strings + 1)  # [0]=0, monotonic, last=strings_bytes
-    strings         u8  * strings_bytes    # utf-8
-    trailer         32 bytes sha256 of all preceding bytes
-
-Only ``.corebin`` is ever written for prepared content (never a parallel
-``.pt``).  Writes are atomic (temp file in the same directory + fsync +
-``os.replace`` + directory fsync), so a reader never observes a partial
-file; an interrupted write leaves only a ``*.tmp-*.part`` file that is never
-read.  A cache entry that fails validation is treated as a miss and is
-atomically replaced.  The cache filename embeds the full prepared
-fingerprint, so invalidation is by content identity, never by mutable file
-sidecar attributes such as mtime.
-
-Prepared-cache fingerprint (sha256 over canonical JSON) = dataset content
-identity (manifest ``content_sha256`` + ``fingerprint`` + source repo
-revision + config + cap) + tokenizer identity (class, name/revision, vocab
-size, resolved special IDs, serialized encoder/settings, added/special tokens)
-+ context/crop policy (``max_context``, crop mode) + format/preparation versions
-(``corebin/1``, BOS-only preparation v2).  The cache is
-looked up BEFORE any parquet parsing or tokenization (only the small
-``manifests/<config>.json`` is read); pass a :class:`LoadStats` to observe
-the actual call counts.  Rank-only selection (``rank_id``) is deliberately
-NOT part of the fingerprint: it never invalidates unchanged full prepared
-rows.
+Python and Rust validate the wire format independently. The byte-level
+specification is in rust/corebin/src/lib.rs. Stock source/bundle pins are in dataset/build.py,
+and the GPT-Lab reference pin is in benchmarks/gptlab.py.
 """
 
 from __future__ import annotations
@@ -1453,26 +1377,7 @@ def load_prepared(
     return _attach_manifest_identity(ds)
 
 
-# ---------------------------------------------------------------------------
-# R1 rank sidecar loading / validation / nested selection (task R2, opt-in)
-# ---------------------------------------------------------------------------
-#
-# The runtime NEVER imports ``dataset/rank.py`` (dataset rendering is a
-# separate one-time workflow); the small read/validate side of the R1 sidecar
-# contract is re-implemented here over the documented format:
-#
-#   <dataset_dir>/ranks/<name>.parquet   columns: task, question_id, stratum(i32), rank(i32)
-#   <dataset_dir>/ranks/<name>.json      metadata: schema_version, name, config, seed,
-#                                        dataset {fingerprint, content_sha256, num_rows},
-#                                        clustering {tasks: [{task, N_t, H_t, strata:[{stratum, N}]}]},
-#                                        num_rows, files[] sha256, content_sha256
-#
-# The rank content hash algorithm below is byte-identical to R1's
-# ``dataset/rank.py::rank_content_hash`` (verified by tests against R1), so
-# tampering with the parquet is detected here as well.  Loading a sidecar
-# reads only the small parquet + json -- never the rendered rows -- and it is
-# independent of the prepared cache: rank-only changes never invalidate
-# prepared rows (the C2 fingerprint excludes them by design).
+# Runtime and offline rank validation run independently over the same canonical hash.
 
 RANK_SCHEMA_VERSION = 1
 RANK_COLUMNS = ["task", "question_id", "stratum", "rank"]

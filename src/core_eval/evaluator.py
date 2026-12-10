@@ -1,145 +1,23 @@
-"""E1+E2 — the functional CORE evaluator: ordinary AND packed strategies (contract C7; TODO §8, §14).
+"""CORE evaluation over bounded ordinary or contiguous shared-prefix batches.
 
-Public entry point:
+Each batch uses one native trunk forward and deduplicated selected predictor
+states. MC/schema decisions use mean conditional NLL, with lowest option ID
+winning exact ties even for permuted rows. Standalone scoring instead returns
+option positions and breaks ties by first position. LM correctness requires
+every scored token to match native greedy argmax. Rank proxies apply to
+eligible shared-state single-token choices and are compared using additive-invariant margins.
 
-    evaluate(model, tokenizer, dataset, *, device, cap=None, max_rows=4,
-             max_context=258, strategy="ordinary"|"packed",
-             attention_backend="torch", scoring="exact", strict=True,
-             audit=False, rank_id=0, world_size=1) -> EvalResult
+Results retain actual projection/backend provenance, crop/skip counts and
+ordered optional audits. Logical context and physical packed width are bounded
+separately. Eval/train state and substituted attention restore on exceptions.
 
-Pipeline (one evaluator, ONE scoring/result-assembly path for every
-batching strategy and degree — single-question, cross-question ordinary and
-shared-prefix packed differ only in the L1 layout planner):
-
-1. ``dataset`` is one prepared dataset/config consumed through the D2/D3
-   runtime loader (:func:`core_eval.data.load_prepared`) — a
-   :class:`~core_eval.data.PreparedDataset`, an ``ArtifactRef``, a
-   ``(source, config)`` pair or a bare source path (config ``"full"``, or
-   ``cap16``/``cap500`` selected by ``cap``).
-2. The flattened prepared rows of this rank's questions are planned into
-   bounded batches: ``strategy="ordinary"`` uses L1
-   :func:`core_eval.layout.plan_ordinary` (right-padded cross-question
-   batches); ``strategy="packed"`` uses L1
-   :func:`core_eval.layout.plan_packed` / :func:`core_eval.layout.pack_shared_prefix`
-   (contiguous shared-prefix packing: the shared prompt tokens of one
-   question are stored exactly once, branch-local logical positions, compact
-   segments + exact score map; other questions ride along as isolated
-   independent rows in the same forward).  Both respect <= ``max_rows`` rows
-   per forward including expanded options, logical context <=
-   ``max_context`` and <= model capacity; the packed physical width is
-   bounded by ``max_width`` and recorded separately from the logical
-   context.  Oversize rows/questions are cropped and recorded, never silently
-   skipped.
-3. Each batch is executed with ONE native trunk forward per batch through the
-   A1 :class:`~core_eval.model.ModelAdapter`
-   (:meth:`~core_eval.model.ModelAdapter.forward_hidden`).  Packed batches
-   run as a single row ``(1, T)`` with ``segments`` + branch-local
-   ``positions`` passed through the C4 capability; ordinary batches run as
-   ``(B, W)``.  With ``attention_backend="torch"`` the L1 C5 oracle
-   (:func:`core_eval.attention.shared_prefix_attn`) is substituted for the
-   native attention call (restored on normal and exceptional exit by the
-   adapter); for ordinary right-padded batches the two are mathematically
-   equivalent (pads sit past every valid causal position), which the tests
-   verify; ``"native"`` runs the model's own attention.  I1 (TODO §11):
-   ``attention_backend="metal"`` substitutes the reviewed K4a native Metal op
-   (``kernels/shared_prefix_attn/metal/``, MPS only) through
-   :func:`core_eval.attention.get_attention_backend`; it consumes the original
-   contiguous unique Q/K/V of the C5 contract with the batch's compact
-   segments/positions transferred to the device once per batch, and the
-   actual used backend plus kernel-execution counts are recorded in
-   :attr:`EvalResult.attention_backend_detail`.  Unknown backend names are
-   rejected; unsupported hardware/config raises
-   :class:`~core_eval.attention.UnsupportedBackendError` with the original
-   error chained (no silent fallback).
-4. Scoring goes through ONE backend-pluggable path, identically for both
-   strategies (no fork): the selected predictor positions are read from the
-   batch (ordinary: row/col pairs; packed: the exact ``score_map``),
-   deduplicated by :meth:`core_eval.model.ModelAdapter.select_hidden` (a
-   shared predictor — e.g. the final shared-prompt token serving every
-   single-token option — is projected once), then scored by
-   the shared flat event/option-mean reducer with the resolved
-   ``scoring_backend`` (I2, TODO §11) over the native head contract
-   (:class:`core_eval.scoring.NativeHead` built from the adapter
-   capabilities), ``mode="exact"``: one LSE per unique predictor state,
-   exact conditional NLL per actual target.  ``scoring_backend="torch"``
-   (default) is the S1 native/reference path on every device;
-   ``scoring_backend="cuda"`` dispatches the reviewed S2a/S2b output-scoring
-   kernels (``kernels/output_scoring/cuda/``) on CUDA devices only, loaded
-   through the K5 local-artifact loader (``CORE_EVAL_LOCAL_KERNELS`` +
-   ``get_local_kernel``); unknown names are rejected and an unavailable
-   backend raises with the original error chained (strict), or falls back to
-   the torch backend with the actual used backend/reason recorded
-   (``strict=False``).  LM questions are decided by the backend's
-   ``lm_argmax`` (native greedy argmax over the scored span) reusing the
-   same trunk forward — no repeat trunk, no full projection.  All
-   reductions stay on device; the only host syncs are the final aggregate
-   lists (winners/correctness), never per-token ``.item()``/``.tolist()`` in
-   the timed path.  Actual scoring work is counted
-   (:attr:`ExecutionCounts.scoring_lse` / ``scoring_events`` /
-   ``scoring_states`` / ``scoring_candidate_rows``) and the actual used
-   backend lands in :attr:`EvalResult.scoring_backend_detail`.
-5. Results are assembled per ACTUAL question/task IDs (questions split across
-   microbatches are reassembled by question ID): mc/schema winner =
-   lowest mean conditional NLL over the option's actual scored tokens, with
-   the lowest option ID winning exact ties even for permuted rows; lm = every
-   scored token matched by the greedy argmax. Per-task accuracy ``a_t`` over evaluated questions, stock
-   centered score ``c_t = (a_t - b_t)/(1 - b_t)`` with ``b_t`` the manifest
-   random baseline (stored as a fraction), and ``CORE = mean_t(c_t)`` —
-   standard equal-task aggregation.
-
-Execution counts track actual unique vs ordinary token counts
-(:attr:`ExecutionCounts.unique_tokens` vs :attr:`ExecutionCounts.logical_tokens`),
-actual forwards/head calls/attention calls and the packed physical width.
-
-Distributed: :func:`shard_question_ids` gives each rank a disjoint, stable
-set of question IDs (stride over the prepared question order — exactly the
-stock ``range(rank, len(data), world_size)`` dispatch); :func:`combine_results`
-performs the global aggregation from the actual per-task correct/evaluated
-counts (never an average of rank averages) and is correct for uneven and
-empty shards.  Audit mode (opt-in) captures per-question input identity,
-spans, selected logits/NLLs/winners and provenance, kept separate from the
-timed path; audit records are concatenated across ranks by
-:func:`combine_results` when requested.
-
-Eval mode is set for the whole run and the previous train/eval state is
-restored on normal AND exceptional exit.  The package never imports
-``transformers`` or GPT-Lab — the runtime stays model-agnostic; pass a
-:class:`~core_eval.model.ModelAdapter` as ``model`` for non-HF families.
-
-R2 (opt-in stratified selection, estimators and uncertainty — TODO §12; stock
-protocol is UNCHANGED unless opted in):
-
-* ``evaluate(..., ranks=<sidecar name or path>, stratified_cap=n)`` selects, per
-  task, the prepared full-population rows whose R1 rank is ``<= min(n, N_t)``
-  (nested: larger caps include smaller caps), keyed by stable ``question_id``.
-  Row/option/score identity is preserved (selection happens on the prepared
-  full rows after the cache-first load), and rank-only changes never invalidate
-  the prepared cache (the C2 fingerprint excludes them by design).  The
-  selection protocol, rank artifact fingerprint (content hash + file hashes +
-  dataset fingerprint), cap, seed, and actual sample/population/coverage counts
-  are tracked in :attr:`EvalResult.stratified`; missing strata are reported
-  explicitly and a too-small cap for full stratum coverage is exposed as an
-  incomplete (not falsely unbiased) estimate, never silently filled from other
-  strata.
-* Estimators (computed from the same per-question results — NO extra forward):
-  per task ``a_hat_t = sum_h (N_th/N_t) a_hat_th`` with full population sizes
-  ``N_t``/``N_{t,h}`` from verified sidecar+manifest metadata (never sample
-  counts), ``c_t = (a_hat_t - b_t)/(1 - b_t)``; standard equal-task CORE remains
-  the default.  Opt-in ``alpha`` gives ``w_t(alpha)=N_t^alpha/sum_j(N_j^alpha)``
-  and ``C_alpha = sum_t w_t c_t`` (alpha=0 equal-task, alpha=1
-  population-weighted), labeled separately in :attr:`EvalResult.weighted`;
-  :meth:`EvalResult.core_at_alpha` / :meth:`StratifiedReport.c_at_alpha`
-  recompute another alpha from the same results without inference.  Weights
-  normalize over the explicitly evaluated task set.
-* Finite-population variance per task
-  ``Var(a_hat_t) = sum_h (N_th/N_t)^2 (1 - n_th/N_th) s_th^2 / n_th`` (census
-  strata contribute zero; ``s_th^2`` the binary sample variance), aggregated as
-  ``Var = sum_t (w_t/(1-b_t))^2 Var(a_hat_t)``; SE and a clearly labeled
-  approximate interval are reported only when estimable (n=0 or noncensus n=1
-  strata lack variance info; skipped examples break the fixed-n design).  This
-  SE is ESTIMATION uncertainty of the sampling design only — it does not include
-  numerical kernel drift or model-to-model paired change.  Full-population
-  (cap >= N_t) alpha=0 equals stock full CORE for the same inputs/demos.
+Distributed combination sums actual question/task counts across uneven and
+empty shards. Opt-in stratification uses verified
+population sizes and reports uncovered strata and selected skips. Uncertainty
+is finite-population sampling uncertainty, distinct from numerical drift or
+paired model changes. Noncensus singleton strata lack variance; missing coverage,
+selected skips or aggregate zero variance outside census suppress intervals.
+Public entry points and supported inputs are documented on evaluate/combine_results.
 """
 
 from __future__ import annotations
@@ -200,11 +78,6 @@ class EvaluatorError(ValueError):
 _MAX_AUDIT_LOGIT_VALUES = 65_536
 
 
-# --------------------------------------------------------------------------- #
-# Result types (C7)                                                           #
-# --------------------------------------------------------------------------- #
-
-
 @dataclass
 class TaskAggregate:
     """Per-task aggregate from ACTUAL evaluated questions of this result."""
@@ -218,12 +91,6 @@ class TaskAggregate:
     c_t: float          # centered score (a_t - b_t) / (1 - b_t)
     N_t: int = 0        # full population from the manifest (informational)
     n_selected: int = 0  # config selection size from the manifest
-
-
-# --------------------------------------------------------------------------- #
-# R2 — stratified estimators, population weighting, finite-population        #
-# variance (opt-in; stock aggregation above is unchanged)                     #
-# --------------------------------------------------------------------------- #
 
 
 def _validate_alpha(alpha: float) -> float:
@@ -907,10 +774,6 @@ def _core(per_task: dict[str, TaskAggregate]) -> float:
         return float("nan")
     return sum(vals) / len(vals)
 
-
-# --------------------------------------------------------------------------- #
-# R2 — stratified selection bookkeeping, estimators and finite-pop variance   #
-# --------------------------------------------------------------------------- #
 
 _Z95 = 1.959963984540054  # normal quantile for the labeled approximate interval
 

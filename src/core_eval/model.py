@@ -1,43 +1,17 @@
-"""C4 model adapter: wrap an already-in-memory causal LM + tokenizer.
+"""Adapter for an already-in-memory causal LM and tokenizer.
 
-Contract (TODO.md section 14, record C4):
+One native trunk forward omits the full vocabulary head. Selected projection
+preserves native norm, embeddings, residuals, bias, tied weights, softcap and
+compute/output dtype semantics. Model backends declare capabilities.
+Attention substitution and eval/train state restore on
+normal and exceptional exit.
 
-- one native trunk forward per batch returning selected-position hidden states
-  WITHOUT executing the full vocabulary projection (no hook that captures the
-  hidden state and then still calls the full head);
-- a native selected-head projection preserving final norm, embeddings,
-  residuals, MLP, bias, tied weights, native head postprocessing, loss
-  semantics, and dtype/autocast rules (projection compute/output dtype need
-  not equal weight-storage dtype);
-- attention call substitution with guaranteed restoration on normal AND
-  exceptional exit, together with eval/train state;
-- declared capability flags (native scale, softcaps, sliding window, GQA,
-  head bias/dtype/softcap semantics).
-
-The runtime stays model-agnostic: HF-style models are detected by duck typing
-(the ``transformers`` package is only imported lazily, inside the attention
-registry patch); every other model family is adapted through an explicit
-``backend=`` object -- see ``benchmarks/gptlab.py`` for GPT-Lab
-(art-test-stack/gpt-lab @ 3a2b132a442c0896edd6c2f976c3ca43e885bf5c).
-
-Attention op contract (C5): ``op(q, k, v, *, segments, positions, scale,
-softcap=None, window=None)`` with ``q`` of shape ``(T, Hq, D)`` and ``k``/``v``
-of shape ``(T, Hkv, D)`` on a single contiguous token axis (no batch dim, no
-page/gather API), ``segments`` an ``(R, 3)`` integer tensor of
-``[start, end, prefix_len)`` spans, ``positions`` a ``(T,)`` integer tensor of
-logical positions; returns ``(T, Hq, D)`` in query order.  The backend wrapper
-adapts the native per-family layout to this contract.  Verified native
-layouts (never guessed from tensor rank):
-
-- GPT-Lab @ 3a2b132: ``CausalSelfAttention`` builds q/k/v as ``(B, T, H, D)``
-  and ``flash_attn_func`` takes and returns ``(B, T, H, D)``.
-- HF transformers 5.27 registry (``ALL_ATTENTION_FUNCTIONS``): attention
-  functions take ``(B, H, T, D)`` and return ``(B, T, H, D)``.
-
-Native ``(left, right)`` attention windows are normalized to the C5 left-only
-window by :func:`normalize_window` before they reach the op (``right != 0`` is
-rejected with :class:`UnsupportedModelError` in ``validate()``, before any
-forward; ``left < 0`` -> ``None``; else ``int(left)``).
+HF detection is duck-typed, with lazy Transformers imports. Other families use
+an explicit backend (GPT-Lab glue and its exact pin live in benchmarks/gptlab.py).
+Native HF attention takes (B,H,T,D) and returns (B,T,H,D). The branch operation
+uses contiguous q=(T,Hq,D), k/v=(T,Hkv,D), compact segments and logical positions.
+Native windows normalize through normalize_window before dispatch. Unsupported
+right extents fail before forward.
 """
 
 from __future__ import annotations

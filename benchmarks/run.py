@@ -502,7 +502,7 @@ ARM_SPECS = {
                         "prepared_command": (
                             "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python "
                             "benchmarks/run.py --device cuda --workdir .tmp/codex/b1gpu/run-h100 "
-                            "--arms ordinary,packed,packed-fa4-mask --repeats 5   # authorized H100 only; "
+                            "--dtype bfloat16 --arms ordinary,packed,packed-fa4-mask --repeats 5   # authorized H100 only; "
                             "isolated parity first: <cuda venv>/bin/python -m pytest "
                             "kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k gpu")},
     "packed-fa4-sparse": {"kind": "packed", "strategy": "packed", "attention_backend": "fa4-sparse",
@@ -511,7 +511,7 @@ ARM_SPECS = {
                           "prepared_command": (
                               "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python "
                               "benchmarks/run.py --device cuda --workdir .tmp/codex/b1gpu/run-h100 "
-                              "--arms ordinary,packed,packed-fa4-sparse --repeats 5   # authorized H100 only; "
+                              "--dtype bfloat16 --arms ordinary,packed,packed-fa4-sparse --repeats 5   # authorized H100 only; "
                               "isolated parity first: <cuda venv>/bin/python -m pytest "
                               "kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k 'gpu and sparse'")},
     # scoring_backend="cuda" (I2, merged): the reviewed S2a/S2b output-scoring
@@ -567,13 +567,13 @@ PREPARED_ARMS = [
     {"name": "direct-fa4-mask",
      "hypothesis": "Direct FA4 mask-only over original contiguous Q/K/V + branch metadata (may still execute masked tiles).",
      "requires": "CUDA SM90 + K1 merged source + K5 local build + built artifact loadable via CORE_EVAL_LOCAL_KERNELS + I1-FA4 wiring of the 'fa4-mask' name in evaluate()",
-     "command": "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --arms ordinary,packed,packed-fa4-mask  # NOW a runner arm (packed-fa4-mask); attempted only with a built artifact; isolated parity first: -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k gpu",
+     "command": "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --dtype bfloat16 --arms ordinary,packed,packed-fa4-mask  # NOW a runner arm (packed-fa4-mask); attempted only with a built artifact; isolated parity first: -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k gpu",
      "status": "prepared-not-run — wired as runner arm 'packed-fa4-mask' (attempted only when CORE_EVAL_LOCAL_KERNELS loads a built artifact via the official kernels loader; on this base evaluate() accepts attention_backend {torch,native,metal} only, so the name is recorded unsupported with the original error until I1-FA4 wiring — never faked)",
      "blocker": "no CUDA device on this Mac; no built fa4 artifact (K5 build pending); no H100 authorization", "timings": None},
     {"name": "direct-fa4-sparse",
      "hypothesis": "Direct FA4 block-sparse: same unique tensors, wholly masked tiles skipped (K2b); executed tile counts vs theoretical allowed pairs reported.",
      "requires": "CUDA SM90 + K2b merged source + K5 build + built artifact loadable via CORE_EVAL_LOCAL_KERNELS + I1-FA4 wiring of the 'fa4-sparse' name in evaluate()",
-     "command": "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --arms packed,packed-fa4-sparse  # NOW a runner arm (packed-fa4-sparse); isolated parity first: -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k 'gpu and sparse'",
+     "command": "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --dtype bfloat16 --arms packed,packed-fa4-sparse  # NOW a runner arm (packed-fa4-sparse); isolated parity first: -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k 'gpu and sparse'",
      "status": "prepared-not-run — wired as runner arm 'packed-fa4-sparse' (same artifact gate; recorded unsupported with the original error until I1-FA4 wiring — never faked)",
      "blocker": "no CUDA device on this Mac; GPU parity pending; no built artifact; no H100 authorization", "timings": None},
     {"name": "direct-fa3",
@@ -632,13 +632,35 @@ class Runner:
     def setup(self):
         a = self.args
         t0 = time.perf_counter()
-        self.artifact = build_tiny_artifact(self.workdir, self.config)
+        self.artifact = (Path(a.artifact).resolve() if a.artifact else
+                         build_tiny_artifact(self.workdir, self.config))
         t1 = time.perf_counter()
-        self.model = make_tiny_model(
-            a.seed, a.vocab, a.d_model, a.layers, a.heads, a.kv_heads, a.head_dim, a.max_context
-        )
+        dtype = getattr(torch, a.dtype)
+        if a.checkpoint:
+            from transformers import AutoConfig, AutoTokenizer, AutoModelForCausalLM
+
+            config = AutoConfig.from_pretrained(a.checkpoint, local_files_only=True)
+            if getattr(config, "model_type", None) != "llama":
+                raise ValueError("local checkpoint must use the supported native Llama architecture")
+            layers = int(config.num_hidden_layers)
+            width = int(config.hidden_size)
+            heads = int(config.num_attention_heads)
+            if self.device.type in ("cpu", "mps") and (
+                not 1 <= layers <= MAX_LAYERS or width / layers > MAX_DMODEL_OVER_DEPTH
+                or not 1 <= heads <= MAX_HEADS
+            ):
+                raise ValueError("local checkpoint exceeds laptop layer/width/head limits")
+            self.tok = AutoTokenizer.from_pretrained(a.checkpoint, local_files_only=True)
+            self.model = AutoModelForCausalLM.from_pretrained(
+                a.checkpoint, config=config, local_files_only=True, torch_dtype=dtype,
+                attn_implementation="sdpa",
+            )
+        else:
+            self.model = make_tiny_model(
+                a.seed, a.vocab, a.d_model, a.layers, a.heads, a.kv_heads, a.head_dim, a.max_context
+            ).to(dtype=dtype)
         if self.device_ok and self.device.type != "cpu":
-            self.model.to(self.device)  # on an unavailable cuda device the model stays on CPU: every arm is recorded unsupported, never faked
+            self.model.to(self.device)
         t2 = time.perf_counter()
         # one C4 adapter around the already-in-memory model; evaluate() accepts
         # it directly, and adapter.stats gives actual per-call attention
@@ -647,9 +669,10 @@ class Runner:
         t3 = time.perf_counter()
         self.setup_seconds = {"artifact_build": t1 - t0, "model_build": t2 - t1,
                               "adapter_wrap": t3 - t2}
-        print(f"[setup] model: layers={a.layers} d_model={a.d_model} heads={a.heads} "
-              f"kv_heads={a.kv_heads} head_dim={a.head_dim} vocab={a.vocab} "
-              f"max_pos={a.max_context} device={self.device} "
+        config = self.model.config
+        print(f"[setup] model: layers={config.num_hidden_layers} d_model={config.hidden_size} heads={config.num_attention_heads} "
+              f"kv_heads={config.num_key_value_heads} head_dim={config.head_dim} vocab={config.vocab_size} "
+              f"max_pos={a.max_context} device={self.device} dtype={a.dtype} "
               f"attn_impl={self.adapter.capabilities.attn_impl} "
               f"gqa={self.adapter.capabilities.gqa} "
               f"max_context_cap={self.adapter.capabilities.max_context}", flush=True)
@@ -687,6 +710,7 @@ class Runner:
             ds = D.load_prepared(
                 self.artifact, self.config, tokenizer=self.tok, cache_dir=cdir,
                 backend=self.backend, strict=self.strict_reader, stats=s,
+                max_context=min(a.max_context, int(self.adapter.capabilities.max_context)),
             )
             sync_device(self.device)
             t1 = time.perf_counter()
@@ -698,6 +722,7 @@ class Runner:
             ds = D.load_prepared(
                 self.artifact, self.config, tokenizer=self.tok, cache_dir=cdir,
                 backend=self.backend, strict=self.strict_reader, stats=s2,
+                max_context=min(a.max_context, int(self.adapter.capabilities.max_context)),
             )
             sync_device(self.device)
             t1 = time.perf_counter()
@@ -786,7 +811,7 @@ class Runner:
     def audit_pass(self, ds):
         a = self.args
         ctx = min(a.max_context, int(self.adapter.capabilities.max_context))
-        bos = int(self.tok.get_bos_token_id())
+        bos = D.get_bos_token_id(self.tok)
         results, statuses = {}, {}
         for name in a.arms:
             spec = ARM_SPECS[name]
@@ -959,6 +984,7 @@ class Runner:
                 "results_location": "git-ignored .tmp workdir only; nothing checked in",
             },
             "setup_seconds": self.setup_seconds,
+            "model": {"checkpoint": self.args.checkpoint, "dtype": str(next(self.model.parameters()).dtype)},
             "artifact": {
                 "path": str(self.artifact), "config": self.config,
                 "n_rows": ds.n_rows, "n_questions": len(set(ds.question_ids)),
@@ -1850,6 +1876,9 @@ def parse_args(argv=None):
                         "authorized GPU host (TODO §13 Q-H100) — plumbed to evaluate(device=...); "
                         "without CUDA the run fails cleanly with the original torch error and "
                         "every arm recorded unsupported (never faked)")
+    p.add_argument("--dtype", choices=["float32", "bfloat16", "float16"], default="float32")
+    p.add_argument("--artifact", help="local staged dataset artifact directory (b1)")
+    p.add_argument("--checkpoint", help="local HF model and tokenizer directory (b1)")
     p.add_argument("--config", default="cap16", choices=sorted(CONFIG_CAPS), help="staged artifact config (b1)")
     p.add_argument("--max-rows", type=int, default=MAX_ROWS_PER_FORWARD, help="row budget per forward")
     p.add_argument("--max-context", type=int, default=MAX_LOGICAL_CONTEXT, help="token/logical-context budget")
@@ -1906,6 +1935,11 @@ def parse_args(argv=None):
         p.error("--vocab must be >= 128 (tiny char tokenizer ids start at 36, specials 0..3)")
     if args.experiment == "b1":
         args.arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+        if any(arm in args.arms for arm in ("packed-fa4-mask", "packed-fa4-sparse")) and args.dtype == "float32":
+            p.error("FA4 comparisons require --dtype bfloat16 or --dtype float16 for every arm")
+        for path in (args.artifact, args.checkpoint):
+            if path and not Path(path).is_dir():
+                p.error(f"local input directory does not exist: {path}")
         unknown = [a for a in args.arms if a not in ARM_SPECS]
         if unknown:
             p.error(f"unknown arms {unknown}; choose from {sorted(ARM_SPECS)}")

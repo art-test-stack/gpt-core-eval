@@ -548,7 +548,7 @@ def generate_ranks(dataset_dir, *, embeddings, config=DEFAULT_CONFIG, name=None,
 
 
 def load_rank_sidecar(ranks_path):
-    """Load a rank sidecar: .json metadata (sibling .parquet) or a bare .parquet.
+    """Load rank Parquet and its same-stem JSON metadata when present.
     Returns (rows, metadata-or-None)."""
     p = Path(ranks_path)
     if p.suffix == ".json":
@@ -556,7 +556,8 @@ def load_rank_sidecar(ranks_path):
         pq_path = p.with_suffix(".parquet")
     else:
         pq_path = p
-        meta = None
+        meta_path = p.with_suffix(".json")
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else None
     if not pq_path.is_file():
         raise FileNotFoundError(f"rank parquet not found: {pq_path}")
     rows = pq.read_table(pq_path).to_pylist()

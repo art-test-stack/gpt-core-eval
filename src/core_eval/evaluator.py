@@ -228,14 +228,19 @@ class TaskAggregate:
 # --------------------------------------------------------------------------- #
 
 
+def _validate_alpha(alpha: float) -> float:
+    alpha = float(alpha)
+    if not math.isfinite(alpha) or alpha < 0:
+        raise EvaluatorError(f"alpha must be finite and >= 0, got {alpha}")
+    return alpha
+
+
 def task_weights(n_ts: Mapping[str, int], alpha: float, tasks: Sequence[str]) -> dict[str, float]:
     """``w_t(alpha) = N_t^alpha / sum_j(N_j^alpha)`` over the explicitly given
     task set (the evaluated tasks).  ``N_t`` is the FULL population size from
     verified metadata (manifest/sidecar) — never a sample count.  ``alpha=0``
     gives equal-task weights 1/|tasks|; ``alpha=1`` population-weighted."""
-    alpha = float(alpha)
-    if alpha < 0:
-        raise EvaluatorError(f"alpha must be >= 0, got {alpha}")
+    alpha = _validate_alpha(alpha)
     sel = list(tasks)
     if not sel:
         raise EvaluatorError("task_weights needs a non-empty task set")
@@ -257,6 +262,7 @@ def weighted_core_alpha(
     population-weighted centered CORE.  Pure post-processing of per-task
     results — no inference.  Returns ``(C_alpha, weights)``.
     """
+    alpha = _validate_alpha(alpha)
     ev = [t for t, ta in per_task.items() if ta.n_evaluated > 0]
     if not ev:
         return float("nan"), {}
@@ -338,6 +344,7 @@ class StratifiedReport:
     def c_at_alpha(self, alpha: float) -> float:
         """Recompute ``C_alpha`` for another alpha from the SAME stratified task
         results — no inference, no extra forward."""
+        alpha = _validate_alpha(alpha)
         ev = [t for t, r in self.per_task.items() if r.n_evaluated > 0]
         if not ev:
             return float("nan")
@@ -482,9 +489,7 @@ def _load_dataset(dataset, tokenizer, cap, max_context, strict, rank_id):
             want = -1 if want is None else int(want)
             if int(cap) != want:
                 msg = f"cap {cap} incompatible with config {config!r} (stock max_per_task={want})"
-                if strict:
-                    raise EvaluatorError(msg)
-                warnings.append(msg)
+                raise EvaluatorError(msg)
         if not ds.task_table:
             msg = (
                 "prepared dataset carries no manifest task table; load it via "
@@ -1248,13 +1253,9 @@ def evaluate(
         )
     if cap is not None:
         cap = int(cap)
-        if cap == -1:
-            cap = None
     # R2 opt-in parameter validation
     if alpha is not None:
-        alpha = float(alpha)
-        if not alpha >= 0:
-            raise EvaluatorError(f"alpha must be >= 0, got {alpha}")
+        alpha = _validate_alpha(alpha)
     sidecar = None
     selected_order: list[str] | None = None
     if ranks is not None:
@@ -1297,7 +1298,7 @@ def evaluate(
     # -- R2 opt-in: load + validate the rank sidecar and select nested ranks - #
     stratified_proto: dict | None = None
     if ranks is not None:
-        if config != "full" or cap is not None:
+        if config != "full" or cap not in (None, -1):
             raise EvaluatorError(
                 "stratified selection (ranks=...) requires the FULL population: config "
                 f"'full' with cap=None/-1 (got config={config!r}, cap={cap!r}); R1 rank "
@@ -1698,7 +1699,7 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
             setattr(counts, f, getattr(counts, f) + getattr(c, f))
         counts.max_width = max(counts.max_width, c.max_width)
 
-    task_order: list[str] = list(base.per_task.keys())
+    task_order = [str(t["task"]) for t in base.load.get("task_table", [])]
     totals: dict[str, dict] = {}
     for r in results:
         for task, ta in r.per_task.items():
@@ -1711,6 +1712,8 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
             totals[task]["n_correct"] += ta.n_correct
     per_task: dict[str, TaskAggregate] = {}
     for task in task_order:
+        if task not in totals:
+            continue
         t = totals[task]
         n_eval, n_correct = t["n_evaluated"], t["n_correct"]
         a_t = n_correct / n_eval if n_eval else float("nan")
@@ -1829,6 +1832,16 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
                   "warmup_kernel_calls"):
             if all(k in d for d in sds):
                 scoring_detail[k] = sum(int(d[k]) for d in sds)
+    # Keep shared provenance; rank-local loading work is not a global value.
+    load = {k: v for k, v in base.load.items()
+            if all(k in r.load and r.load[k] == v for r in results)}
+    if base.world_size > 1:
+        for key in ("cache_hit", "parquet_rows_read", "tokenize_calls"):
+            load.pop(key, None)
+    if any("shard_questions" in r.load for r in results):
+        membership = {q: task for r in results
+                      for q, task in r.load.get("shard_questions", {}).items()}
+        load["shard_questions"] = dict(sorted(membership.items()))
     return EvalResult(
         core=_core(per_task),
         per_task=per_task,
@@ -1843,7 +1856,7 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
         scoring=base.scoring,
         rank_id=-1,
         world_size=base.world_size,
-        load=base.load,
+        load=load,
         attention_backend_detail=backend_detail,
         scoring_backend=base.scoring_backend,
         scoring_backend_detail=scoring_detail,

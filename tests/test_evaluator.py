@@ -749,8 +749,17 @@ def test_weighted_combine_accepts_empty_first_rank(prepared, model, tok):
     ranks = [evaluate(model, tok, prepared, device="cpu", rank_id=r, world_size=5, alpha=0.5)
              for r in range(5)]
     assert ranks[-1].per_task == {} and ranks[-1].weighted["alpha"] == 0.5
+    for i, rank in enumerate(ranks):
+        rank.load["tokenize_calls"] = 1
+        rank.load["parquet_rows_read"] = 2
+        rank.load["cache_hit"] = bool(i % 2)
     result = combine_results(ranks[::-1])
     full = evaluate(model, tok, prepared, device="cpu", alpha=0.5)
+    assert list(result.per_task) == list(full.per_task)
+    assert result.load["shard_questions"] == dict(zip(prepared.question_ids, prepared.tasks))
+    assert ranks[-1].load["shard_questions"] == {}
+    assert result.load == combine_results(ranks).load
+    assert not result.load.keys() & {"cache_hit", "parquet_rows_read", "tokenize_calls"}
     assert result.core == full.core
     assert result.weighted["C_alpha"] == pytest.approx(full.weighted["C_alpha"])
     assert result.weighted["weights"] == pytest.approx(full.weighted["weights"])
@@ -1074,6 +1083,20 @@ def test_cap_config_and_source_loading(artifact, tok, tmp_path, monkeypatch):
         evaluate(model, tok, ds, device="cpu", cap=500)
 
 
+@pytest.mark.parametrize("form", ["tuple", "artifact", "prepared"])
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("cap", [-1, 500])
+def test_incompatible_caps_rejected_for_all_input_forms(artifact, tok, tmp_path, model, form, strict, cap):
+    if form == "tuple":
+        dataset = (artifact, "cap16")
+    elif form == "artifact":
+        dataset = D.resolve_artifact(artifact, "cap16")
+    else:
+        dataset = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
+    with pytest.raises(ValueError, match="cap.*incompatible"):
+        evaluate(model, tok, dataset, device="cpu", cap=cap, strict=strict)
+
+
 # --------------------------------------------------------------------------- #
 # 8. D3-style staged artifact (real D1 builder) end-to-end + stock parity     #
 # --------------------------------------------------------------------------- #
@@ -1085,11 +1108,16 @@ def test_d3_staged_artifact_end_to_end_stock_parity(tmp_path, tok):
     art = _d3_artifact(tmp_path)  # real dataset/build.py staging, configs cap16/cap500/full
     ds = load_prepared(art, "full", tokenizer=tok, cache_dir=tmp_path / "cache")
     model = make_model(vocab=128, max_pos=258)
-    res = evaluate(model, tok, ds, device="cpu", attention_backend="native", audit=True)
+    res = evaluate(model, tok, ds, device="cpu", cap=-1, attention_backend="native", audit=True)
     outcomes, agg, core, _pt = stock_reference(model, tok, ds)
     assert list(res.per_task.keys()) == ["mc_task", "schema_task", "lm_task"]
     assert [res.per_task[t].b_t for t in res.per_task] == [0.25, 0.5, 0.0]
     assert [res.per_task[t].n_evaluated for t in res.per_task] == [20, 3, 4]  # full population
+    capped = evaluate(model, tok, (art, "cap16"), device="cpu", cap=16, attention_backend="native")
+    assert [capped.per_task[t].n_evaluated for t in capped.per_task] == [16, 3, 4]
+    for source in (art, (art, "full"), D.resolve_artifact(art, "full")):
+        full = evaluate(model, tok, source, device="cpu", cap=-1, attention_backend="native")
+        assert full.counts.questions_evaluated == 27 and full.core == res.core
     audit = {a.question_id: a for a in res.audit}
     assert set(audit) == set(outcomes)
     max_diff = 0.0
@@ -2299,6 +2327,23 @@ def test_r2_validation_errors(strat_artifact, tok, model, tmp_path):
     make_rank_sidecar(strat_artifact, "badcov", bad, manifest=D.load_manifest(strat_artifact, "full"))
     with pytest.raises(EvaluatorError, match="ID coverage"):
         evaluate(model, tok, (strat_artifact, "full"), device="cpu", ranks="badcov", stratified_cap=4)
+
+
+@pytest.mark.parametrize("alpha", [float("inf"), -float("inf"), float("nan")])
+def test_nonfinite_alpha_rejected_in_weighting_entry_points(strat_artifact, tok, model, alpha):
+    empty = evaluate(model, tok, (strat_artifact, "full"), device="cpu", cap=-1,
+                     ranks="hand", stratified_cap=4, rank_id=14, world_size=15)
+    assert math.isnan(empty.core_at_alpha(0.5)) and math.isnan(empty.stratified.c_at_alpha(0.5))
+    operations = (
+        lambda: evaluate(model, tok, (strat_artifact, "full"), device="cpu", alpha=alpha),
+        lambda: evaluator_mod.task_weights({"task": 1}, alpha, ["task"]),
+        lambda: evaluator_mod.weighted_core_alpha({}, alpha),
+        lambda: empty.core_at_alpha(alpha),
+        lambda: empty.stratified.c_at_alpha(alpha),
+    )
+    for operation in operations:
+        with pytest.raises(EvaluatorError, match="alpha"):
+            operation()
 
 
 # --------------------------------------------------------------------------- #

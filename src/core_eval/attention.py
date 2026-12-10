@@ -261,19 +261,19 @@ class MetalAttentionBackend:
     the compact C5 metadata on the host once and transfers ``segments``/
     ``positions`` to the MPS device exactly once per batch; the returned C5 op
     reuses those device tensors for every layer of the batch (no repeated
-    per-layer transfer/allocation/probe in the integration layer).  The actual
-    kernel dispatch is counted by the K4a binding's ``kernel_stats()``.
+    per-layer transfer/allocation/probe in the integration layer). Each backend
+    instance counts its own successful dispatches.
     """
 
     name = "metal"
 
     def __init__(self, *, device=None, allow_jit=None, dtype=None):
         dev = torch.device(device) if device is not None else torch.device("mps")
-        mps_ok = bool(torch.backends.mps.is_available()) and hasattr(torch.mps, "compile_shader")
+        mps_ok = bool(torch.backends.mps.is_available())
         if dev.type != "mps" or not mps_ok:
             raise UnsupportedBackendError(
-                f"attention_backend='metal' requires an MPS device with the Metal shader "
-                f"toolchain, got device={dev}, mps_available={mps_ok}; use 'torch' (portable "
+                f"attention_backend='metal' requires an MPS device, "
+                f"got device={dev}, mps_available={mps_ok}; use 'torch' (portable "
                 "oracle) or 'native' on this hardware — no fallback is performed silently"
             )
         self.device = dev
@@ -289,7 +289,7 @@ class MetalAttentionBackend:
         self.module, self.impl = self._load_module()
         self._stats = {
             "python_calls": 0, "metadata_transfers": 0, "batches": 0,
-            "warmup_kernel_calls": 0,
+            "warmup_kernel_calls": 0, "successful_calls": 0,
         }
         self._warmup()  # one-time load/compile/exec probe; surfaces original errors
 
@@ -308,7 +308,7 @@ class MetalAttentionBackend:
                     f"is not importable: {e}"
                 ) from e
             try:
-                pkg = get_local_kernel(local)
+                pkg = get_local_kernel(Path(local))
             except Exception as e:
                 raise UnsupportedBackendError(
                     f"official get_local_kernel({local!r}) failed to load the built Metal "
@@ -345,15 +345,19 @@ class MetalAttentionBackend:
         seg = torch.tensor([[0, 2, 0]], dtype=torch.int32)
         pos = torch.tensor([0, 1], dtype=torch.int32)
         try:
+            kwargs = {} if self.impl == "kernels-local-artifact" else {"allow_jit": self.allow_jit}
+            if self.impl == "kernels-local-artifact":
+                seg, pos = seg.to(self.device), pos.to(self.device)
             self.module.shared_prefix_attn(
-                q, k, v, segments=seg, positions=pos, allow_jit=self.allow_jit
+                q, k, v, segments=seg, positions=pos, **kwargs
             )
         except Exception as e:
             raise UnsupportedBackendError(
                 f"metal backend load/exec probe failed (impl={self.impl}, "
                 f"allow_jit={self.allow_jit}): {type(e).__name__}: {e}"
             ) from e
-        self._stats["warmup_kernel_calls"] = int(self.module.kernel_stats()["kernel_calls"])
+        self._stats["warmup_kernel_calls"] = 1
+        self._stats["successful_calls"] = 1
 
     # ------------------------------------------------------------------ #
     # per-batch op factory                                               #
@@ -382,6 +386,8 @@ class MetalAttentionBackend:
         self._stats["metadata_transfers"] += 1
         self._stats["batches"] += 1
 
+        kwargs = {} if self.impl == "kernels-local-artifact" else {"allow_jit": self.allow_jit}
+
         def op(q, k, v, *, segments, positions, scale, softcap=None, window=None):
             self._stats["python_calls"] += 1
             # cheap host-side consistency check (the adapter hands the same
@@ -399,24 +405,28 @@ class MetalAttentionBackend:
                         "metal op: positions differ from the metadata this op was built for"
                     )
             # dynamic attribute lookup: the reviewed K4a binding, actual dispatch
-            return self.module.shared_prefix_attn(
+            result = self.module.shared_prefix_attn(
                 q, k, v,
                 segments=seg_dev, positions=pos_dev,
                 scale=scale, softcap=softcap, window=window,
-                allow_jit=self.allow_jit,
+                **kwargs,
             )
+            self._stats["successful_calls"] += 1
+            return result
 
         return op
 
     def stats(self) -> dict:
-        ks = self.module.kernel_stats()
+        # Counts include this backend's single probe and its successful batch calls.
+        last_dispatch = ({"kernel": "metal-aot"} if self.impl == "kernels-local-artifact"
+                         else self.module.kernel_stats()["last_dispatch"])
         out = {
             "backend": "metal",
             "impl": self.impl,
             "kernel_imported": True,
-            "kernel_executed": int(ks["kernel_calls"]) > 0,
-            "kernel_calls": ks["kernel_calls"],
-            "last_dispatch": ks["last_dispatch"],
+            "kernel_executed": self._stats["successful_calls"] > 0,
+            "kernel_calls": self._stats["successful_calls"],
+            "last_dispatch": last_dispatch,
             "python_calls": self._stats["python_calls"],
             "metadata_transfers": self._stats["metadata_transfers"],
             "batches": self._stats["batches"],

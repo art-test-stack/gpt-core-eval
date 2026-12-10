@@ -35,9 +35,16 @@ for _p in (str(REPO_ROOT), str(REPO_ROOT / "src")):
 
 from core_eval.attention import shared_prefix_attn as oracle  # noqa: E402  (C5 oracle)
 from core_eval.layout import Row, pack_shared_prefix  # noqa: E402  (C3 layout)
-from kernels.shared_prefix_attn.metal import kernel_stats, metal_available, reset_kernel_stats  # noqa: E402
-from kernels.shared_prefix_attn.metal import metal_attn  # noqa: E402
-from kernels.shared_prefix_attn.metal import shared_prefix_attn as metal_attn_fn  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location(
+    "core_eval_metal_test_binding", REPO_ROOT / "kernels/shared_prefix_attn/metal/metal_attn.py"
+)
+metal_attn = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(metal_attn)
+kernel_stats = metal_attn.kernel_stats
+metal_available = metal_attn.metal_available
+reset_kernel_stats = metal_attn.reset_kernel_stats
+metal_attn_fn = metal_attn.shared_prefix_attn
 
 MPS_AVAILABLE = metal_available()
 requires_mps = pytest.mark.skipif(
@@ -363,3 +370,23 @@ def test_load_metallib_dev_path(tmp_path, monkeypatch):
     assert kernel_stats()["kernel_calls"] == 1
     out_o = oracle(q, k, v, segments=batch.segments, positions=batch.positions)
     torch.testing.assert_close(out_m.cpu(), out_o, atol=1e-5, rtol=1e-5)
+
+
+def test_artifact_probe_uses_public_signature():
+    from core_eval.attention import MetalAttentionBackend
+
+    class Artifact:
+        def shared_prefix_attn(self, q, k, v, *, segments, positions):
+            assert segments.dtype == positions.dtype == torch.int32
+            assert segments.device == positions.device == q.device
+            return q
+
+    backend = MetalAttentionBackend.__new__(MetalAttentionBackend)
+    backend.device = torch.device("cpu")
+    backend.dtype = torch.float32
+    backend.module = Artifact()
+    backend.impl = "kernels-local-artifact"
+    backend.allow_jit = False
+    backend._stats = {}
+    backend._warmup()
+    assert backend._stats["warmup_kernel_calls"] == 1

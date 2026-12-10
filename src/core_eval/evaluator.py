@@ -753,6 +753,8 @@ def _run_batches(
         # Both modes use the existing scoring op. Exact normalization sees only
         # its referenced states when a candidate-only group shares the batch.
         has_rank = "rank" in mode_by_q.values()
+        lm_pairs = torch.cat([p[2] for p in lm_parts], dim=0) if lm_parts else None
+        lm_predictions = None
         nlls_by_q: dict[str, torch.Tensor] = {}
         score_kind_by_q: dict[str, str] = {}
         for mode in ("exact", "rank"):
@@ -771,8 +773,15 @@ def _run_batches(
                         options.append(OptionEvents(option=o.option, events=pairs))
                     compact.append(QuestionSpec(question_id=q.question_id, options=tuple(options)))
                 pass_specs = compact
+            scoring_audit.greedy_states = None
+            if mode == "exact" and lm_pairs is not None and sc_backend.name == "torch":
+                scoring_audit.greedy_states = (
+                    torch.searchsorted(states, lm_pairs[:, 0].contiguous()) if has_rank else lm_pairs[:, 0]
+                )
             res = score_questions_backend(sc_backend, pass_hidden, head, pass_specs,
                                           mode=mode, audit=scoring_audit)
+            if mode == "exact" and scoring_audit.greedy_states is not None:
+                lm_predictions = scoring_audit.greedy_tokens
             counts.head_calls += 1
             counts.projected_states += int(pass_hidden.shape[0])
             if audit:
@@ -788,13 +797,13 @@ def _run_batches(
                         nlls_by_q[q.question_id] = scoring_audit.event_scores[offset : offset + n]
                     offset += n
 
-        if lm_parts:
-            lm_pairs = torch.cat([p[2] for p in lm_parts], dim=0)
-            lm_states, lm_inverse = torch.unique(lm_pairs[:, 0], sorted=True, return_inverse=True)
-            lm_predictions = sc_backend.lm_argmax(hidden_u[lm_states], head)[lm_inverse]
+        if lm_pairs is not None:
+            if lm_predictions is None:
+                lm_states, lm_inverse = torch.unique(lm_pairs[:, 0], sorted=True, return_inverse=True)
+                lm_predictions = sc_backend.lm_argmax(hidden_u[lm_states], head)[lm_inverse]
+                counts.head_calls += 1
+                counts.projected_states += int(lm_states.numel())
             match = lm_predictions == lm_pairs[:, 1]
-            counts.head_calls += 1
-            counts.projected_states += int(lm_states.numel())
             off = 0
             for qid, r, ev in lm_parts:
                 lm_records.append((qid, match[off : off + ev.shape[0]], lm_predictions[off : off + ev.shape[0]]))

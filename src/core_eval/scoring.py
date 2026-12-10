@@ -311,6 +311,8 @@ class ScoringAudit:
     n_events: int = 0
     vocab_per_projection: int = 0
     event_scores: Optional[torch.Tensor] = None  # (E,) device tensor, audit detail only
+    greedy_states: Optional[torch.Tensor] = None  # requested Torch LM predictor rows
+    greedy_tokens: Optional[torch.Tensor] = None  # argmax IDs in requested row order
 
     def snapshot(self) -> dict[str, int]:
         return {
@@ -369,6 +371,9 @@ def token_nll(
             audit.n_events += 0
         return torch.empty(0, dtype=head.output_dtype, device=hidden.device)
     logits = head.project(hidden)  # (U, valid_vocab), one projection
+    if audit is not None:
+        audit.greedy_tokens = (logits.argmax(dim=-1)[audit.greedy_states]
+                               if audit.greedy_states is not None else None)
     lse = torch.logsumexp(logits, dim=-1)  # one LSE per unique state
     target_logits = logits[p[:, 0], p[:, 1]]
     nll = lse[p[:, 0]] - target_logits

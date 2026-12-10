@@ -292,6 +292,7 @@ def test_rank_only_for_complete_shared_single_token_choices(tmp_path, model, tok
     rows[0]["choices"] = rows[0]["choices"][:n_choices]
     rows[0]["gold"] = min(rows[0]["gold"], n_choices - 1)
     rows[2]["choices"] = ["ax", "bx"]  # single token, distinct predictor states
+    rows.insert(1, rows.pop())  # keep LM beside the rank-eligible question
     tasks = [dict(t) for t in TINY_TASKS]
     tasks[0]["random_baseline"] = 0.5
     art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
@@ -325,6 +326,10 @@ def test_rank_only_for_complete_shared_single_token_choices(tmp_path, model, tok
         from types import SimpleNamespace
         from benchmarks.run import validate_audit
 
+        lm = next(rec for rec in rank.audit if rec.kind == "lm")
+        proxy = next(rec for rec in rank.audit if rec.score_kind == "ranking_proxy")
+        assert lm.batch_rows[0][0] == proxy.batch_rows[0][0]
+        assert lm.greedy_tokens == exact_audit[lm.question_id].greedy_tokens
         shifted = replace(rank, audit=[replace(rec, option_scores=[x + 100 for x in rec.option_scores])
                                        if rec.score_kind == "ranking_proxy" else rec for rec in rank.audit])
         args = SimpleNamespace(arms=["rank", "packed"], max_rows=max_rows)
@@ -336,11 +341,10 @@ def test_rank_only_for_complete_shared_single_token_choices(tmp_path, model, tok
         assert any("proxy execution" in failure for failure in rejected["failures"])
 
 
-def test_mixed_batch_projects_only_lm_states_for_greedy(prepared, model, tok, monkeypatch):
+def test_mixed_batch_reuses_exact_projection_for_greedy(prepared, model, tok, monkeypatch):
     from core_eval.scoring import NativeHead
 
     lm_row = next(r for r in prepared.rows() if r.kind == "lm")
-    lm_count = lm_row.score_end - lm_row.score_start
     with torch.no_grad():
         logits = model(torch.tensor([lm_row.token_ids])).logits
     expected = logits.argmax(-1)[0, lm_row.score_start - 1:lm_row.score_end - 1].tolist()
@@ -353,9 +357,9 @@ def test_mixed_batch_projects_only_lm_states_for_greedy(prepared, model, tok, mo
 
     monkeypatch.setattr(NativeHead, "project", recording_project)
     result = evaluate(model, tok, prepared, device="cpu", max_rows=4, audit=True)
-    assert calls[-1] == lm_count
     events = sum(r.score_end - r.score_start for r in prepared.rows())
-    assert result.counts.projected_states == events * 2 + lm_count
+    assert sum(calls) == events
+    assert result.counts.projected_states == events * 2
     record = next(a for a in result.audit if a.kind == "lm")
     assert record.greedy_tokens == expected
     assert record.correct == (expected == list(lm_row.token_ids[lm_row.score_start:lm_row.score_end]))
@@ -376,7 +380,7 @@ def test_full_logit_audit_is_bounded(tmp_path, tok, vocab, capture):
     assert len(record.greedy_tokens) == len(record.event_nlls) == 16
     assert record.token_ids == [list(ds.row(0).token_ids)]
     assert record.score_spans == [(4, 20)]
-    assert result.counts.head_calls == 2 + int(capture)
+    assert result.counts.head_calls == 1 + int(capture)
 
 
 @pytest.mark.parametrize("strategy", ["ordinary", "packed"])
@@ -641,9 +645,8 @@ def test_single_vs_cross_question_batching_identical(prepared, model, tok):
                       for c in range(m.score_start - 1, m.score_end - 1) if m.score_end > m.score_start})
     n_events = sum(r.score_end - r.score_start for r in prepared.rows())
     assert exp_u == n_events  # ordinary: every selected (row, col) is a distinct state
-    # audit=True adds one native head call per batch; lm adds one lm_match per lm batch
-    lm_states = sum(r.score_end - r.score_start for r in prepared.rows() if r.kind == "lm")
-    assert r4.counts.projected_states == exp_u * 2 + lm_states
+    # audit=True adds one native head call per batch.
+    assert r4.counts.projected_states == exp_u * 2
     assert r4.counts.projected_states < r4.counts.rows * r4.counts.max_width
     print(f"batching: batches/forwards r4={r4.counts.batches} r3={r3.counts.batches} r1={r1.counts.batches}, "
           f"core identical {r4.core:.6f}")
@@ -864,13 +867,12 @@ def test_max_rows_bound_and_forward_counts(prepared, model, tok):
     assert r.counts.batches == 4 and r.counts.forwards == 4
     assert r.counts.rows == prepared.n_rows == 8
     assert r.counts.max_width <= 258
-    # one S1 projection per batch + one lm_match for the lm question's decision
-    assert r.counts.head_calls == 4 + 1
+    # one S1 projection per batch also supplies LM greedy predictions
+    assert r.counts.head_calls == 4
     n_events = sum(row.score_end - row.score_start for row in prepared.rows())
     # head projects only selected predictor states (unique per row/col in ordinary),
     # never the full padded (rows x width) grid
-    lm_states = sum(row.score_end - row.score_start for row in prepared.rows() if row.kind == "lm")
-    assert r.counts.projected_states == n_events + lm_states
+    assert r.counts.projected_states == n_events
     assert r.counts.projected_states < r.counts.rows * r.counts.max_width
 
 
@@ -1348,19 +1350,14 @@ def test_packed_vs_ordinary_vs_native_rows_hf(prepared, model, tok):
     assert r_pk.counts.rows == prepared.n_rows
     batches = plan_packed(prepared.rows(), max_rows=4, max_context=64, max_width=64)
     uniq_per_batch = []
-    lm_batches = 0
     for b in batches:
         keys = torch.cat([b.score_map[r][:, 0] for r in range(b.n_rows)
                           if b.row_meta[r].score_end > b.row_meta[r].score_start])
         uniq_per_batch.append(int(torch.unique(keys).numel()))
-        if any(b.row_meta[r].kind == "lm" and b.row_meta[r].score_end > b.row_meta[r].score_start
-               for r in range(b.n_rows)):
-            lm_batches += 1
     n_uniq = sum(uniq_per_batch)
-    # score_questions per batch + lm_match per lm batch + audit native head per batch
-    lm_states = sum(row.score_end - row.score_start for row in prepared.rows() if row.kind == "lm")
-    assert r_pk.counts.projected_states == n_uniq * 2 + lm_states
-    assert r_pk.counts.head_calls == len(batches) + lm_batches + len(batches)
+    # exact scoring and audit native head each project once per batch
+    assert r_pk.counts.projected_states == n_uniq * 2
+    assert r_pk.counts.head_calls == len(batches) * 2
     assert r_pk.counts.projected_states < r_pk.counts.rows * r_pk.counts.max_width
 
     # unique vs ordinary token counts: the shared prefix is stored once

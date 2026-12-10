@@ -2678,7 +2678,7 @@ def test_r2_uncertainty_validity(strata, point, variance, estimable, reason):
     sidecar = SimpleNamespace(strata_sizes=populations,
                              task_sizes={task: info["N_t"] for task, info in task_info.items()})
     report = evaluator_mod._finalize_stratified_report(
-        sidecar, counts, task_info, alpha=0.0, warnings=[],
+        sidecar, counts, task_info, alpha=0.0,
         proto=dict(ranks_name="counts", ranks_path="memory", rank_content_sha256="counts", cap=2))
     assert report.c_alpha == pytest.approx(point)
     assert report.estimable == estimable

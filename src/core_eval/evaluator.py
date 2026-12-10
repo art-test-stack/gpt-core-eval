@@ -79,11 +79,10 @@ shared-prefix packed differ only in the L1 layout planner):
    ``scoring_states`` / ``scoring_candidate_rows``) and the actual used
    backend lands in :attr:`EvalResult.scoring_backend_detail`.
 5. Results are assembled per ACTUAL question/task IDs (questions split across
-   microbatches are reassembled through the
-   :func:`core_eval.layout.question_row_index` map): mc/schema winner =
-   lowest mean conditional NLL over the option's actual scored tokens, first
-   option wins an exact tie; lm = every scored token matched by the greedy
-   argmax.  Per-task accuracy ``a_t`` over evaluated questions, stock
+   microbatches are reassembled by question ID): mc/schema winner =
+   lowest mean conditional NLL over the option's actual scored tokens, with
+   the lowest option ID winning exact ties even for permuted rows; lm = every
+   scored token matched by the greedy argmax. Per-task accuracy ``a_t`` over evaluated questions, stock
    centered score ``c_t = (a_t - b_t)/(1 - b_t)`` with ``b_t`` the manifest
    random baseline (stored as a fraction), and ``CORE = mean_t(c_t)`` —
    standard equal-task aggregation.
@@ -164,7 +163,6 @@ from .layout import (
     PackedBatch,
     plan_ordinary,
     plan_packed,
-    question_row_index,
 )
 from .model import ModelAdapter
 from .scoring import (
@@ -610,7 +608,7 @@ def _run_batches(
     and result assembly are shared by both strategies.
 
     Returns ``(option_records, lm_records, skipped, cropped, counts,
-    audit_parts, batch_logits, qindex, batches)``.  ``option_records`` are
+    audit_parts, batch_logits, batches)``.  ``option_records`` are
     ``(question_id, option, kind, score_tensor)`` and ``lm_records`` are
     ``(question_id, match_tensor, greedy_tensor)`` — everything stays on
     device until the final aggregate sync in :func:`evaluate`.
@@ -632,7 +630,8 @@ def _run_batches(
             raise EvaluatorError(
                 f"planned batch violates bounds: width={b.width}>{max_context}"
             )
-    qindex = question_row_index(batches)
+    planned_rows = (Counter(m.question_id for batch in batches for m in batch.row_meta)
+                    if scoring == "rank" and strategy == "packed" else {})
 
     scoring_audit = ScoringAudit()
     option_records: list[tuple[str, int, str, torch.Tensor]] = []
@@ -718,7 +717,7 @@ def _run_batches(
                 scoring == "rank" and packed
                 and batch.row_meta[members[0]].kind in ("mc", "schema")
                 and len(members) >= 2
-                and len(members) == len(qindex[qid])
+                and len(members) == planned_rows[qid]
                 and all(batch.score_map[r].shape[0] == 1 for r in members)
                 and len({int(batch.score_map[r][0, 0]) for r in members}) == 1
             )
@@ -796,16 +795,12 @@ def _run_batches(
             lm_offset = 0
             for qid, members in groups.items():
                 part = audit_parts.setdefault(
-                    qid, {"batch_rows": [], "spans": [], "options": [], "cropped": [],
-                          "nlls": [], "greedy": [], "logit_rows_by_batch": []})
+                    qid, {"batch_rows": [], "nlls": [], "greedy": [], "logit_rows_by_batch": []})
                 part["score_kind"] = score_kind_by_q[qid]
                 for r in members:
                     m = batch.row_meta[r]
                     a, b = row_slice[r]
                     part["batch_rows"].append((bi, r))
-                    part["spans"].append((m.score_start, m.score_end))
-                    part["options"].append(m.option)
-                    part["cropped"].append(m.cropped)
                     if capture_logits:
                         part["logit_rows_by_batch"].append((bi, sorted({int(s) for s in inverse[a:b]})))
                     if m.kind == "lm":
@@ -829,7 +824,7 @@ def _run_batches(
         skipped.append({"question_id": q, "reason": "unscorable: empty scored span after crop"})
     option_records = [r for r in option_records if r[0] not in unscorable_qids]
     lm_records = [r for r in lm_records if r[0] not in unscorable_qids]
-    return option_records, lm_records, skipped, cropped, counts, audit_parts, batch_logits, qindex, batches
+    return option_records, lm_records, skipped, cropped, counts, audit_parts, batch_logits, batches
 
 
 # --------------------------------------------------------------------------- #
@@ -842,6 +837,16 @@ def _centered(a_t: float, b_t: float) -> float:
     if denom == 0.0:
         return float("nan")
     return (a_t - b_t) / denom
+
+
+def _task_aggregate(task, kind, n_eval, n_correct, b_t, N_t, n_selected) -> TaskAggregate:
+    """Finalize actual counts identically for local and distributed outcomes."""
+    a_t = n_correct / n_eval if n_eval else float("nan")
+    return TaskAggregate(
+        task=task, kind=kind, n_evaluated=n_eval, n_correct=n_correct,
+        a_t=a_t, b_t=b_t, c_t=_centered(a_t, b_t) if n_eval else float("nan"),
+        N_t=N_t, n_selected=n_selected,
+    )
 
 
 def _aggregate(
@@ -857,10 +862,12 @@ def _aggregate(
     """
     table = ds.task_table or []
     table_by_task = {str(t["task"]): t for t in table}
-    row_tasks: list[str] = []
-    for _q, (task, _kind, _gold, _ok, _w) in outcomes.items():
-        if task not in row_tasks:
-            row_tasks.append(task)
+    evaluated, correct, kinds = Counter(), Counter(), {}
+    for task, kind, _gold, ok, _winner in outcomes.values():
+        evaluated[task] += 1
+        correct[task] += bool(ok)
+        kinds.setdefault(task, kind)
+    row_tasks = list(evaluated)
     if strict and table:
         missing = [t for t in row_tasks if t not in table_by_task]
         if missing:
@@ -874,29 +881,22 @@ def _aggregate(
     else:
         ordered = row_tasks
     for task in ordered:
-        qs = [q for q, o in outcomes.items() if o[0] == task]
-        n_eval = len(qs)
-        n_correct = sum(1 for q in qs if outcomes[q][3])
-        a_t = n_correct / n_eval if n_eval else float("nan")
+        n_eval = evaluated[task]
         if table and task in table_by_task:
             entry = table_by_task[task]
             b_t = float(entry.get("random_baseline", 0.0))
             N_t = int(entry.get("N_t", 0))
             n_sel = int(entry.get("n_selected", n_eval))
-            kind = str(entry.get("type", outcomes[qs[0]][1] if qs else ""))
+            kind = str(entry.get("type", kinds[task]))
         else:
             if strict:
                 raise EvaluatorError(
                     f"task {task!r} has no manifest entry; cannot take its random baseline"
                 )
             b_t, N_t, n_sel = 0.0, 0, n_eval
-            kind = outcomes[qs[0]][1] if qs else ""
+            kind = kinds[task]
             warnings.append(f"task {task!r} missing from manifest task table; b_t=0 assumed")
-        c_t = _centered(a_t, b_t) if n_eval else float("nan")
-        per_task[task] = TaskAggregate(
-            task=task, kind=kind, n_evaluated=n_eval, n_correct=n_correct,
-            a_t=a_t, b_t=b_t, c_t=c_t, N_t=N_t, n_selected=n_sel,
-        )
+        per_task[task] = _task_aggregate(task, kind, n_eval, correct[task], b_t, N_t, n_sel)
     return per_task
 
 
@@ -948,7 +948,6 @@ def _finalize_stratified_report(
     *,
     alpha: float,
     proto: dict,
-    warnings: list[str],
 ) -> StratifiedReport:
     """Build the StratifiedReport from per-stratum counts.
 
@@ -1398,7 +1397,6 @@ def evaluate(
             counts,
             audit_parts,
             batch_logits,
-            qindex,
             batches,
         ) = _run_batches(
             adapter, head, rows,
@@ -1430,7 +1428,7 @@ def evaluate(
                 0, q_of, scores, reduce="amin", include_self=True
             )
             tie = scores == min_s[q_of]
-            # first option wins an exact tie: min option index among tied minima
+            # Lowest option ID wins exact ties, independent of record order.
             # (float scatter: exact for option indices < 2**24, MPS-safe)
             big = float(torch.iinfo(torch.int32).max)
             opt_minf = torch.full((Q,), big, dtype=torch.float32, device=dev).scatter_reduce_(
@@ -1488,7 +1486,7 @@ def evaluate(
         stratified_report = _finalize_stratified_report(
             sidecar, scounts, task_info,
             alpha=alpha if alpha is not None else 0.0,
-            proto=stratified_proto, warnings=warnings,
+            proto=stratified_proto,
         )
         warnings.extend(stratified_report.warnings)
     weighted: Optional[dict] = None
@@ -1519,13 +1517,11 @@ def evaluate(
             part = audit_parts.get(q, {})
             opts = score_by_q.get(q, [])
             oc = outcomes.get(q, (m.task, m.kind, m.gold, False, -1))
-            tok_ids: list[list[int]] = []
-            spans: list[tuple[int, int]] = []
-            cropped_flags: list[bool] = []
-            for (bi, r) in part.get("batch_rows", []):
-                b = batches[bi]
-                mm = b.row_meta[r]
-                tok_ids.append(_row_token_ids(b, r))
+            traces = part.get("batch_rows", [])
+            tok_ids, spans, cropped_flags = [], [], []
+            for bi, r in traces:
+                mm = batches[bi].row_meta[r]
+                tok_ids.append(_row_token_ids(batches[bi], r))
                 spans.append((mm.score_start, mm.score_end))
                 cropped_flags.append(mm.cropped)
             sel_logits = None
@@ -1542,11 +1538,11 @@ def evaluate(
                     n_options=len(opts), winner=oc[4], correct=oc[3],
                     option_scores=[s for _, s in opts],
                     score_spans=spans, token_ids=tok_ids, cropped=cropped_flags,
-                    batch_rows=part.get("batch_rows", []),
+                    batch_rows=traces,
                     event_nlls=list(part.get("nlls", [])),
                     greedy_tokens=list(part.get("greedy", [])),
                     selected_logits=sel_logits,
-                    option_ids=list(part.get("options", [])),
+                    option_ids=[opt for opt, _ in opts],
                     score_kind=part.get("score_kind", "nll"),
                 )
             )
@@ -1579,6 +1575,25 @@ def evaluate(
 # --------------------------------------------------------------------------- #
 # Distributed global aggregation (from actual counts, never rank averages)    #
 # --------------------------------------------------------------------------- #
+
+
+def _merge_backend_detail(results, kind, identity_fields, counters, strict):
+    attribute = f"{kind}_backend_detail"
+    details = [getattr(r, attribute) for r in results]
+    if not any(d is not None for d in details):
+        return None
+    if strict and any(d is None for d in details):
+        raise EvaluatorError(f"cannot combine: some ranks have {attribute} and some do not")
+    details = [d for d in details if d is not None]
+    if any(len({d.get(field) for d in details}) != 1 for field in identity_fields):
+        facts = [tuple(d.get(field) for field in identity_fields) if len(identity_fields) > 1
+                 else d.get(identity_fields[0]) for d in details]
+        raise EvaluatorError(f"cannot combine results with differing {kind} backend detail: {facts}")
+    merged = dict(details[0])
+    for key in counters:
+        if all(key in d for d in details):
+            merged[key] = sum(int(d[key]) for d in details)
+    return merged
 
 
 def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> EvalResult:
@@ -1675,28 +1690,20 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
         counts.max_width = max(counts.max_width, c.max_width)
 
     task_order = [str(t["task"]) for t in base.load.get("task_table", [])]
-    totals: dict[str, dict] = {}
+    evaluated, correct, task_info = Counter(), Counter(), {}
     for r in results:
         for task, ta in r.per_task.items():
-            if task not in totals:
-                totals[task] = {"task": task, "kind": ta.kind, "n_evaluated": 0, "n_correct": 0,
-                                "b_t": ta.b_t, "N_t": ta.N_t, "n_selected": ta.n_selected}
+            if task not in task_info:
+                task_info[task] = ta
                 if task not in task_order:
                     task_order.append(task)
-            totals[task]["n_evaluated"] += ta.n_evaluated
-            totals[task]["n_correct"] += ta.n_correct
-    per_task: dict[str, TaskAggregate] = {}
-    for task in task_order:
-        if task not in totals:
-            continue
-        t = totals[task]
-        n_eval, n_correct = t["n_evaluated"], t["n_correct"]
-        a_t = n_correct / n_eval if n_eval else float("nan")
-        per_task[task] = TaskAggregate(
-            task=task, kind=t["kind"], n_evaluated=n_eval, n_correct=n_correct,
-            a_t=a_t, b_t=t["b_t"], c_t=_centered(a_t, t["b_t"]) if n_eval else float("nan"),
-            N_t=t["N_t"], n_selected=t["n_selected"],
-        )
+            evaluated[task] += ta.n_evaluated
+            correct[task] += ta.n_correct
+    per_task = {
+        task: _task_aggregate(task, task_info[task].kind, evaluated[task], correct[task],
+                              task_info[task].b_t, task_info[task].N_t, task_info[task].n_selected)
+        for task in task_order if task in task_info
+    }
 
     audit = None
     if any(r.audit is not None for r in results):
@@ -1757,7 +1764,7 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
         }
         stratified = _finalize_stratified_report(
             base_s.sidecar, merged, task_info,
-            alpha=base_s.alpha, proto=proto, warnings=warnings,
+            alpha=base_s.alpha, proto=proto,
         )
         warnings.extend(stratified.warnings)
     weighted: Optional[dict] = None
@@ -1769,46 +1776,14 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
             "weights": w,
             "label": base.weighted["label"],
         }
-    # I1: merge the actual-backend execution evidence across ranks (summed
-    # counts; the backend name/impl must agree)
-    backend_detail: Optional[dict] = None
-    details = [r.attention_backend_detail for r in results]
-    if any(d is not None for d in details):
-        if strict and any(d is None for d in details):
-            raise EvaluatorError(
-                "cannot combine: some ranks have attention_backend_detail and some do not"
-            )
-        ds = [d for d in details if d is not None]
-        if len({d.get("backend") for d in ds}) != 1 or len({d.get("impl") for d in ds}) != 1:
-            raise EvaluatorError(
-                f"cannot combine results with differing attention backend detail: "
-                f"{[(d.get('backend'), d.get('impl')) for d in ds]}"
-            )
-        backend_detail = dict(ds[0])
-        for k in ("kernel_calls", "python_calls", "metadata_transfers", "batches",
-                  "warmup_kernel_calls"):
-            if all(k in d for d in ds):
-                backend_detail[k] = sum(int(d[k]) for d in ds)
-    # I2: merge the actual scoring-backend evidence across ranks (summed kernel
-    # dispatch counts; the ACTUAL used backend must agree)
-    scoring_detail: Optional[dict] = None
-    sdetails = [r.scoring_backend_detail for r in results]
-    if any(d is not None for d in sdetails):
-        if strict and any(d is None for d in sdetails):
-            raise EvaluatorError(
-                "cannot combine: some ranks have scoring_backend_detail and some do not"
-            )
-        sds = [d for d in sdetails if d is not None]
-        if len({d.get("backend") for d in sds}) != 1:
-            raise EvaluatorError(
-                f"cannot combine results with differing scoring backend detail: "
-                f"{[d.get('backend') for d in sds]}"
-            )
-        scoring_detail = dict(sds[0])
-        for k in ("kernel_calls", "candidate_calls", "lse_calls", "argmax_calls",
-                  "warmup_kernel_calls"):
-            if all(k in d for d in sds):
-                scoring_detail[k] = sum(int(d[k]) for d in sds)
+    backend_detail = _merge_backend_detail(
+        results, "attention", ("backend", "impl"),
+        ("kernel_calls", "python_calls", "metadata_transfers", "batches", "warmup_kernel_calls"), strict,
+    )
+    scoring_detail = _merge_backend_detail(
+        results, "scoring", ("backend",),
+        ("kernel_calls", "candidate_calls", "lse_calls", "argmax_calls", "warmup_kernel_calls"), strict,
+    )
     # Keep shared provenance; rank-local loading work is not a global value.
     load = {k: v for k, v in base.load.items()
             if all(k in r.load and r.load[k] == v for r in results)}

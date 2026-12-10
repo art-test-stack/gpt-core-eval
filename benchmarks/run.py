@@ -221,8 +221,10 @@ import torch  # noqa: E402
 from core_eval import data as D  # noqa: E402
 from core_eval.data import CONFIG_CAPS, LoadStats  # noqa: E402
 from core_eval.attention import UnsupportedBackendError as AttentionUnavailable  # noqa: E402
-from core_eval.evaluator import evaluate  # noqa: E402
-from benchmarks.reference import native_reference, shape_matched_native_nll  # noqa: E402
+from core_eval.evaluator import evaluate, EvaluatorError  # noqa: E402
+from benchmarks.reference import (  # noqa: E402
+    NativeGeometryError, native_reference, observe_geometry, shape_matched_native_nll,
+)
 from core_eval.scoring import (  # noqa: E402
     ScoringAudit, ScoringResult, compare_results,
     UnsupportedBackendError as ScoringUnavailable,
@@ -623,6 +625,7 @@ class Runner:
         self.failures: list[str] = []
         self.arm_attention: dict[str, dict] = {}  # per-arm actual attention-op instrumentation
         self.audit_results = {}
+        self.reference_geometry = {}
         self.timing = {}
         self.timed_counts = {}
         self.setup_seconds = {}
@@ -781,6 +784,10 @@ class Runner:
         if spec["kind"] == "reference":
             res = native_reference(self.adapter, ds, max_rows=a.max_rows,
                                    max_context=ctx, audit=audit)
+        elif audit and self.device.type == "cpu" and a.dtype == "bfloat16":
+            with observe_geometry(spec["strategy"], self.adapter) as geometry:
+                res = evaluate(**common)
+            self.reference_geometry[name] = geometry
         else:
             res = evaluate(**common)
         if not audit:
@@ -808,6 +815,8 @@ class Runner:
         ctx = min(a.max_context, int(self.adapter.capabilities.max_context))
         pad_token_id = D.get_pad_token_id(self.tok)
         results, statuses = {}, {}
+        diagnostic_failures = []
+        self.reference_geometry = {}
         for name in a.arms:
             spec = ARM_SPECS[name]
             if spec.get("requires_local_kernels") and self.local_artifact is None:
@@ -822,6 +831,9 @@ class Runner:
                 res = self.run_arm(name, ds, audit=True)
                 results[name] = res
                 statuses[name] = "ok"
+            except NativeGeometryError as e:
+                statuses[name] = f"failed: {e}"
+                diagnostic_failures.append(f"arm {name}: {e}")
             except (AttentionUnavailable, ScoringUnavailable, UnsupportedModelError) as e:
                 statuses[name] = f"unsupported: {type(e).__name__}: {e}"
                 print(f"[audit] arm {name}: {statuses[name]}", flush=True)
@@ -829,9 +841,14 @@ class Runner:
         if self.device.type == "cpu" and a.dtype == "bfloat16" and "reference" in results:
             for name, result in results.items():
                 if name != "reference":
-                    shape_matches[name] = shape_matched_native_nll(
-                        self.adapter, ds, result, max_rows=a.max_rows, max_context=ctx, pad_token_id=pad_token_id)
+                    try:
+                        shape_matches[name] = shape_matched_native_nll(
+                            self.adapter, ds, result, max_rows=a.max_rows, max_context=ctx,
+                            pad_token_id=pad_token_id, geometry=self.reference_geometry.get(name))
+                    except EvaluatorError as e:
+                        diagnostic_failures.append(f"arm {name}: shape-matched native reference failed: {e}")
         self.parity = validate_audit(results, statuses, ds, a, ctx, pad_token_id, shape_matches=shape_matches)
+        self.parity["failures"].extend(diagnostic_failures)
         for f in self.parity["failures"]:
             self.failures.append(f)
         self.audit_results = results

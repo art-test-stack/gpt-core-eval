@@ -1365,7 +1365,7 @@ def test_cpu_bf16_multi_arm_requires_canonical_reference():
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("fault", ["missing", "positions"])
+@pytest.mark.parametrize("fault", ["missing", "positions", "exception"])
 def test_cpu_bf16_rejects_invalid_shape_matched_evidence(tmp_path, monkeypatch, fault):
     import benchmarks.run as runner
 
@@ -1374,6 +1374,9 @@ def test_cpu_bf16_rejects_invalid_shape_matched_evidence(tmp_path, monkeypatch, 
     def corrupt(*args, **kwargs):
         if fault == "missing":
             return {}
+        if fault == "exception":
+            from core_eval.evaluator import EvaluatorError
+            raise EvaluatorError("injected invalid geometry")
         records = original(*args, **kwargs)
         next(iter(records.values()))["positions"][0][0] += 1
         return records
@@ -1381,3 +1384,84 @@ def test_cpu_bf16_rejects_invalid_shape_matched_evidence(tmp_path, monkeypatch, 
     monkeypatch.setattr(runner, "shape_matched_native_nll", corrupt)
     assert runner.main(["--dtype", "bfloat16", "--arms", "reference,ordinary", "--repeats", "1",
                         "--warmups", "0", "--workdir", str(tmp_path)]) == 1
+
+
+def test_native_reference_does_not_use_runtime_planning_or_reduction(tmp_path, monkeypatch):
+    import benchmarks.run as runner
+    import core_eval.evaluator as evaluator
+    import core_eval.layout as layout
+
+    native = runner.native_reference
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("native reference called a production planner or reducer")
+
+    def independent(*args, **kwargs):
+        with monkeypatch.context() as patch:
+            for owner, names in ((layout, ("plan_ordinary", "plan_packed")),
+                                 (evaluator, ("plan_ordinary", "plan_packed", "_aggregate", "_core"))):
+                for name in names:
+                    patch.setattr(owner, name, forbidden)
+            return native(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "native_reference", independent)
+    assert runner.main(["--arms", "reference,ordinary", "--repeats", "1", "--warmups", "0",
+                        "--workdir", str(tmp_path)]) == 0
+
+
+@pytest.mark.parametrize("fault", [None, "membership", "prefix", "width"])
+def test_native_reference_reconstructs_packed_semantics(fault):
+    from types import SimpleNamespace
+    from benchmarks.reference import _matched_batches
+    from core_eval.evaluator import EvaluatorError
+    from core_eval.layout import Row
+
+    rows = [Row("q", 0, "mc", [1, 2, 3, 4], 2, 4),
+            Row("q", 1, "mc", [1, 2, 5], 2, 3),
+            Row("r", 0, "lm", [6, 7], 1, 2)]
+    shape = dict(rows=[("q", 0), ("q", 1), ("r", 0)], width=7,
+                 segments=[[0, 2, 0], [2, 4, 2], [4, 5, 2], [5, 7, 0]],
+                 row_segments=[1, 2, 3])
+    if fault == "membership":
+        shape["rows"][2] = ("q", 0)
+    elif fault == "prefix":
+        shape["segments"][2][2] = 1
+    elif fault == "width":
+        shape["width"] = 8
+    batches = _matched_batches(SimpleNamespace(rows=lambda: rows), [shape], True, 8, 4, 0)
+    if fault:
+        with pytest.raises(EvaluatorError):
+            list(batches)
+    else:
+        batch, = batches
+        assert batch.input_ids.tolist() == [1, 2, 3, 4, 5, 6, 7]
+        assert batch.positions.tolist() == [0, 1, 2, 3, 2, 0, 1]
+        assert [(row.score_start, row.score_end) for row in batch.row_meta] == [(2, 4), (2, 3), (1, 2)]
+
+
+def test_native_geometry_observer_restores_after_exception():
+    from types import SimpleNamespace
+    from benchmarks.reference import observe_geometry
+    import core_eval.evaluator as evaluator
+
+    forward = lambda *args, **kwargs: None
+    adapter = SimpleNamespace(forward_hidden=forward)
+    planner = evaluator.plan_ordinary
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="injected"):
+            with observe_geometry("ordinary", adapter):
+                assert evaluator.plan_ordinary is not planner
+                raise RuntimeError("injected")
+        assert evaluator.plan_ordinary is planner
+        assert adapter.forward_hidden is forward
+
+
+@pytest.mark.parametrize("start, expected", [(2, (1, 1)), (3, (1, 3))])
+def test_native_reference_crop_requires_first_predictor(start, expected):
+    from benchmarks.reference import _reference_rows
+    from core_eval.layout import Row
+
+    row = Row("q", 0, "lm", [1, 2, 3, 4, 5], start, 5)
+    cropped, = _reference_rows([row], 3)
+    assert cropped.token_ids == (3, 4, 5)
+    assert (cropped.score_start, cropped.score_end) == expected

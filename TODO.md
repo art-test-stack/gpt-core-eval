@@ -131,7 +131,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | D2 | P1 data contract (C1/C2) | src/core_eval/data.py, rust/, tests/test_data.py | merged (PR #8, squash ca0eec3) |
 | D3 | D1, D2 | data.py + dataset compatibility/integration tests by explicit handoff | merged (PR #12, squash 46ae601) |
 | E1 | D3, L1, A1, S1 | src/core_eval/evaluator.py, tests/test_evaluator.py | merged (PR #16, squash 1191568) |
-| E2 | E1 | src/core_eval/evaluator.py, tests/test_evaluator.py; plus APPROVED HANDOFF: window normalization in model.py + benchmarks/gptlab.py | in_progress (worker e2, rewrite/e2) |
+| E2 | E1 | src/core_eval/evaluator.py, tests/test_evaluator.py; plus APPROVED HANDOFF: window normalization in model.py + benchmarks/gptlab.py | merged (PR #18, squash 69f24cb) |
 | K1 | L1, K0-FA4 | FA4-specific mask implementation/isolated tests in shared attention project | merged (PR #11, squash c266005; GPU parity prepared-not-run) |
 | K2a | L1, K0-FA4 | FA4-specific sparse tile metadata and same test family | merged (PR #13, squash 2ef3792) |
 | K2b | K1, K2a | FA4-specific sparse execution and same tests | merged (PR #15, squash abe6e4c; GPU parity pending) |
@@ -144,12 +144,12 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | K5 | P1, relevant source task | Coordinator: shared bindings/build/lock/exports/loaders, per-backend small PRs | merged narrow slice (PR #17, squash 21e59f4: schema-validated project configs; builds/loading pending) |
 | I1 | E2, relevant K5 | Coordinator: attention.py/model.py/evaluator.py integration, scoped tests | pending |
 | I2 | E1, S2a/S2b + relevant K5 | Coordinator: scoring/model/evaluator integration, scoped tests | pending |
-| B0 | E1 (merged) | benchmarks/run.py, optional reference.py (NOT benchmarks/gptlab.py — e2 owns it now) | in_progress (worker b0, rewrite/b0) |
-| B1 | B0, E2 | Same benchmark paths, add reviewed arms incrementally after I1/I2 | pending |
+| B0 | E1 (merged) | benchmarks/run.py, optional reference.py | merged (PR #19, squash f2d4d7a) |
+| B1 | B0, E2 (both merged) | Same benchmark paths (benchmarks/run.py), add reviewed arms incrementally | in_progress (worker b1, rewrite/b1) |
 | Q-METAL | I1 Metal, B1 applicable arms | Local qualification only; no source edits during timing | pending |
 | Q-H100 | Relevant I1/I2, B1 arms; authorization for execution only | Prepared qualification commands; execute only when authorized | pending |
 | R1 | D1 | Separate worktree: dataset/rank.py, tests/test_rank.py | merged (PR #7, squash 9d27117) |
-| R2 | R1, E2, D3 | data.py/evaluator.py, tests/test_evaluator.py by exclusive handoff | pending |
+| R2 | R1, E2, D3 (all merged) | data.py/evaluator.py, tests/test_evaluator.py by exclusive handoff | in_progress (worker r2, rewrite/r2) |
 | R3 | R2, B1 and suitable checkpoints | benchmarks/run.py by exclusive handoff or analysis using existing outputs | pending |
 
 Dependencies mean reviewed merged code, except read-only/design tasks. K0 is the group of the three read-only inspections. K2 is K2a+K2b, K3 is K3a+K3b, K4 is K4a+K4b, S2 is S2a+S2b. K5/I1/I2/B1 are incremental: do not wait for all hardware backends. K5 can establish approved shared project configuration before backend implementation if needed to compile locally; serialize common file ownership. A proven upstream limitation may block one backend without blocking others. Q-H100 is not a dependency of any unrelated source task. R2 must not edit runtime files concurrently with E2/I1/I2; R1 can proceed in parallel with them. B1 only adds applicable arms, not another runner. A task family shares its test module; if separate isolated test paths are necessary, coordinator approves those in the handoff.

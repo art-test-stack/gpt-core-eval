@@ -72,11 +72,11 @@ def torch_shared_prefix_attn(q, k, v, *, segments, positions, scale, softcap=Non
         visible[s:e, :p] = True    # shared root prefix
     causal = pos[:, None] >= pos[None, :]
     if window is not None:
-        left, right = int(window[0]), int(window[1])
-        if left >= 0:
-            causal &= pos[None, :] >= (pos[:, None] - left)
-        if right >= 0:
-            causal &= pos[None, :] <= (pos[:, None] + right)
+        # C5 contract (settled in TODO section 14): window is None or a positive
+        # int = LEFT-only logical window; right is always 0 (adapters reject
+        # right != 0 before the op is called).
+        left = int(window)
+        causal &= pos[None, :] >= (pos[:, None] - left)
     mask = visible & causal
     scores = torch.einsum("qhd,khd->hqk", q.float(), k.float()) * scale
     if softcap is not None:

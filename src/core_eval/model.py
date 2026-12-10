@@ -515,11 +515,19 @@ class HFBackend:
 
     def install_attention(self, model, op: AttentionOp, segments, positions, stats: ForwardStats):
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS  # lazy: bench-only dep
+        try:
+            from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
+        except ImportError:
+            ALL_MASK_ATTENTION_FUNCTIONS = None  # older HF keeps its native mask allocation
 
         reg = ALL_ATTENTION_FUNCTIONS
         key = self._impl(model)
-        had_local = key in reg._local_mapping
-        old_local = reg._local_mapping.get(key)
+        registries = [reg]
+        if ALL_MASK_ATTENTION_FUNCTIONS is not None:
+            registries.append(ALL_MASK_ATTENTION_FUNCTIONS)
+        saved = [(r, key in r._local_mapping, r._local_mapping.get(key)) for r in registries]
+        expected = [layer.self_attn for layer in model.model.layers]
+        intercepted = []
         # C5 metadata is compact integer branch/position data; the op receives
         # it on CPU.  Hoist the host copy OUT of the per-layer wrapper: one
         # install == one batch, so the metadata is copied to host exactly once
@@ -550,18 +558,30 @@ class HFBackend:
             window = normalize_window(window_raw)              # C5 left-only; right != 0 rejected in validate()
             softcap = kwargs.get("softcap", None)
             out = op(qf, kf, vf, segments=seg, positions=pos, scale=scale, softcap=softcap, window=window)
+            intercepted.append(module)
             stats.attention_calls.append({
                 "native_shape": tuple(q.shape), "T": B * T, "Hq": Hq, "Hkv": Hkv,
                 "scale": scale, "window": window_raw, "window_c5": window, "softcap": softcap,
             })
             return out.reshape(B, T, Hq, D), None  # registry returns (B,T,H,D)
 
+        def verify_interception(module, args, output):
+            complete = intercepted == expected
+            intercepted.clear()
+            if output is not None and not complete:
+                raise UnsupportedModelError("HF attention override did not intercept every layer exactly once")
+
+        hook = model.model.register_forward_hook(verify_interception, always_call=True)
         reg[key] = wrapper  # instance-local mapping only; global registry untouched
-        return (reg, key, had_local, old_local)
+        if ALL_MASK_ATTENTION_FUNCTIONS is not None:
+            ALL_MASK_ATTENTION_FUNCTIONS[key] = lambda **kwargs: None
+        return (saved, key, hook)
 
     def restore_attention(self, model, handle) -> None:
-        reg, key, had_local, old_local = handle
-        if had_local:
-            reg._local_mapping[key] = old_local
-        else:
-            reg._local_mapping.pop(key, None)
+        saved, key, hook = handle
+        hook.remove()
+        for reg, had_local, old_local in saved:
+            if had_local:
+                reg._local_mapping[key] = old_local
+            else:
+                reg._local_mapping.pop(key, None)

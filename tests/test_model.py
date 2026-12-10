@@ -532,8 +532,13 @@ def test_gptlab_packed_positions_parity():
     assert torch.allclose(out_pre.logits, ref_pre, atol=1e-5, rtol=1e-5)
 
 
-def test_hf_packed_positions_parity():
-    adapter, model = make_hf_adapter()
+@pytest.mark.parametrize("implementation", ["sdpa", "eager"])
+def test_hf_packed_positions_parity(implementation):
+    if implementation == "eager":
+        pytest.importorskip("transformers.masking_utils")
+    model, tok = make_hf_model()
+    model.config._attn_implementation = implementation
+    adapter = ModelAdapter(model, tok)
     vocab = adapter.vocab_size
     prefix, b1, b2, packed, segments, positions = _packed_case(vocab)
     T = packed.numel()
@@ -549,6 +554,82 @@ def test_hf_packed_positions_parity():
     ref2 = model(input_ids=torch.cat([prefix, b2]).unsqueeze(0)).logits[0, 5:]
     ref = torch.cat([ref1, ref2], dim=0)
     assert torch.allclose(out.logits, ref, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("implementation", ["sdpa", "eager"])
+def test_hf_injected_path_avoids_native_dense_mask_and_restores_state(monkeypatch, implementation):
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS as attention
+
+    masks = getattr(pytest.importorskip("transformers.masking_utils"), "ALL_MASK_ATTENTION_FUNCTIONS", None)
+    if masks is None:
+        pytest.skip("Transformers mask registry unavailable")
+    model, tok = make_hf_model()
+    model.config._attn_implementation = implementation
+    adapter = ModelAdapter(model, tok)
+    _, _, _, packed, segments, positions = _packed_case(adapter.vocab_size)
+    native_mask = masks[implementation]
+    allocated = []
+
+    def mask_spy(**kwargs):
+        mask = native_mask(**kwargs)
+        allocated.append(None if mask is None else tuple(mask.shape))
+        return mask
+
+    monkeypatch.setitem(masks._local_mapping, implementation, mask_spy)
+    before_masks, before_attention = dict(masks._local_mapping), dict(attention._local_mapping)
+    before_hooks = dict(model.model._forward_hooks)
+    adapter.forward_hidden(packed.unsqueeze(0), positions=positions, segments=segments,
+                           attention_op=torch_shared_prefix_attn)
+    assert allocated == []
+    assert dict(masks._local_mapping) == before_masks
+    assert dict(attention._local_mapping) == before_attention
+    assert dict(model.model._forward_hooks) == before_hooks
+    assert model.config._attn_implementation == implementation
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("injected attention failure")
+
+    with pytest.raises(RuntimeError, match="injected attention failure"):
+        adapter.forward_hidden(packed.unsqueeze(0), positions=positions, segments=segments,
+                               attention_op=boom)
+    assert allocated == []
+    assert dict(masks._local_mapping) == before_masks
+    assert dict(attention._local_mapping) == before_attention
+    assert dict(model.model._forward_hooks) == before_hooks
+    assert model.config._attn_implementation == implementation
+    model(packed.unsqueeze(0), position_ids=positions, use_cache=False)
+    assert allocated == [(1, 1, packed.numel(), packed.numel())]
+
+
+@pytest.mark.parametrize("bypassed_layers", [(0,), (0, 1)])
+def test_hf_rejects_registry_bypass_before_returning_packed_states(monkeypatch, bypassed_layers):
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS as attention
+
+    masks = getattr(pytest.importorskip("transformers.masking_utils"), "ALL_MASK_ATTENTION_FUNCTIONS", None)
+    if masks is None or not hasattr(attention, "get_interface"):
+        pytest.skip("Transformers registry-based eager attention unavailable")
+    model, tok = make_hf_model()
+    model.config._attn_implementation = "eager"
+    adapter = ModelAdapter(model, tok)
+    before_attention, before_masks = dict(attention._local_mapping), dict(masks._local_mapping)
+    before_hooks = dict(model.model._forward_hooks)
+    for i in bypassed_layers:
+        native_forward = model.model.layers[i].self_attn.forward
+
+        def bypass(*args, _forward=native_forward, **kwargs):
+            with monkeypatch.context() as patch:
+                patch.setattr(attention, "get_interface", lambda key, default: default)
+                return _forward(*args, **kwargs)
+
+        monkeypatch.setattr(model.model.layers[i].self_attn, "forward", bypass)
+    _, _, _, packed, segments, positions = _packed_case(adapter.vocab_size)
+    with pytest.raises(UnsupportedModelError, match="intercept"):
+        adapter.forward_hidden(packed.unsqueeze(0), positions=positions, segments=segments,
+                               attention_op=torch_shared_prefix_attn)
+    assert dict(attention._local_mapping) == before_attention
+    assert dict(masks._local_mapping) == before_masks
+    assert dict(model.model._forward_hooks) == before_hooks
+    assert model.config._attn_implementation == "eager"
 
 
 # ---------------------------------------------------------------------- #

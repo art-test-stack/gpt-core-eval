@@ -130,8 +130,8 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | S1 | P1 scoring contract (C6) | src/core_eval/scoring.py, tests/test_scoring.py | merged (PR #4, squash 7c8ebdb) |
 | D2 | P1 data contract (C1/C2) | src/core_eval/data.py, rust/, tests/test_data.py | merged (PR #8, squash ca0eec3) |
 | D3 | D1, D2 | data.py + dataset compatibility/integration tests by explicit handoff | merged (PR #12, squash 46ae601) |
-| E1 | D3, L1, A1, S1 | src/core_eval/evaluator.py, tests/test_evaluator.py | in_progress (worker e1, rewrite/e1) |
-| E2 | E1 | evaluator.py, tests/test_evaluator.py; other module edits only via approved ownership handoff | pending |
+| E1 | D3, L1, A1, S1 | src/core_eval/evaluator.py, tests/test_evaluator.py | merged (PR #16, squash 1191568) |
+| E2 | E1 | src/core_eval/evaluator.py, tests/test_evaluator.py; plus APPROVED HANDOFF: window normalization in model.py + benchmarks/gptlab.py | in_progress (worker e2, rewrite/e2) |
 | K1 | L1, K0-FA4 | FA4-specific mask implementation/isolated tests in shared attention project | merged (PR #11, squash c266005; GPU parity prepared-not-run) |
 | K2a | L1, K0-FA4 | FA4-specific sparse tile metadata and same test family | merged (PR #13, squash 2ef3792) |
 | K2b | K1, K2a | FA4-specific sparse execution and same tests | merged (PR #15, squash abe6e4c; GPU parity pending) |

@@ -142,7 +142,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | S2a | S1 | CUDA output kernel candidate operation source/tests in kernels/output_scoring | merged (PR #10, squash 8e96bf1; GPU checks pending) |
 | S2b | S2a (merged) | Same output kernel files; exact/streaming operations | merged (PR #14, squash 0a22b58; GPU checks pending) |
 | K5 | P1, relevant source task | Coordinator: shared bindings/build/lock/exports/loaders, per-backend small PRs | merged narrow slice (PR #17, squash 21e59f4: schema-validated project configs; builds/loading pending) |
-| I1 | E2, relevant K5 (merged; K4a Metal source merged) | attention.py, model.py/evaluator.py integration, scoped tests | merged (PR #22, squash dee89fd; Metal kernel executed on MPS) |
+| I1 | E2, relevant K5 (merged; K4a Metal source merged) | attention.py, model.py/evaluator.py integration, scoped tests | merged (PR #22, squash dee89fd; Metal kernel executed on MPS) + FA4-name wiring follow-up in progress (worker i1fa4, rewrite/i1fa4: attention_backend fa4-mask/fa4-sparse via artifact gate) |
 | I2 | E1, S2a/S2b + relevant K5 (all merged) | scoring.py/model.py/evaluator.py integration, scoped tests | merged (PR #24, squash a70388b; CUDA parity prepared-not-run) |
 | B0 | E1 (merged) | benchmarks/run.py, optional reference.py | merged (PR #19, squash f2d4d7a) |
 | B1 | B0, E2 (both merged) | Same benchmark paths (benchmarks/run.py), add reviewed arms incrementally | merged (PR #20, squash 9b6281f; packed arm run CPU/MPS, GPU arms prepared) + follow-up in progress (worker b1gpu, rewrite/b1gpu: --device cuda + wired fa4/scoring-kernel arms per Q-H100 finding PR #25) |

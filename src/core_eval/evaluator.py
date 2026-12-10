@@ -70,7 +70,7 @@ shared-prefix packed differ only in the L1 layout planner):
    backend raises with the original error chained (strict), or falls back to
    the torch backend with the actual used backend/reason recorded
    (``strict=False``).  LM questions are decided by the backend's
-   ``lm_matches`` (native greedy argmax over the scored span) reusing the
+   ``lm_argmax`` (native greedy argmax over the scored span) reusing the
    same trunk forward — no repeat trunk, no full projection.  All
    reductions stay on device; the only host syncs are the final aggregate
    lists (winners/correctness), never per-token ``.item()``/``.tolist()`` in
@@ -383,7 +383,7 @@ class QuestionAudit:
     n_options: int
     winner: int                  # mc/schema winning option; -1 for lm
     correct: bool
-    option_scores: list[float]   # mean conditional NLL per option (lm: its single row)
+    option_scores: list[float]   # NLL means or explicitly labeled ranking proxies
     score_spans: list[tuple[int, int]]
     token_ids: list[list[int]]   # per option (effective, post-crop rows)
     cropped: list[bool]
@@ -392,6 +392,7 @@ class QuestionAudit:
     greedy_tokens: list[int]     # per scored token, native argmax (lm decision trace)
     selected_logits: Optional[list[list[float]]] = None  # tiny diagnostics only, full vocab per state
     option_ids: list[int] = field(default_factory=list)  # aligned with token_ids/score_spans
+    score_kind: str = "nll"                         # "nll" | "ranking_proxy"
 
 
 @dataclass
@@ -580,6 +581,7 @@ def _run_batches(
     strategy: str,
     attn_backend,          # resolved by get_attention_backend (I1): .name + .op_for_batch
     sc_backend,            # resolved by get_scoring_backend (I2): .event_scores/.lm_argmax/.stats
+    scoring: str,
     audit: bool,
     capture_logits: bool,
 ):
@@ -726,33 +728,65 @@ def _run_batches(
             groups.setdefault(batch.row_meta[r].question_id, []).append(r)
 
         specs: list[QuestionSpec] = []
-        rec_meta: list[tuple[str, int, str]] = []  # (qid, option, kind) aligned with flat (spec, option)
+        mode_by_q: dict[str, str] = {}
         lm_parts: list[tuple[str, int, torch.Tensor]] = []  # (qid, row, events)
-        audit_slices: list[tuple[str, int, int]] = []  # (qid, off, n) into event_scores
-        ev_off = 0
         for qid, members in groups.items():
+            eligible = (
+                scoring == "rank" and packed
+                and batch.row_meta[members[0]].kind in ("mc", "schema")
+                and len(members) >= 2
+                and len(members) == len(qindex[qid])
+                and all(batch.score_map[r].shape[0] == 1 for r in members)
+                and len({int(batch.score_map[r][0, 0]) for r in members}) == 1
+            )
+            mode_by_q[qid] = "rank" if eligible else "exact"
             opts: list[OptionEvents] = []
             for r in members:
                 m = batch.row_meta[r]
                 a, b = row_slice[r]
                 ev = torch.stack([inverse[a:b], targets[a:b]], dim=1)
                 opts.append(OptionEvents(option=m.option, events=ev))
-                rec_meta.append((qid, m.option, m.kind))
                 if m.kind == "lm":
                     lm_parts.append((qid, r, ev))
-                audit_slices.append((qid, ev_off, b - a))
-                ev_off += b - a
             specs.append(QuestionSpec(question_id=qid, options=tuple(opts)))
 
-        # I2: one scoring op for every strategy/backend; exact mode, one LSE
-        # per unique predictor state, no full head executed (head_calls counts
-        # scoring projections, not the native full-vocab head)
-        res = score_questions_backend(sc_backend, hidden_u, head, specs, mode="exact", audit=scoring_audit)
-        counts.head_calls += 1
-        counts.projected_states += int(hidden_u.shape[0])
-        flat_scores = [sc for qscores in res.option_scores for sc in qscores]
-        for (qid, opt, kind), sc in zip(rec_meta, flat_scores):
-            option_records.append((qid, opt, kind, sc.reshape(1)))
+        # Both modes use the existing scoring op. Exact normalization sees only
+        # its referenced states when a candidate-only group shares the batch.
+        has_rank = "rank" in mode_by_q.values()
+        nlls_by_q: dict[str, torch.Tensor] = {}
+        score_kind_by_q: dict[str, str] = {}
+        for mode in ("exact", "rank"):
+            pass_specs = [q for q in specs if mode_by_q[q.question_id] == mode]
+            if not pass_specs:
+                continue
+            pass_hidden = hidden_u
+            if has_rank:
+                states = torch.unique(torch.cat([o.events[:, 0] for q in pass_specs for o in q.options]))
+                pass_hidden = hidden_u[states]
+                compact = []
+                for q in pass_specs:
+                    options = []
+                    for o in q.options:
+                        pairs = torch.stack([torch.searchsorted(states, o.events[:, 0].contiguous()), o.events[:, 1]], dim=1)
+                        options.append(OptionEvents(option=o.option, events=pairs))
+                    compact.append(QuestionSpec(question_id=q.question_id, options=tuple(options)))
+                pass_specs = compact
+            res = score_questions_backend(sc_backend, pass_hidden, head, pass_specs,
+                                          mode=mode, audit=scoring_audit)
+            counts.head_calls += 1
+            counts.projected_states += int(pass_hidden.shape[0])
+            if audit:
+                offset = 0
+            for q, scores in zip(pass_specs, res.option_scores):
+                kind = batch.row_meta[groups[q.question_id][0]].kind
+                for option, score in zip(q.options, scores):
+                    option_records.append((q.question_id, option.option, kind, score.reshape(1)))
+                if audit:
+                    score_kind_by_q[q.question_id] = res.kind
+                    n = sum(o.events.shape[0] for o in q.options)
+                    if res.kind == "nll":
+                        nlls_by_q[q.question_id] = scoring_audit.event_scores[offset : offset + n]
+                    offset += n
 
         if lm_parts:
             lm_pairs = torch.cat([p[2] for p in lm_parts], dim=0)
@@ -772,12 +806,12 @@ def _run_batches(
                 counts.head_calls += 1
                 counts.projected_states += int(hidden_u.shape[0])
                 batch_logits[bi] = native_logits
-            event_scores = scoring_audit.event_scores
             lm_offset = 0
             for qid, members in groups.items():
                 part = audit_parts.setdefault(
                     qid, {"batch_rows": [], "spans": [], "options": [], "cropped": [],
                           "nlls": [], "greedy": [], "logit_rows_by_batch": []})
+                part["score_kind"] = score_kind_by_q[qid]
                 for r in members:
                     m = batch.row_meta[r]
                     a, b = row_slice[r]
@@ -790,9 +824,8 @@ def _run_batches(
                     if m.kind == "lm":
                         part["greedy"].extend(lm_predictions[lm_offset : lm_offset + b - a].tolist())
                         lm_offset += b - a
-            if event_scores is not None:
-                for qid, off, n in audit_slices:
-                    audit_parts[qid]["nlls"].extend(float(x) for x in event_scores[off : off + n])
+            for qid, nlls in nlls_by_q.items():
+                audit_parts[qid]["nlls"].extend(nlls.tolist())
 
     counts.forwards = adapter.stats.trunk_calls - trunk_before
     counts.attention_calls = len(adapter.stats.attention_calls) - attn_before
@@ -1149,6 +1182,11 @@ def evaluate(
     with the kernel dispatch counts).  Both strategies (ordinary and packed)
     use the SAME scoring op — no fork.
 
+    ``scoring="rank"`` opts into candidate-only ranking for complete packed
+    MC/schema questions whose single-token choices share one physical predictor
+    state. Other questions use exact NLL. Audit ``score_kind`` labels each
+    question, and ``event_nlls`` is empty for ranking proxies.
+
     R2 opt-in (stock protocol unchanged when omitted): ``ranks`` is an R1 rank
     sidecar name (``<artifact_root>/ranks/<name>.json``) or explicit path; with
     ``stratified_cap=n`` the evaluator selects, per task, the full-population
@@ -1174,12 +1212,8 @@ def evaluate(
             "buffer (sibling branches would leak into each other); only a C5 "
             "segments-aware op is correct for packed batches"
         )
-    if scoring != "exact":
-        raise EvaluatorError(
-            f"scoring={scoring!r}: only scoring='exact' is enabled (the S1 rank-only "
-            "shared-state proxy is an opt-in for a later task; both strategies here "
-            "score every actual token exactly)"
-        )
+    if scoring not in ("exact", "rank"):
+        raise EvaluatorError(f"scoring must be 'exact' or 'rank', got {scoring!r}")
     if scoring_backend not in SCORING_BACKENDS:
         raise EvaluatorError(
             f"scoring_backend must be one of {list(SCORING_BACKENDS)}, got {scoring_backend!r}"
@@ -1375,7 +1409,8 @@ def evaluate(
             adapter, head, rows,
             device=dev, max_rows=max_rows, max_context=ctx, max_width=packed_width or ctx,
             pad_token_id=bos, strategy=strategy,
-            attn_backend=attn_backend, sc_backend=sc_backend, audit=audit, capture_logits=capture_logits,
+            attn_backend=attn_backend, sc_backend=sc_backend, scoring=scoring,
+            audit=audit, capture_logits=capture_logits,
         )
     backend_detail = attn_backend.stats()
     scoring_detail = sc_backend.stats()
@@ -1517,6 +1552,7 @@ def evaluate(
                     greedy_tokens=list(part.get("greedy", [])),
                     selected_logits=sel_logits,
                     option_ids=list(part.get("options", [])),
+                    score_kind=part.get("score_kind", "nll"),
                 )
             )
 
@@ -1531,7 +1567,7 @@ def evaluate(
         config=config,
         strategy=strategy,
         attention_backend=attention_backend,
-        scoring="exact",
+        scoring=scoring,
         rank_id=rank_id,
         world_size=world_size,
         load=load,

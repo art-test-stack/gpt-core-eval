@@ -32,10 +32,9 @@ What it does (tiny, deterministic, CPU-smoke by default):
    for packed, since native attention over a contiguous packed buffer would
    leak across sibling branches) — reported against ``ordinary`` for UNIQUE
    vs ORDINARY token counts, forwards, NLL drift, winner/LM agreement and
-   per-task CORE; ``rank`` = ``scoring="rank"`` — NOT enabled by the C7
-   evaluator yet (only ``exact`` is wired in E1/E2; the S1 rank proxy exists at
-   ``scoring.score_questions(mode="rank")`` level), so it is recorded as
-   unsupported/prepared, never faked.
+   per-task CORE; ``rank`` uses packed Torch attention and candidate-only
+   scoring for eligible shared-state single-token choices, with exact fallback.
+   Proxy parity compares winners and additive-invariant margins.
 5. PREPARED (never executed here) GPU-only comparator arms — FA3/FA4 gathered
    varlen, stock paged shared-prefix FA3, the original PR #63 paged prototype,
    prefix-prefill + parallel teacher-forced suffix, direct FA4 mask-only /
@@ -139,7 +138,7 @@ workdir, nothing is checked in):
 
 Exit code is 0 only if every audit check passed (missing/duplicate question
 IDs, token/span/position/score-map mismatch, parity drift beyond tolerance
-all fail).  Unsupported arms (e.g. ``rank``, or any arm on an unavailable
+all fail).  Unsupported arms (any arm on an unavailable
 ``--device cuda``) are recorded ``unsupported: <original error>``, never
 counted as runs and never timed; kernel-backed arms without a built
 ``CORE_EVAL_LOCAL_KERNELS`` artifact are recorded ``prepared-not-run`` with
@@ -224,7 +223,10 @@ from core_eval.data import CONFIG_CAPS, LoadStats  # noqa: E402
 from core_eval.attention import UnsupportedBackendError as AttentionUnavailable  # noqa: E402
 from core_eval.evaluator import evaluate  # noqa: E402
 from benchmarks.reference import native_reference  # noqa: E402
-from core_eval.scoring import UnsupportedBackendError as ScoringUnavailable  # noqa: E402
+from core_eval.scoring import (  # noqa: E402
+    ScoringAudit, ScoringResult, compare_results,
+    UnsupportedBackendError as ScoringUnavailable,
+)
 from core_eval.layout import (  # noqa: E402
     MAX_LOGICAL_CONTEXT,
     MAX_ROWS_PER_FORWARD,
@@ -475,9 +477,8 @@ ARM_SPECS = {
     "ordinary": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "native", "scoring": "exact", "scoring_backend": "torch"},
     "torch-oracle": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "torch", "scoring": "exact", "scoring_backend": "torch"},
     "packed": {"kind": "packed", "strategy": "packed", "attention_backend": "torch", "scoring": "exact", "scoring_backend": "torch"},
-    "rank": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "native", "scoring": "rank",
-             "scoring_backend": "torch",
-             "expect_unsupported": True},  # C7 evaluate() enables scoring="exact" only (E1/E2)
+    "rank": {"kind": "packed", "strategy": "packed", "attention_backend": "torch", "scoring": "rank",
+             "scoring_backend": "torch"},
     # -- B1 follow-up: GPU-capable arms wired through the SAME evaluate() ----- #
     # attention_backend="metal" (I1, merged): the reviewed K4a native Metal op,
     # MPS only.  Runs via the K4a dev binding (CORE_EVAL_METAL_DEV_JIT=1 /
@@ -587,9 +588,9 @@ PREPARED_ARMS = [
      "blocker": "none on MPS with the dev binding/AOT artifact; not a CUDA arm — MPS results are never compared to H100", "timings": None},
     {"name": "output-kernel-candidate",
      "hypothesis": "Candidate-only output projection (S2a): candidate weight rows only, no full-vocab LSE — rank-only proxy; winner agreement + additive-invariant margins, never absolute NLL drift.",
-     "requires": "CUDA + S2a/S2b merged source + K5 build + built artifact via CORE_EVAL_LOCAL_KERNELS; candidate-only RANK mode additionally needs scoring='rank' wired in evaluate() (still contract-rejected)",
+     "requires": "CUDA + S2a/S2b + K5 built artifact via CORE_EVAL_LOCAL_KERNELS; candidate-only evaluator scoring is opt-in and requires eligible shared-state choices",
      "command": "CORE_EVAL_LOCAL_KERNELS=<built kernels/output_scoring artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --arms reference,ordinary,scoring-cuda  # runner arm 'scoring-cuda' (scoring_backend='cuda', I2 merged) runs the exact S2a/S2b path; isolated parity: -m pytest kernels/output_scoring/tests/test_output_scoring.py -q",
-     "status": "prepared-not-run — wired as runner arm 'scoring-cuda' (scoring_backend='cuda', CUDA only, CORE_EVAL_LOCAL_KERNELS artifact gate); candidate-only rank mode remains the contract-rejected 'rank' arm",
+     "status": "prepared-not-run — 'scoring-cuda' uses exact scoring; 'rank' exercises candidate-only evaluator scoring with the Torch backend",
      "blocker": "no CUDA device on this Mac; no built output_scoring artifact; no H100 authorization", "timings": None},
     {"name": "output-kernel-exact",
      "hypothesis": "Exact streamed/selected full-vocab LSE per unique predictor state (S2b), one trunk pass, LM argmax without repeat trunk.",
@@ -597,11 +598,6 @@ PREPARED_ARMS = [
      "command": "CORE_EVAL_LOCAL_KERNELS=<built kernels/output_scoring artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --arms reference,ordinary,packed,scoring-cuda --repeats 5  # runner arm 'scoring-cuda'; isolated exact parity: -m pytest kernels/output_scoring/tests/test_output_scoring.py -q -k exact",
      "status": "prepared-not-run — wired as runner arm 'scoring-cuda' (scoring_backend='cuda' exact path, I2 merged; artifact gate as above)",
      "blocker": "no CUDA device on this Mac; no built artifact; no H100 authorization", "timings": None},
-    {"name": "scoring-rank-evaluator",
-     "hypothesis": "Rank-only shared-state proxy through the PUBLIC evaluator: S1 score_questions(mode='rank') exists and is tested, but C7 evaluate() enables scoring='exact' only in E1/E2 — wiring is an I2 follow-up.",
-     "requires": "I2 wiring of scoring='rank' for shared-state single-token options",
-     "command": "<venv>/bin/python benchmarks/run.py --device cpu --arms ordinary,rank  # arm stays 'unsupported' until I2 wires rank mode; never faked",
-     "status": "prepared-not-run", "blocker": "C7 evaluate() rejects scoring='rank' in E1/E2 by contract", "timings": None},
 ]
 
 
@@ -822,10 +818,6 @@ class Runner:
                                   f"explicit command: {spec.get('prepared_command')}")
                 print(f"[audit] arm {name}: {statuses[name]}", flush=True)
                 continue
-            if spec.get("expect_unsupported"):
-                statuses[name] = "unsupported: rank scoring is unavailable in the evaluator"
-                print(f"[audit] arm {name}: {statuses[name]}", flush=True)
-                continue
             try:
                 res = self.run_arm(name, ds, audit=True)
                 results[name] = res
@@ -1039,7 +1031,11 @@ class Runner:
                 print("  - " + f, flush=True)
             return 1
         if len(a.arms) == 1:
-            print("[SMOKE PASS] requested arm completed its audit checks", flush=True)
+            rank_check = self.parity["checks"].get("rank_execution", {}).get(a.arms[0])
+            if rank_check is not None and not rank_check["proxy_questions"]:
+                print("[SMOKE PASS] evaluator used exact fallback; no eligible proxy comparison", flush=True)
+            else:
+                print("[SMOKE PASS] requested arm completed its audit checks", flush=True)
         else:
             print("[PASS] requested arms completed audit and cross-arm parity checks", flush=True)
         return 0
@@ -1130,6 +1126,10 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
             ):
                 bad_span += 1
             expected_events = sum(end - start for _, _, (start, end) in expected)
+            if rec.score_kind == "ranking_proxy":
+                expected_events = 0
+            elif rec.score_kind != "nll":
+                failures.append(f"arm {name}: unknown score kind {rec.score_kind!r} for {qid}")
             if (len(rec.event_nlls) != expected_events
                 or len(rec.option_scores) != len(expected)
                 or not all(math.isfinite(x) for x in rec.event_nlls + rec.option_scores)):
@@ -1140,6 +1140,21 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
             failures.append(f"arm {name}: task/kind/gold mismatch vs prepared rows on {bad_span} questions")
         checks.setdefault("token_span_audit", {})[name] = {
             "questions_token_mismatch": bad_tok, "questions_span_mismatch": bad_span}
+        if res.scoring == "rank":
+            n_proxy = sum(rec.score_kind == "ranking_proxy" for rec in recs)
+            measured = res.counts.scoring_candidate_rows > 0
+            if bool(n_proxy) != measured:
+                failures.append(f"arm {name}: proxy execution labels disagree with measured candidate rows")
+            checks.setdefault("rank_execution", {})[name] = {
+                "proxy_questions": n_proxy,
+                "status": ("proxy_executed" if n_proxy and measured else
+                           "inconsistent_proxy_evidence" if n_proxy or measured else
+                           "no_eligible_proxy_comparison"),
+                "n_lse": res.counts.scoring_lse,
+                "candidate_rows": res.counts.scoring_candidate_rows,
+            }
+            if not n_proxy and len(args.arms) > 1:
+                failures.append(f"arm {name}: no eligible proxy comparison; rank comparison incomplete")
 
     # -- logical positions + planned layout bounds (optimized arms) -------- #
     for name, res in results.items():
@@ -1235,7 +1250,10 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         }
 
     # -- cross-arm parity vs the reference (or first ok) arm ----------------- #
-    baseline = "reference" if "reference" in results else next(iter(results), None)
+    baseline = "reference" if "reference" in results else next(
+        (name for name, result in results.items() if result.scoring == "exact"),
+        next(iter(results), None),
+    )
     parity = {"reference_arm": baseline, "checks": checks, "per_arm": {}, "failures": failures}
     if baseline is None:
         failures.append("no supported arm ran; nothing to compare")
@@ -1257,6 +1275,9 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
             failures.append(f"parity {baseline} vs {name}: skipped question IDs/tasks differ")
         n = winners_ok = lm_total = lm_match = 0
         max_nll = 0.0
+        nll_questions = proxy_questions = 0
+        max_margin_drift = 0.0
+        near_ties, flips = [], []
         for qid in base:
             a, b = base[qid], other[qid]
             n += 1
@@ -1270,13 +1291,32 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
                 b.task, b.kind, b.gold, b.option_ids, b.token_ids, b.score_spans
             ):
                 failures.append(f"parity {baseline} vs {name}: ordered input mismatch for {qid}")
-            if len(a.option_scores) != len(b.option_scores) or len(a.event_nlls) != len(b.event_nlls):
+            if len(a.option_scores) != len(b.option_scores):
                 failures.append(f"parity {baseline} vs {name}: score length mismatch for {qid}")
                 continue
-            for x, y in zip(a.event_nlls, b.event_nlls):
-                max_nll = max(max_nll, abs(x - y))
-            for x, y in zip(a.option_scores, b.option_scores):
-                max_nll = max(max_nll, abs(x - y))
+            if "ranking_proxy" in (a.score_kind, b.score_kind):
+                exact, proxy = (a, b) if a.score_kind == "nll" else (b, a)
+                comparison = compare_results(
+                    ScoringResult(kind="nll", question_ids=(qid,),
+                                  option_scores=[torch.tensor(exact.option_scores, dtype=torch.float64)],
+                                  winners=torch.tensor([exact.winner]), audit=ScoringAudit()),
+                    ScoringResult(kind="ranking_proxy", question_ids=(qid,),
+                                  option_scores=[torch.tensor(proxy.option_scores, dtype=torch.float64)],
+                                  winners=torch.tensor([proxy.winner]), audit=ScoringAudit()),
+                )
+                proxy_questions += comparison.n_questions
+                max_margin_drift = max(max_margin_drift, comparison.max_gap_drift)
+                near_ties.extend(comparison.near_ties)
+                flips.extend(comparison.flips)
+            else:
+                nll_questions += 1
+                if len(a.event_nlls) != len(b.event_nlls):
+                    failures.append(f"parity {baseline} vs {name}: event NLL length mismatch for {qid}")
+                    continue
+                for x, y in zip(a.event_nlls, b.event_nlls):
+                    max_nll = max(max_nll, abs(x - y))
+                for x, y in zip(a.option_scores, b.option_scores):
+                    max_nll = max(max_nll, abs(x - y))
         agreement = winners_ok / n if n else float("nan")
         lm_agreement = lm_match / lm_total if lm_total else float("nan")
         core_drift = abs(results[baseline].core - res.core)
@@ -1324,11 +1364,15 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
                 f"parity {baseline} vs {name}: per-task CORE drift {task_core_drift} > {CORE_DRIFT_FAIL}")
         if max_nll > NLL_DRIFT_FAIL:
             failures.append(f"parity {baseline} vs {name}: option NLL drift {max_nll} > {NLL_DRIFT_FAIL}")
+        if max_margin_drift > NLL_DRIFT_FAIL:
+            failures.append(f"parity {baseline} vs {name}: proxy margin drift {max_margin_drift} > {NLL_DRIFT_FAIL}")
         if not all(task_counts_equal.values()):
             failures.append(f"parity {baseline} vs {name}: per-task counts differ")
         parity["per_arm"][name] = {
             "winner_agreement": agreement, "lm_decision_agreement": lm_agreement,
             "max_option_nll_drift": max_nll, "core_drift": core_drift,
+            "nll_questions_compared": nll_questions, "proxy_questions_compared": proxy_questions,
+            "proxy_max_margin_drift": max_margin_drift, "proxy_near_ties": near_ties, "proxy_flips": flips,
             "per_task_core_drift": task_core_drift,
             "per_task_counts_equal": all(task_counts_equal.values()) if task_counts_equal else False,
             "logical_tokens_equal": logical_equal,

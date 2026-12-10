@@ -247,6 +247,59 @@ def stock_reference(model, tok, ds):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize("strategy,max_rows,n_choices,eligible", [
+    ("packed", 4, 2, True), ("ordinary", 4, 2, False),
+    ("packed", 1, 2, False), ("packed", 4, 1, False),
+])
+def test_rank_only_for_complete_shared_single_token_choices(tmp_path, model, tok, strategy, max_rows, n_choices, eligible):
+    rows = tiny_rows()
+    rows[0]["choices"] = rows[0]["choices"][:n_choices]
+    rows[0]["gold"] = min(rows[0]["gold"], n_choices - 1)
+    rows[2]["choices"] = ["ax", "bx"]  # single token, distinct predictor states
+    tasks = [dict(t) for t in TINY_TASKS]
+    tasks[0]["random_baseline"] = 0.5
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
+    if n_choices == 1:
+        # A supplied one-choice prepared row can still declare a scored token.
+        length = ds.row(0).length
+        ds.score_start[0], ds.score_end[0] = length - 1, length
+    reference, _, core, _ = stock_reference(model, tok, ds)
+    exact = evaluate(model, tok, ds, device="cpu", strategy=strategy,
+                     max_rows=max_rows, attention_backend="torch", audit=True)
+    rank = evaluate(model, tok, ds, device="cpu", strategy=strategy,
+                    max_rows=max_rows, attention_backend="torch", scoring="rank", audit=True)
+    assert rank.scoring == "rank" and rank.core == exact.core == core
+    assert rank.counts.scoring_lse == exact.counts.scoring_lse - int(eligible)
+    assert rank.counts.scoring_candidate_rows == (2 if eligible else 0)
+    exact_audit = {r.question_id: r for r in exact.audit}
+    for rec in rank.audit:
+        native = reference[rec.question_id]
+        assert rec.winner == native[4] and rec.correct == native[3]
+        if eligible and rec.question_id == "mcq/0":
+            assert rec.score_kind == "ranking_proxy" and rec.event_nlls == []
+            assert [x - rec.option_scores[0] for x in rec.option_scores] == pytest.approx(
+                [x - native[5][0] for x in native[5]], abs=1e-5)
+        else:
+            assert rec.score_kind == "nll"
+            assert rec.option_scores == pytest.approx(exact_audit[rec.question_id].option_scores, abs=1e-5)
+            assert rec.event_nlls == pytest.approx(exact_audit[rec.question_id].event_nlls, abs=1e-5)
+    if eligible:
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from benchmarks.run import validate_audit
+
+        shifted = replace(rank, audit=[replace(rec, option_scores=[x + 100 for x in rec.option_scores])
+                                       if rec.score_kind == "ranking_proxy" else rec for rec in rank.audit])
+        args = SimpleNamespace(arms=["rank", "packed"], max_rows=max_rows)
+        report = validate_audit({"rank": shifted, "packed": exact}, {}, ds, args, 64, tok.get_bos_token_id())
+        assert report["reference_arm"] == "packed" and report["failures"] == []
+        assert report["per_arm"]["rank"]["proxy_questions_compared"] == 1
+        inconsistent = replace(shifted, counts=replace(shifted.counts, scoring_candidate_rows=0))
+        rejected = validate_audit({"rank": inconsistent, "packed": exact}, {}, ds, args, 64, tok.get_bos_token_id())
+        assert any("proxy execution" in failure for failure in rejected["failures"])
+
+
 def test_mixed_batch_projects_only_lm_states_for_greedy(prepared, model, tok, monkeypatch):
     from core_eval.scoring import NativeHead
 
@@ -705,7 +758,7 @@ def test_limits_rejected_never_silent(prepared, model, tok):
     with pytest.raises(EvaluatorError):
         evaluate(model, tok, prepared, device="cpu", strategy="flash")
     with pytest.raises(EvaluatorError):
-        evaluate(model, tok, prepared, device="cpu", scoring="rank")
+        evaluate(model, tok, prepared, device="cpu", scoring="invalid")
     with pytest.raises(EvaluatorError):
         evaluate(model, tok, prepared, device="cpu", attention_backend="flash")
     # packed needs a C5 segments-aware op: native attention over a contiguous
@@ -881,7 +934,7 @@ def test_state_restored_normal_and_exceptional(prepared, model, tok, monkeypatch
     assert res.counts.forwards > 0
 
     with pytest.raises(EvaluatorError):
-        evaluate(model, tok, prepared, device="cpu", attention_backend="torch", scoring="rank")
+        evaluate(model, tok, prepared, device="cpu", attention_backend="torch", scoring="invalid")
     assert model.training is True  # restored after exceptional exit
     assert not dict(ALL_ATTENTION_FUNCTIONS._local_mapping)
 

@@ -208,6 +208,7 @@ class GPTLabBackend:
         saved = []
         seg = segments.cpu() if segments is not None else None
         pos = positions.reshape(-1).cpu() if positions is not None else None
+        implicit_shape = tuple(positions.shape) if positions is not None else None
         if seg is None and positions is not None:
             seg = _default_segments(positions.shape[0], positions.shape[1], "cpu")
         for block in model.blocks:
@@ -217,7 +218,7 @@ class GPTLabBackend:
 
             def wrapper(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False,
                         window_size=(-1, -1), **kwargs):
-                nonlocal seg, pos
+                nonlocal seg, pos, implicit_shape
                 # Native GPT-Lab layout: q (B,T,Hq,D), k/v (B,T,Hkv,D); return (B,T,Hq,D).
                 B, T, Hq, D = q.shape
                 Hkv = k.shape[2]
@@ -227,10 +228,12 @@ class GPTLabBackend:
                 # C5 metadata (compact integer branch/position data) on CPU: the
                 # Torch oracle builds its dense mask on CPU and moves it to
                 # q.device itself, keeping the op device-portable.
-                if seg is None:
-                    seg = _default_segments(B, T, "cpu")
-                if pos is None:
-                    pos = _default_positions(B, T, "cpu")
+                if implicit_shape != (B, T):
+                    if segments is None:
+                        seg = _default_segments(B, T, "cpu")
+                    if positions is None:
+                        pos = _default_positions(B, T, "cpu")
+                    implicit_shape = (B, T)
                 # actual supplied scale; None -> native kernel default 1/sqrt(d_head). Never overridden.
                 scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(D)
                 # C5 left-only window: native (left, right) normalized (right != 0 rejected in validate)

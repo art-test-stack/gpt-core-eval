@@ -388,6 +388,32 @@ def test_gptlab_injected_attention_window_and_gqa():
     assert torch.allclose(out.logits, ref, atol=1e-5, rtol=1e-5)
 
 
+def test_gptlab_override_refreshes_implicit_metadata_for_new_row_shape():
+    adapter, model = make_gptlab_adapter()
+    with torch.no_grad():
+        for block in model.blocks:
+            block.attention.o_proj.weight.normal_(0, 0.10)
+    inputs = [torch.tensor([[1, 2, 3, 4]]), torch.tensor([[1, 2], [3, 4]]),
+              torch.tensor([[5, 6], [3, 4]])]
+    native = [adapter.forward_hidden(ids).hidden.detach() for ids in inputs]
+    metadata = []
+
+    def recording_op(q, k, v, **kwargs):
+        metadata.append((kwargs["segments"], kwargs["positions"]))
+        return torch_shared_prefix_attn(q, k, v, **kwargs)
+
+    with adapter.attention_override(recording_op):
+        actual = [adapter.forward_hidden(ids).hidden.detach() for ids in inputs]
+    assert metadata[2][0].tolist() == [[0, 2, 0], [2, 4, 0]]
+    assert metadata[2][1].tolist() == [0, 1, 0, 1]
+    for i in (0, 2, 4):
+        assert metadata[i][0] is metadata[i + 1][0]
+        assert metadata[i][1] is metadata[i + 1][1]
+    for result, reference in zip(actual, native):
+        assert torch.allclose(result, reference, atol=1e-5, rtol=1e-5)
+    assert torch.equal(actual[1][1], actual[2][1])
+
+
 def test_hf_injected_attention_ordinary_parity_and_scale():
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
     adapter, model = make_hf_adapter(num_key_value_heads=1)

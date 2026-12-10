@@ -247,6 +247,42 @@ def stock_reference(model, tok, ds):
 # --------------------------------------------------------------------------- #
 
 
+def test_gptlab_explicit_native_tokenizer_preserves_wrapped_bos(tmp_path, monkeypatch):
+    Tokenizer = pytest.importorskip("gpt_lab.tokenizer.tokenizer").Tokenizer
+    tiktoken = pytest.importorskip("tiktoken")
+    from test_model import make_gptlab_model
+
+    tokenizer = object.__new__(Tokenizer)
+    tokenizer.main = tiktoken.Encoding(name="local-byte", pat_str=r"(?s).",
+        mergeable_ranks={bytes([i]): i for i in range(256)}, special_tokens={})
+    tokenizer.bos_token_id = 1
+    model, _ = make_gptlab_model(vocab_size=256)
+    with torch.no_grad():
+        model.lm_head.weight.normal_(0, 0.06)
+        for block in model.blocks:
+            block.attention.o_proj.weight.normal_(0, 0.10)
+    adapter = gptlab_glue.gptlab_adapter(model, tokenizer)
+    rows = tiny_rows()
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, TINY_TASKS)
+    results = []
+    for i, supplied in enumerate((None, tokenizer, adapter.tokenizer)):
+        monkeypatch.setenv("CORE_EVAL_CACHE_DIR", str(tmp_path / f"cache-{i}"))
+        result = evaluate(adapter, supplied, (art, "cap16"), device="cpu", audit=True)
+        assert result.load["cache_hit"] is False
+        for record in result.audit:
+            raw = next(row for row in rows if row["question_id"] == record.question_id)
+            texts = raw["choices"] if raw["type"] != "lm" else [raw["full"]]
+            assert record.token_ids == tokenizer.encode_batch(texts, prepend_bos=True)
+            assert all(tokens[0] == 1 and tokens.count(1) == 1 for tokens in record.token_ids)
+        results.append(result)
+    for result in results[1:]:
+        assert result.load["fingerprint"] == results[0].load["fingerprint"]
+        assert result.core == results[0].core
+        assert [(a.winner, a.correct, a.option_scores, a.event_nlls) for a in result.audit] == [
+            (a.winner, a.correct, a.option_scores, a.event_nlls) for a in results[0].audit
+        ]
+
+
 @pytest.mark.parametrize("strategy,max_rows,n_choices,eligible", [
     ("packed", 4, 2, True), ("ordinary", 4, 2, False),
     ("packed", 1, 2, False), ("packed", 4, 1, False),

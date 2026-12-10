@@ -1261,7 +1261,7 @@ def evaluate(
     # -- adapter (already-in-memory model; no transformers/gpt-lab import) -- #
     if isinstance(model, ModelAdapter):
         adapter = model
-        if tokenizer is None:
+        if tokenizer is None or tokenizer is getattr(adapter.tokenizer, "tokenizer", None):
             tokenizer = adapter.tokenizer
     else:
         adapter = ModelAdapter(model, tokenizer, max_rows=max_rows)

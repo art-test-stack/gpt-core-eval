@@ -249,14 +249,13 @@ def stock_reference(model, tok, ds):
 
 def test_gptlab_explicit_native_tokenizer_preserves_wrapped_bos(tmp_path, monkeypatch):
     Tokenizer = pytest.importorskip("gpt_lab.tokenizer.tokenizer").Tokenizer
-    tiktoken = pytest.importorskip("tiktoken")
+    from types import SimpleNamespace
     from test_model import make_gptlab_model
 
-    tokenizer = object.__new__(Tokenizer)
-    tokenizer.main = tiktoken.Encoding(name="local-byte", pat_str=r"(?s).",
-        mergeable_ranks={bytes([i]): i for i in range(256)}, special_tokens={})
-    tokenizer.bos_token_id = 1
-    model, _ = make_gptlab_model(vocab_size=256)
+    config = SimpleNamespace(name="local-byte", pat_str=r"(?s).", vocab_size=257,
+                             special_tokens=SimpleNamespace(bos="<BOS>"))
+    tokenizer = Tokenizer({bytes([i]): i for i in range(256)}, ["<BOS>"], config)
+    model, _ = make_gptlab_model(vocab_size=257)
     with torch.no_grad():
         model.lm_head.weight.normal_(0, 0.06)
         for block in model.blocks:
@@ -264,23 +263,105 @@ def test_gptlab_explicit_native_tokenizer_preserves_wrapped_bos(tmp_path, monkey
     adapter = gptlab_glue.gptlab_adapter(model, tokenizer)
     rows = tiny_rows()
     art = make_artifact(tmp_path / "art", "cap16", 16, rows, TINY_TASKS)
+    equivalent = Tokenizer({bytes([i]): i for i in range(256)}, ["<BOS>"], config)
+    import copy
     results = []
-    for i, supplied in enumerate((None, tokenizer, adapter.tokenizer)):
+    fingerprints = []
+    for i, supplied in enumerate((None, tokenizer, copy.copy(tokenizer), equivalent, adapter.tokenizer)):
         monkeypatch.setenv("CORE_EVAL_CACHE_DIR", str(tmp_path / f"cache-{i}"))
+        actual = adapter.tokenizer if supplied is None else supplied
+        cold, warm = D.LoadStats(), D.LoadStats()
+        ds = load_prepared(art, "cap16", tokenizer=actual, max_context=32, stats=cold)
+        ready = load_prepared(art, "cap16", tokenizer=actual, max_context=32, stats=warm)
+        assert not cold.cache_hit and warm.cache_hit and warm.tokenize_calls == 0
+        fingerprints.append(cold.fingerprint)
         result = evaluate(adapter, supplied, (art, "cap16"), device="cpu", audit=True)
-        assert result.load["cache_hit"] is False
+        assert result.load["cache_hit"] is True
+        if i == 0:
+            native_nlls = {}
+            for row in ds.rows():
+                ids = torch.tensor([row.token_ids])
+                with torch.no_grad():
+                    logits = model(input_ids=ids, labels=ids).logits[0]
+                start, end = row.score_start, row.score_end
+                native_nlls.setdefault(row.question_id, []).extend(F.cross_entropy(
+                    logits[start-1:end-1].float(), ids[0, start:end], reduction="none").tolist())
+        for record in result.audit:
+            assert record.event_nlls == pytest.approx(native_nlls[record.question_id], abs=2e-6)
+        for prepared in (ds, ready):
+            from_prepared = evaluate(adapter, supplied, prepared, device="cpu", audit=True)
+            assert from_prepared.audit == result.audit and from_prepared.core == result.core
         for record in result.audit:
             raw = next(row for row in rows if row["question_id"] == record.question_id)
             texts = raw["choices"] if raw["type"] != "lm" else [raw["full"]]
             assert record.token_ids == tokenizer.encode_batch(texts, prepend_bos=True)
-            assert all(tokens[0] == 1 and tokens.count(1) == 1 for tokens in record.token_ids)
+            assert all(tokens[0] == 256 and tokens.count(256) == 1 for tokens in record.token_ids)
         results.append(result)
+    assert fingerprints[1] == fingerprints[2] == fingerprints[3]
     for result in results[1:]:
-        assert result.load["fingerprint"] == results[0].load["fingerprint"]
+        assert [(a.token_ids, a.score_spans) for a in result.audit] == [
+            (a.token_ids, a.score_spans) for a in results[0].audit]
         assert result.core == results[0].core
         assert [(a.winner, a.correct, a.option_scores, a.event_nlls) for a in result.audit] == [
             (a.winner, a.correct, a.option_scores, a.event_nlls) for a in results[0].audit
         ]
+
+
+@pytest.mark.parametrize("eos,pad", [(None, None), ("<eos>", "<pad>"), ("<eos>", "<eos>")])
+def test_real_hf_special_content_padding_and_crop(tmp_path, monkeypatch, eos, pad):
+    tokenizers = pytest.importorskip("tokenizers")
+    vocab = {"<bos>": 0, "<eos>": 1, "<pad>": 2, "ctx": 3, "ans": 4, "[UNK]": 5}
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=backend,
+        bos_token="<bos>", eos_token=eos, pad_token=pad, unk_token="[UNK]")
+    rows = [dict(task="lm", question_id=f"lm/{i}", source_index=i, type="lm",
+        prompt=prompt, full=prompt + "<eos> <pad>", choices=[], gold=-1,
+        demo_ids=[], delimiter=" ") for i, prompt in enumerate(("ctx ctx ctx ctx ", "ctx "))]
+    art = make_artifact(tmp_path / "art", "full", None, rows,
+                        [dict(task="lm", type="lm", dataset_uri="lm.jsonl", random_baseline=0.0, N_t=2, n_selected=2)])
+    ds = load_prepared(art, "full", tokenizer=tokenizer, max_context=6, cache_dir=tmp_path / "cache")
+    model = make_model(vocab=6, max_pos=8)
+    expected = {}
+    native_greedy = {}
+    for row in ds.rows():
+        ids = torch.tensor([row.token_ids])
+        with torch.no_grad():
+            logits = model(input_ids=ids).logits[0]
+        start, end = row.score_start, row.score_end
+        assert list(row.token_ids[start:end]) == [1, 2]
+        native_greedy[row.question_id] = logits[start-1:end-1].argmax(-1).tolist()
+        expected[row.question_id] = F.cross_entropy(logits[start-1:end-1], ids[0, start:end], reduction="none").tolist()
+    batches = []
+    original = evaluator_mod.plan_ordinary
+    def capture(*args, **kwargs):
+        planned = original(*args, **kwargs)
+        batches.extend(planned)
+        return planned
+    monkeypatch.setattr(evaluator_mod, "plan_ordinary", capture)
+    results = []
+    for strategy in ("ordinary", "packed"):
+        result = evaluate(model, tokenizer, (art, "full"), device="cpu", strategy=strategy,
+                          max_context=6, audit=True)
+        for record in result.audit:
+            assert record.greedy_tokens == native_greedy[record.question_id]
+            assert record.correct == (record.greedy_tokens == [1, 2])
+            assert record.cropped == [record.question_id == "lm/0"]
+            assert record.event_nlls == pytest.approx(expected[record.question_id], abs=2e-6)
+            assert record.token_ids[0][record.score_spans[0][0]:record.score_spans[0][1]] == [1, 2]
+        shards = [evaluate(model, tokenizer, (art, "full"), device="cpu", strategy=strategy,
+                    max_context=6, audit=True, rank_id=i, world_size=3) for i in range(3)]
+        combined = combine_results(shards[::-1])
+        assert combined.core == result.core and combined.counts.questions_evaluated == 2
+        by_id = {a.question_id: a for a in result.audit}
+        for record in combined.audit:
+            assert record.event_nlls == pytest.approx(by_id[record.question_id].event_nlls, abs=2e-6)
+            assert record.correct == by_id[record.question_id].correct
+        results.append(result)
+    assert results[0].core == results[1].core
+    padding = [batch.input_ids[~batch.attention_mask.bool()] for batch in batches]
+    padding = torch.cat(padding)
+    assert padding.numel() > 0 and torch.all(padding == D.get_pad_token_id(tokenizer))
 
 
 @pytest.mark.parametrize("strategy,max_rows,n_choices,eligible", [

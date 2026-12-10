@@ -1176,8 +1176,8 @@ def evaluate(
     See the module docstring for the full contract.  ``model`` is an
     already-in-memory model (HF-style, or a ready
     :class:`~core_eval.model.ModelAdapter` for other families);
-    ``tokenizer`` follows the stock protocol (``get_bos_token_id()``,
-    ``__call__(texts, prepend=bos)`` or HF-style).  ``dataset`` is consumed
+    ``tokenizer`` uses a supported stock, HF, or native batch-encoding interface
+    (see :func:`core_eval.data.load_prepared`).  ``dataset`` is consumed
     through :func:`core_eval.data.load_prepared` unless it already is a
     :class:`~core_eval.data.PreparedDataset`.  ``strategy="ordinary"`` plans
     right-padded cross-question batches; ``strategy="packed"`` plans
@@ -1271,7 +1271,7 @@ def evaluate(
     # -- adapter (already-in-memory model; no transformers/gpt-lab import) -- #
     if isinstance(model, ModelAdapter):
         adapter = model
-        if tokenizer is None or tokenizer is getattr(adapter.tokenizer, "tokenizer", None):
+        if tokenizer is None:
             tokenizer = adapter.tokenizer
     else:
         adapter = ModelAdapter(model, tokenizer, max_rows=max_rows)
@@ -1387,7 +1387,7 @@ def evaluate(
     # rejects T > max_context anyway); recorded separately from logical context
     packed_width = ctx if strategy == "packed" else 0
 
-    bos = D.get_bos_token_id(tokenizer)
+    pad = D.get_pad_token_id(tokenizer)
     compute_dtype = adapter.compute_dtype
 
     # -- I1: resolve the attention backend ONCE per evaluate() call ---------- #
@@ -1428,7 +1428,7 @@ def evaluate(
         ) = _run_batches(
             adapter, head, rows,
             device=dev, max_rows=max_rows, max_context=ctx, max_width=packed_width or ctx,
-            pad_token_id=bos, strategy=strategy,
+            pad_token_id=pad, strategy=strategy,
             attn_backend=attn_backend, sc_backend=sc_backend, scoring=scoring,
             audit=audit, capture_logits=capture_logits,
         )

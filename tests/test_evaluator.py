@@ -452,6 +452,38 @@ def test_limits_rejected_never_silent(prepared, model, tok):
         evaluate(model, tok, prepared, device="cpu", strategy="packed", attention_backend="native")
 
 
+def test_fa4_backend_names_route_through_the_attention_dispatch(prepared, model, tok):
+    """I1 follow-up: the B1 runner arms packed-fa4-mask / packed-fa4-sparse use
+    attention_backend="fa4-mask" / "fa4-sparse".  The dispatch evaluate()
+    delegates to (get_attention_backend) now ACCEPTS the names and is strict on
+    this CPU host: UnsupportedBackendError with the ORIGINAL device error
+    chained — exactly like the metal arm off-MPS (no silent fallback, never
+    faked).  On this base the evaluator's own name allow-list (evaluator.py,
+    outside this task's owned paths) still lists {torch, native, metal}, so
+    evaluate() itself rejects the fa4 names there with EvaluatorError before
+    reaching the dispatch — recorded unsupported until the evaluator-owned
+    allow-list admits them; the dispatch-level behavior is pinned here."""
+    # the dispatch evaluate() delegates to: names accepted, strict + chained on CPU
+    for name in ("fa4-mask", "fa4-sparse"):
+        with pytest.raises(UnsupportedBackendError, match="CUDA SM90") as ei:
+            get_attention_backend(name, device=torch.device("cpu"),
+                                  dtype=next(model.parameters()).dtype)
+        assert ei.value.__cause__ is not None and isinstance(ei.value.__cause__, RuntimeError)
+    # metal arm on the same CPU host, for comparison: also strict UnsupportedBackendError
+    with pytest.raises(UnsupportedBackendError, match="MPS"):
+        get_attention_backend("metal", device=torch.device("cpu"))
+    # through the public evaluate() on this base: evaluator-owned allow-list
+    # still rejects the fa4 names (EvaluatorError is a ValueError) — unsupported,
+    # never faked; the metal arm passes the allow-list and fails strict at the
+    # dispatch instead
+    with pytest.raises(EvaluatorError, match="attention_backend"):
+        evaluate(model, tok, prepared, device="cpu", attention_backend="fa4-mask")
+    with pytest.raises(EvaluatorError, match="attention_backend"):
+        evaluate(model, tok, prepared, device="cpu", strategy="packed", attention_backend="fa4-sparse")
+    with pytest.raises(UnsupportedBackendError, match="MPS"):
+        evaluate(model, tok, prepared, device="cpu", attention_backend="metal")
+
+
 def test_max_rows_bound_and_forward_counts(prepared, model, tok):
     r = evaluate(model, tok, prepared, device="cpu", max_rows=2, attention_backend="torch")
     # 8 flattened rows, <= 2 rows per forward -> 4 batches, exactly 4 trunk forwards

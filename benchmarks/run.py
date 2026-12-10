@@ -21,10 +21,10 @@ What it does (tiny, deterministic, CPU-smoke by default):
    with matched repetitions; READER arms python vs rust: the backend is
    auto-detected and the ACTUAL backend is recorded — no silent fallback claim
    (``--reader rust`` is strict and fails loudly if not importable).
-4. EVALUATOR arms through the single E1/E2 ``evaluate()`` on identical
-   inputs (same artifact/fingerprint, cap, model, precision, crop policy):
-   ``reference`` = stock one-question-per-batch reference (world_size sharding
-   + ``combine_results``); ``ordinary`` = cross-question batching at
+4. Arms use identical prepared inputs, cap, model, precision and crop policy.
+   ``reference`` uses independent native full-head forwards and CE, with
+   per-question ordinary microbatches; optimized arms use E1/E2 ``evaluate()``.
+   ``ordinary`` = cross-question batching at
    ``--max-rows`` with native attention; ``torch-oracle`` = same ordinary
    batching with the L1 torch attention backend (``attention_backend="torch"``);
    ``packed`` = E2 ``strategy="packed"`` with the Torch oracle
@@ -222,7 +222,8 @@ import torch  # noqa: E402
 from core_eval import data as D  # noqa: E402
 from core_eval.data import CONFIG_CAPS, LoadStats  # noqa: E402
 from core_eval.attention import UnsupportedBackendError as AttentionUnavailable  # noqa: E402
-from core_eval.evaluator import combine_results, evaluate  # noqa: E402
+from core_eval.evaluator import evaluate  # noqa: E402
+from benchmarks.reference import native_reference  # noqa: E402
 from core_eval.scoring import UnsupportedBackendError as ScoringUnavailable  # noqa: E402
 from core_eval.layout import (  # noqa: E402
     MAX_LOGICAL_CONTEXT,
@@ -466,13 +467,9 @@ def local_kernel_artifact():
 # Arms                                                                          #
 # --------------------------------------------------------------------------- #
 
-# name -> params.  ``reference`` is the stock one-question-per-batch reference
-# realized through the public E1/E2 evaluator by sharding with world_size =
-# n_questions (each rank evaluates exactly one question per batch) and
-# combining with combine_results — no second evaluator.  ``packed`` is the E2
-# shared-prefix packed strategy with the Torch oracle — the ONLY backend the
-# C7 contract allows for packed (native attention over the contiguous packed
-# buffer would leak across sibling branches; evaluate() rejects it).
+# Reference runs the loaded HF Llama directly with its full vocabulary head.
+# Other arms share the public evaluator. Packed native attention is unsupported
+# because a contiguous packed buffer would leak across sibling branches.
 ARM_SPECS = {
     "reference": {"kind": "reference", "strategy": "ordinary", "attention_backend": "native", "scoring": "exact", "scoring_backend": "torch"},
     "ordinary": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "native", "scoring": "exact", "scoring_backend": "torch"},
@@ -779,16 +776,8 @@ class Runner:
         # actual substituted-attention call instrumentation (host-side only)
         attn_before = len(self.adapter.stats.attention_calls)
         if spec["kind"] == "reference":
-            qids, seen = [], set()
-            for q in ds.question_ids:
-                if q not in seen:
-                    seen.add(q)
-                    qids.append(q)
-            W = len(qids)
-            results = [
-                evaluate(**{**common, "rank_id": r, "world_size": W}) for r in range(W)
-            ]
-            res = combine_results(results, strict=True)
+            res = native_reference(self.adapter, ds, max_rows=a.max_rows,
+                                   max_context=ctx, audit=audit)
         else:
             res = evaluate(**common)
         if not audit:
@@ -999,10 +988,11 @@ class Runner:
                 "interleaving": "repetition-outer / arm-inner matched repeats (no cold-first bias)",
                 "report": "median AND individuals per arm and per cold/warm load",
                 "actual_counts": "forwards, head_calls, attention op calls + query tokens, rows, "
-                                 "unique vs logical tokens, max width, crops/skips (res.counts + "
-                                 "adapter.stats); oracle tiles are dense (T,T) per call — sparse "
+                                 "unique vs logical tokens, max width, crops/skips (res.counts, "
+                                 "native head hooks and adapter.stats); oracle tiles are dense (T,T) per call — sparse "
                                  "kernel tile counts only from the prepared FA4/FA3 arms",
-                "no_per_token_sync_timed": "audit=False in all timed runs; only final aggregates sync",
+                "no_per_token_sync_timed": "audit=False in timed runs; native reference reduces "
+                                            "per-option scalars on the host without token transfers",
                 "results_location": "git-ignored .tmp workdir only; nothing checked in",
             },
             "setup_seconds": self.setup_seconds,
@@ -1151,7 +1141,7 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         checks.setdefault("token_span_audit", {})[name] = {
             "questions_token_mismatch": bad_tok, "questions_span_mismatch": bad_span}
 
-    # -- logical positions + planned layout bounds (non-sharded arms) -------- #
+    # -- logical positions + planned layout bounds (optimized arms) -------- #
     for name, res in results.items():
         if name in malformed_arms:
             continue
@@ -1260,6 +1250,11 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         if set(other) != set(base):
             failures.append(f"parity {baseline} vs {name}: different question ID sets")
             continue
+        base_skipped = {(entry["question_id"], entry["task"]) for entry in results[baseline].skipped}
+        other_skipped = {(entry["question_id"], entry["task"]) for entry in res.skipped}
+        skipped_equal = base_skipped == other_skipped
+        if not skipped_equal:
+            failures.append(f"parity {baseline} vs {name}: skipped question IDs/tasks differ")
         n = winners_ok = lm_total = lm_match = 0
         max_nll = 0.0
         for qid in base:
@@ -1309,9 +1304,12 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
                       "projected_states", "rows", "unique_tokens", "logical_tokens",
                       "max_width", "cropped_rows", "questions_skipped", "questions_evaluated")
         }
-        # same inputs => same logical (ordinary) token count across strategies
+        # Native reference can omit skipped questions that share an executed
+        # batch with scored rows in the evaluator. Keep actual counts visible.
         logical_equal = bc.logical_tokens == cc.logical_tokens
-        if not logical_equal:
+        skipped_execution_difference = (skipped_equal and bool(base_skipped) and
+            (ARM_SPECS[baseline]["kind"] == "reference" or ARM_SPECS[name]["kind"] == "reference"))
+        if not logical_equal and not skipped_execution_difference:
             failures.append(
                 f"parity {baseline} vs {name}: logical token counts differ on identical inputs "
                 f"({bc.logical_tokens} vs {cc.logical_tokens})")
@@ -1334,6 +1332,8 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
             "per_task_core_drift": task_core_drift,
             "per_task_counts_equal": all(task_counts_equal.values()) if task_counts_equal else False,
             "logical_tokens_equal": logical_equal,
+            "skipped_question_ids_and_tasks_equal": skipped_equal,
+            "skipped_execution_difference": skipped_execution_difference and not logical_equal,
             "counts_vs_baseline": counts_cmp,
         }
     return parity

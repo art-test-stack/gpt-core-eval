@@ -1,21 +1,33 @@
-"""Tests for the S2a candidate-only CUDA output projection (TODO §10).
+"""Tests for the output-scoring CUDA backend (TODO §10 S2a + S2b).
 
-CPU-runnable tests (executed here, no CUDA needed) cover dispatch/composition:
-variable choice counts mapped to unique hidden rows (``repeat_interleave``
-with tensor repeat counts), the metadata-only plan (candidate-dot FLOPs and
-row count recorded for benchmarks, ``n_lse == 0`` — the rank-only path never
-computes a full-vocab LSE), routing (CPU tensors rejected with a clear error,
-no dispatch), the C4/C6 mixed-dtype/bounds contract, and equivalence of the
-flat (state, target) pair mapping with the S1 rank path
-(``core_eval.scoring`` ``candidate_logits`` / ``NativeHead.project``
-candidate columns).
+S2a (rank-only candidate projection): CPU-runnable tests (executed here, no
+CUDA needed) cover dispatch/composition: variable choice counts mapped to
+unique hidden rows (``repeat_interleave`` with tensor repeat counts), the
+metadata-only plan (candidate-dot FLOPs and row count recorded for benchmarks,
+``n_lse == 0`` — the rank-only path never computes a full-vocab LSE), routing
+(CPU tensors rejected with a clear error, no dispatch), the C4/C6
+mixed-dtype/bounds contract, and equivalence of the flat (state, target) pair
+mapping with the S1 rank path (``core_eval.scoring`` ``candidate_logits`` /
+``NativeHead.project`` candidate columns).
+
+S2b (exact conditional NLL / streamed normalization): CPU-runnable tests run
+the exact ops through the module's portable torch mirror (backend ``"torch"``,
+recorded in the plan — the dedicated CUDA path is backend ``"cuda"``) and
+compare against the S1/native reference: per-token NLL parity, candidate
+winner, first-option ties, exact shared-state reuse (``n_lse ==
+n_unique_states``, one LSE launch per unique state, never repeated per expanded
+choice), trim/bias/softcap/BF16 cases incl. real nonzero softcap values,
+never-cancel-normalizers-across-differing-states counterexample, LM argmax
+parity + first tie, chunk invariance of the streamed online LSE, routing and
+instrumentation (actual full-vocab reduction and selected-row counts).
 
 GPU tests are PREPARED, not executed here (no CUDA device / nvcc on this
 host, and no CUDA execution is authorized): real matching CUDA device, parity
-vs the S1 full-head candidate columns, valid target bounds incl. the padded
-row boundary, exact ties, different choice counts per question, BF16 compute
-with FP32 loss output, and real nonzero softcap values.  They skip with an
-explicit hardware-toolchain reason; a skip is NOT a pass.
+vs the S1 full-head candidate columns and S1 exact NLL/LSE/argmax, valid
+target bounds incl. the padded row boundary, exact ties, different choice
+counts per question, BF16 compute with FP32 loss output, real nonzero softcap
+values, one LSE kernel launch per unique state.  They skip with an explicit
+hardware-toolchain reason; a skip is NOT a pass.
 """
 
 from __future__ import annotations
@@ -32,7 +44,16 @@ for _p in (str(REPO_ROOT), str(REPO_ROOT / "src")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from core_eval.scoring import NativeHead, OptionEvents, QuestionSpec, score_questions  # noqa: E402
+from core_eval.scoring import (  # noqa: E402
+    NativeHead,
+    OptionEvents,
+    QuestionSpec,
+    ScoringError,
+    exact_lse,
+    lm_argmax,
+    score_questions,
+    token_nll,
+)
 from kernels.output_scoring.cuda import output_scoring as os_cuda  # noqa: E402
 from kernels.output_scoring.cuda import (  # noqa: E402
     CandidateBatchPlan,
@@ -43,8 +64,12 @@ from kernels.output_scoring.cuda import (  # noqa: E402
     candidate_scores,
     check_pair_bounds,
     cuda_available,
+    exact_lm_argmax,
+    exact_state_lse,
+    exact_token_nll,
     kernel_stats,
     plan_candidate_scores,
+    plan_exact_token_nll,
     reset_kernel_stats,
 )
 
@@ -52,7 +77,7 @@ CUDA_PRESENT = cuda_available()
 requires_cuda = pytest.mark.skipif(
     not CUDA_PRESENT,
     reason="no CUDA device on this host (hardware skip, NOT a correctness result; "
-    "no CUDA execution is authorized for S2a)",
+    "no CUDA execution is authorized for S2a/S2b)",
 )
 
 
@@ -440,3 +465,455 @@ def test_gpu_mixed_dtype_bf16_softcap_bias_parity(compute):
     # real nonzero softcap semantics: |logit| <= softcap and finite
     assert torch.isfinite(res.logits).all()
     assert bool((res.logits.abs() <= softcap + 1e-3).all())
+
+
+# ===========================================================================
+# S2b — exact conditional NLL / streamed normalization (TODO §10 S2b)
+#
+# CPU tests below run the exact ops through the portable torch mirror
+# (backend "torch", recorded in the plan) and compare vs the S1/native
+# reference.  Prepared GPU tests at the end of the file.
+# ===========================================================================
+
+
+def exact_pairs_batch():
+    """Flat (state, target) pairs with repeated (shared) states AND differing
+    states: 8 events over 4 unique states."""
+    states = torch.tensor([0, 0, 0, 1, 1, 2, 3, 3])
+    targets = torch.tensor([0, 5, 2, 6, 1, 3, 4, 0])
+    return states, targets
+
+
+def questions_from_pairs(soq, counts, targets):
+    """Build S1 QuestionSpecs (single-token options sharing one state per
+    question) from the flat pair mapping — same layout as the S2a tests."""
+    questions = []
+    off = 0
+    for qi, n in enumerate(counts.tolist()):
+        opts = tuple(
+            OptionEvents(option=j, events=torch.tensor([[int(soq[qi]), int(targets[off + j])]]))
+            for j in range(n)
+        )
+        questions.append(QuestionSpec(question_id=f"q{qi}", options=opts))
+        off += n
+    return questions
+
+
+# ---------------------------------------------------------------------------
+# CPU: plan instrumentation — ONE LSE per unique state, actual counts
+# ---------------------------------------------------------------------------
+
+def test_plan_exact_one_lse_per_unique_state():
+    states, targets = exact_pairs_batch()
+    w, b = make_weight()
+    hidden = torch.randn(4, 8)
+    plan = plan_exact_token_nll(hidden, w, states, targets, bias=b, valid_vocab=7, softcap=30.0)
+    assert plan.backend == "torch"  # CPU tensors -> torch mirror (recorded)
+    assert plan.n_pairs == 8 and plan.n_selected_rows == 8  # candidate rows projected
+    assert plan.n_unique_states == 4
+    assert plan.n_lse == 4 == plan.n_full_reductions  # ONE full-vocab LSE per unique state
+    assert plan.n_lse != plan.n_pairs  # never repeated per expanded choice
+    assert plan.ops == ("state_lse", "candidate_dot")
+    assert plan.lse_dot_flops == 2 * 4 * 7 * 8  # streamed normalization work 2*S*V*d
+    assert plan.candidate_dot_flops == 2 * 8 * 8
+    assert plan.n_launches == 0  # torch mirror: no CUDA kernel launches
+    # empty batch: everything zero
+    plan0 = plan_exact_token_nll(hidden, w, torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.long))
+    assert plan0.n_pairs == 0 and plan0.n_unique_states == 0 and plan0.n_lse == 0
+    assert plan0.n_full_reductions == 0 and plan0.n_selected_rows == 0 and plan0.n_launches == 0
+
+
+def test_plan_exact_validation_rejects_bad_inputs():
+    w, b = make_weight()
+    hidden = torch.randn(4, 8)
+    s = torch.tensor([0])
+    t = torch.tensor([0])
+    with pytest.raises(OutputScoringError):
+        plan_exact_token_nll(torch.randn(4), w, s, t)  # hidden not 2D
+    with pytest.raises(OutputScoringError):
+        plan_exact_token_nll(hidden, w, s, t, bias=torch.randn(5))  # bias length
+    with pytest.raises(OutputScoringError):
+        plan_exact_token_nll(hidden, w, s, t, valid_vocab=0)
+    with pytest.raises(OutputScoringError):
+        plan_exact_token_nll(hidden, w, s, t, valid_vocab=12)  # > V_pad
+    for bad in (0.0, -1.0, float("nan"), float("inf"), "30", True):
+        with pytest.raises(OutputScoringError):
+            plan_exact_token_nll(hidden, w, s, t, softcap=bad)
+    with pytest.raises(OutputScoringError):
+        plan_exact_token_nll(hidden, w, torch.tensor([0.5]), t)  # non-integer states
+    with pytest.raises(OutputScoringError):
+        plan_exact_token_nll(hidden, w, torch.tensor([0, 1]), t)  # numel mismatch
+    with pytest.raises(OutputScoringError, match="lower precision"):
+        plan_exact_token_nll(hidden, w, s, t, compute_dtype=torch.float32, output_dtype=torch.bfloat16)
+    with pytest.raises(OutputScoringError, match="same device"):
+        plan_exact_token_nll(hidden, w.to("meta"), s, t)
+    # unsupported (non cpu/cuda) device is rejected by the exact backend routing
+    with pytest.raises(UnsupportedBackendError):
+        plan_exact_token_nll(hidden.to("meta"), w.to("meta"), s.to("meta"), t.to("meta"))
+
+
+def test_exact_cpu_mirror_bounds_enforced_host_side():
+    w, b = make_weight()
+    hidden = torch.randn(4, 8)
+    with pytest.raises(CandidateBoundsError):
+        exact_token_nll(hidden, w, torch.tensor([0, 4]), torch.tensor([0, 1]), valid_vocab=7)  # state >= U
+    with pytest.raises(CandidateBoundsError, match="trimmed valid vocab"):
+        exact_token_nll(hidden, w, torch.tensor([0, 1]), torch.tensor([0, 7]), valid_vocab=7)  # padded row
+    with pytest.raises(CandidateBoundsError):
+        exact_token_nll(hidden, w, torch.tensor([0, -1]), torch.tensor([0, 1]), valid_vocab=7)
+
+
+def test_exact_empty_batch():
+    w, b = make_weight()
+    hidden = torch.randn(4, 8)
+    res = exact_token_nll(hidden, w, torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.long),
+                          bias=b, valid_vocab=7)
+    assert res.nll.shape == (0,) and res.lse.shape == (0,) and res.logits.shape == (0,)
+    assert res.plan.n_lse == 0 and res.plan.n_pairs == 0 and res.plan.n_launches == 0
+    am = exact_lm_argmax(torch.empty(0, 8), w, valid_vocab=7)
+    assert am.argmax.shape == (0,) and am.plan.n_full_reductions == 0
+    ls = exact_state_lse(torch.empty(0, 8), w, valid_vocab=7)
+    assert ls.lse.shape == (0,) and ls.plan.n_lse == 0
+
+
+# ---------------------------------------------------------------------------
+# CPU: exact parity vs S1/native — per-token NLL, LSE, trim/bias/softcap/BF16
+# ---------------------------------------------------------------------------
+
+def test_exact_token_nll_matches_s1_native_fp32():
+    states, targets = exact_pairs_batch()
+    w, b = make_weight()  # NaN pad rows [7, 11) must never be read
+    hidden = torch.randn(4, 8, generator=torch.Generator().manual_seed(1))
+    head = NativeHead(weight=w, bias=b, valid_vocab=7, compute_dtype=torch.float32,
+                      output_dtype=torch.float32, softcap=None)
+    res = exact_token_nll(hidden, w, states, targets, bias=b, valid_vocab=7)
+    ref = token_nll(hidden, head, torch.stack([states, targets], dim=1))
+    assert res.nll.dtype == torch.float32 and res.nll.shape == (8,)
+    assert torch.allclose(res.nll, ref, atol=1e-6, rtol=1e-6)
+    # one LSE per UNIQUE state, matching S1 exact_lse on exactly those states
+    uniq = torch.unique(states)
+    assert res.lse.shape == (int(uniq.numel()),)
+    assert res.plan.n_lse == int(uniq.numel())
+    ref_lse = exact_lse(hidden[uniq], head)
+    assert torch.allclose(res.lse, ref_lse, atol=1e-6, rtol=1e-6)
+    # padded (NaN) rows never read -> finite outputs
+    assert bool(torch.isfinite(res.nll).all()) and bool(torch.isfinite(res.logits).all())
+
+
+@pytest.mark.parametrize("softcap", [30.0, 5.0])  # real nonzero softcap values
+@pytest.mark.parametrize("compute", [torch.float32, torch.bfloat16])
+def test_exact_trim_bias_softcap_bf16_vs_s1(softcap, compute):
+    states, targets = exact_pairs_batch()
+    w, b = make_weight(dtype=compute)  # NaN pad rows
+    hidden = torch.randn(4, 8, generator=torch.Generator().manual_seed(2))
+    head = NativeHead(weight=w, bias=b, valid_vocab=7, compute_dtype=compute,
+                      output_dtype=torch.float32, softcap=softcap)
+    res = exact_token_nll(hidden, w, states, targets, bias=b, valid_vocab=7,
+                          compute_dtype=compute, output_dtype=torch.float32, softcap=softcap)
+    ref = token_nll(hidden, head, torch.stack([states, targets], dim=1))
+    tol = 1e-6 if compute == torch.float32 else 5e-2
+    assert torch.allclose(res.nll, ref, atol=tol, rtol=tol)
+    assert bool(torch.isfinite(res.nll).all())
+    # real nonzero softcap semantics on the logits: |logit| <= softcap
+    assert bool((res.logits.abs() <= softcap + 1e-3).all())
+    assert res.plan.softcap == softcap and res.plan.has_bias and res.plan.valid_vocab == 7
+
+
+def test_streamed_lse_and_argmax_chunk_invariance_vs_s1():
+    """The streamed online LSE/argmax (mirror of the CUDA kernels) must not
+    depend on the vocab chunk size and must match the S1 full-projection
+    reference."""
+    g = torch.Generator().manual_seed(9)
+    U, d, V_pad, valid = 3, 8, 13, 11
+    hidden = torch.randn(U, d, generator=g)
+    w, b = make_weight(vocab_pad=V_pad, d=d, valid=valid, seed=10)
+    head = NativeHead(weight=w, bias=b, valid_vocab=valid, softcap=7.0)
+    ref_lse = exact_lse(hidden, head)
+    ref_am = lm_argmax(hidden, head)
+    for chunk in (1, 3, 4096):
+        lse = os_cuda._torch_state_lse(hidden, w, b, valid, 7.0, torch.float32, torch.float32, chunk=chunk)
+        assert torch.allclose(lse, ref_lse, atol=1e-6, rtol=1e-6)
+        am = os_cuda._torch_state_argmax(hidden, w, b, valid, 7.0, torch.float32, torch.float32, chunk=chunk)
+        assert torch.equal(am, ref_am)
+
+
+# ---------------------------------------------------------------------------
+# CPU: shared-state LSE reuse instrumentation + no full logsumexp
+# ---------------------------------------------------------------------------
+
+def test_exact_shared_state_lse_reuse_instrumentation(monkeypatch):
+    """One question with 5 single-token candidates sharing ONE predictor
+    state: exactly ONE LSE is executed and reused across all 5 targets (not
+    repeated per expanded choice), via a streamed online reduction — no
+    torch.logsumexp call."""
+    def boom(*a, **k):
+        raise AssertionError("torch.logsumexp must not be called: the LSE is streamed online")
+
+    monkeypatch.setattr(torch, "logsumexp", boom)
+    reset_kernel_stats()
+    w, b = make_weight()
+    hidden = torch.randn(2, 8, generator=torch.Generator().manual_seed(3))
+    states = torch.tensor([1, 1, 1, 1, 1])  # all five candidates share state 1
+    targets = torch.tensor([0, 2, 4, 6, 1])
+    res = exact_token_nll(hidden, w, states, targets, bias=b, valid_vocab=7)
+    assert res.plan.n_unique_states == 1 and res.plan.n_lse == 1 == res.plan.n_full_reductions
+    assert res.lse.shape == (1,)  # one normalizer, reused for all 5 pairs
+    assert res.plan.n_pairs == 5 and res.plan.n_selected_rows == 5
+    stats = kernel_stats()
+    assert stats["lse_calls"] == 1 and stats["candidate_calls"] == 1
+    assert stats["kernel_calls"] == 0  # CPU mirror: no CUDA dispatch
+    # nll[e] = lse[state[e]] - logit[e], all in the FP32 loss dtype
+    assert torch.allclose(res.nll, res.lse[0] - res.logits, atol=1e-6)
+    assert res.nll.dtype == torch.float32
+
+
+# ---------------------------------------------------------------------------
+# CPU: never cancel normalizers across differing states; winner + first ties
+# ---------------------------------------------------------------------------
+
+def test_exact_never_cancels_normalizers_across_states():
+    """Counterexample: unnormalized target-logit ranking across DIFFERING
+    states picks the wrong option; exact conditional NLL must not."""
+    d, V_pad, valid = 4, 6, 6
+    hidden = torch.zeros(2, d)
+    hidden[0, 0] = 1.0
+    hidden[1, 1] = 1.0
+    w = torch.zeros(V_pad, d)
+    w[0, 0] = 2.0    # logit(state0, target 0) = 2
+    w[1, 1] = 5.0    # logit(state1, target 1) = 5  (> 2: unnormalized ranking picks option 1)
+    w[5, 1] = 100.0  # huge logit on vocab 5 for state1 -> lse(state1) ~ 100
+    b = torch.zeros(V_pad)
+    head = NativeHead(weight=w, bias=b, valid_vocab=valid)
+    states = torch.tensor([0, 1])
+    targets = torch.tensor([0, 1])
+    res = exact_token_nll(hidden, w, states, targets, bias=b, valid_vocab=valid)
+    assert int(res.logits.argmax()) == 1  # unnormalized logits would pick option 1
+    assert int(res.nll.argmin()) == 0     # exact NLL picks option 0 (normalizers differ)
+    ref = token_nll(hidden, head, torch.stack([states, targets], dim=1))
+    assert torch.allclose(res.nll, ref, atol=1e-6)
+    q = [QuestionSpec(question_id="q0", options=(
+        OptionEvents(option=0, events=torch.tensor([[0, 0]])),
+        OptionEvents(option=1, events=torch.tensor([[1, 1]])),
+    ))]
+    s1 = score_questions(hidden, head, q, mode="exact")
+    assert int(s1.winners[0]) == 0  # S1 exact agrees
+    with pytest.raises(ScoringError):
+        score_questions(hidden, head, q, mode="rank")  # rank mode refuses differing states
+
+
+def test_exact_winner_first_tie_vs_s1():
+    """Variable option counts incl. multi-token options; a duplicated weight
+    row makes an exact tie -> the FIRST option wins; winners and per-event NLL
+    agree with S1 exact mode."""
+    g = torch.Generator().manual_seed(11)
+    U, d, V_pad, valid = 4, 8, 9, 9
+    hidden = torch.randn(U, d, generator=g)
+    hidden[0] = torch.ones(d)  # make the crafted tie rows dominate for state 0
+    w = torch.randn(V_pad, d, generator=g)
+    w[1] = 0.5 * torch.ones(d)
+    w[4] = w[1]              # duplicate row -> exact tie between targets 1 and 4
+    w[2] = -0.5 * torch.ones(d)  # clearly worse than the tie
+    b = torch.zeros(V_pad)
+    head = NativeHead(weight=w, bias=b, valid_vocab=valid)
+    q0 = QuestionSpec(question_id="q0", options=tuple(
+        OptionEvents(option=j, events=torch.tensor([[0, t]])) for j, t in enumerate([1, 4, 2])
+    ))
+    q1 = QuestionSpec(question_id="q1", options=(
+        OptionEvents(option=0, events=torch.tensor([[1, 0], [2, 3]])),  # multi-token option
+        OptionEvents(option=1, events=torch.tensor([[2, 5], [3, 6]])),
+    ))
+    questions = [q0, q1]
+    pairs = torch.cat([opt.events for q in questions for opt in q.options])
+    states, targets = pairs[:, 0], pairs[:, 1]
+    res = exact_token_nll(hidden, w, states, targets, bias=b, valid_vocab=valid)
+    # reduce our per-event NLL to per-option means; argmin keeps the first on ties
+    counts = torch.tensor([opt.events.shape[0] for q in questions for opt in q.options], dtype=torch.float32)
+    slot = torch.repeat_interleave(torch.arange(len(counts)), counts.long())  # repeat counts as a tensor
+    sums = torch.zeros(len(counts))
+    sums.index_add_(0, slot, res.nll)
+    means = sums / counts
+    winners = []
+    off = 0
+    for q in questions:
+        n = len(q.options)
+        winners.append(int(means[off:off + n].argmin()))
+        off += n
+    s1 = score_questions(hidden, head, questions, mode="exact")
+    assert winners == s1.winner_list()
+    assert winners[0] == 0  # exact tie between options 0 and 1 -> first wins
+    assert res.plan.n_unique_states == 4 and res.plan.n_lse == 4  # states 0..3
+    assert torch.allclose(res.nll, s1.audit.event_scores, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# CPU: LM argmax (no repeated transformer pass — consumes hidden states only)
+# ---------------------------------------------------------------------------
+
+def test_exact_lm_argmax_matches_s1_and_first_tie():
+    g = torch.Generator().manual_seed(5)
+    U, d, V_pad, valid = 3, 8, 10, 8
+    hidden = torch.rand(U, d, generator=g) + 0.5  # positive rows
+    w = 0.1 * torch.randn(V_pad, d, generator=g)
+    w[8:] = float("nan")  # padded rows never read
+    w[2] = 5.0 * torch.ones(d)
+    w[6] = w[2]  # duplicate -> argmax tie between 2 and 6 -> FIRST (2) wins
+    b = torch.zeros(V_pad)
+    head = NativeHead(weight=w, bias=b, valid_vocab=valid, softcap=30.0)
+    reset_kernel_stats()
+    res = exact_lm_argmax(hidden, w, bias=b, valid_vocab=valid, softcap=30.0)
+    ref = lm_argmax(hidden, head)
+    assert res.argmax.dtype == torch.long and res.argmax.shape == (U,)
+    assert torch.equal(res.argmax, ref)  # parity with the native projection argmax
+    assert int(res.argmax[0]) == 2  # first index wins the exact tie
+    assert res.plan.n_lse == 0 and res.plan.n_full_reductions == U
+    assert res.plan.ops == ("state_argmax",)
+    stats = kernel_stats()
+    assert stats["argmax_calls"] == 1 and stats["kernel_calls"] == 0  # CPU mirror
+
+
+def test_exact_routing_cpu_uses_torch_mirror_never_loads_ext(monkeypatch):
+    """CPU tensors route to the torch mirror (backend recorded); the CUDA
+    extension is never loaded on this path; the S2a rank-only op is unchanged
+    (still CUDA-only)."""
+    monkeypatch.delenv("CORE_EVAL_OUTPUT_SCORING_SO", raising=False)
+
+    def boom():
+        raise AssertionError("extension must not be loaded on the torch (CPU) backend")
+
+    monkeypatch.setattr(os_cuda, "_get_extension", boom)
+    states, targets = exact_pairs_batch()
+    w, b = make_weight()
+    hidden = torch.randn(4, 8)
+    res = exact_token_nll(hidden, w, states, targets, bias=b, valid_vocab=7)
+    assert res.plan.backend == "torch" and res.nll.shape == (8,)
+    am = exact_lm_argmax(hidden, w, bias=b, valid_vocab=7)
+    assert am.plan.backend == "torch" and am.argmax.shape == (4,)
+    ls = exact_state_lse(hidden, w, bias=b, valid_vocab=7)
+    assert ls.plan.backend == "torch" and ls.lse.shape == (4,)
+    # S2a rank-only op unchanged: CPU tensors still rejected, no dispatch
+    reset_kernel_stats()
+    with pytest.raises(UnsupportedBackendError, match="CUDA"):
+        candidate_scores(hidden, w, states, targets, bias=b, valid_vocab=7)
+    assert kernel_stats()["kernel_calls"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Prepared GPU tests — S2b exact ops — NOT executed here (no CUDA device/nvcc,
+# no CUDA execution authorized).  Each asserts real device dispatch via
+# kernel_stats and the actual full-vocab reduction / selected-row counts.
+# ---------------------------------------------------------------------------
+
+@requires_cuda
+def test_gpu_exact_token_nll_parity_one_lse_per_unique_state():
+    ext = load_ext_or_skip()
+    reset_kernel_stats()
+    g = torch.Generator().manual_seed(0)
+    U, d, V_pad, valid, softcap = 6, 64, 20, 15, 30.0
+    hidden = torch.randn(U, d, generator=g, device="cuda")
+    w, b = make_weight(vocab_pad=V_pad, d=d, valid=valid, seed=1, dtype=torch.bfloat16)  # NaN pad
+    w, b = w.cuda(), b.cuda()
+    head = NativeHead(weight=w, bias=b, valid_vocab=valid, compute_dtype=torch.bfloat16,
+                      output_dtype=torch.float32, softcap=softcap)
+    # 11 events over 5 unique states (state 0 shared by 3 candidates etc.)
+    states = torch.tensor([0, 0, 0, 1, 1, 2, 3, 3, 4, 5, 5], device="cuda")
+    targets = torch.tensor([0, 5, 2, 6, 14, 3, 4, 0, 9, 1, 7], device="cuda")
+    res = exact_token_nll(hidden, w, states, targets, bias=b, valid_vocab=valid,
+                          compute_dtype=torch.bfloat16, output_dtype=torch.float32, softcap=softcap)
+    assert res.plan.backend == "cuda" and res.nll.device.type == "cuda"
+    n_unique = int(torch.unique(states).numel())  # {0,1,2,3,4,5} -> 6
+    assert n_unique == 6
+    assert res.plan.n_unique_states == n_unique
+    assert res.plan.n_lse == res.plan.n_unique_states == res.plan.n_full_reductions
+    assert res.plan.n_selected_rows == states.numel() == 11
+    assert res.lse.shape == (n_unique,)
+    stats = kernel_stats()
+    # exactly TWO kernel launches: ONE state_lse (one block per unique state)
+    # + ONE candidate_scores launch — the LSE is not repeated per expanded choice
+    assert stats["kernel_calls"] == 2 and stats["lse_calls"] == 1 and stats["candidate_calls"] == 1
+    # parity vs S1/native per-token NLL (BF16 compute, FP32 loss, real softcap,
+    # trimmed vocab with NaN pad rows never read); BF16 drift is measured, not
+    # hidden (CPU mirror at d=64/V=33 measured max ~6.3e-2)
+    ref = token_nll(hidden, head, torch.stack([states, targets], dim=1))
+    assert torch.allclose(res.nll, ref, atol=2e-1, rtol=5e-2)
+    assert bool(torch.isfinite(res.nll).all())
+    ref_lse = exact_lse(hidden[torch.unique(states)], head)
+    assert torch.allclose(res.lse, ref_lse, atol=2e-1, rtol=5e-2)
+    # candidate winner parity vs S1 exact mode over shared-state questions
+    soq = torch.tensor([0, 1, 2, 3, 4, 5], device="cuda")
+    counts = torch.tensor([3, 2, 1, 2, 1, 2], device="cuda")
+    tgt = torch.tensor([0, 5, 2, 6, 14, 3, 4, 0, 9, 1, 7], device="cuda")
+    s2, t2 = build_candidate_pairs(soq, counts, tgt)
+    res2 = exact_token_nll(hidden, w, s2, t2, bias=b, valid_vocab=valid,
+                           compute_dtype=torch.bfloat16, output_dtype=torch.float32, softcap=softcap)
+    questions = questions_from_pairs(soq.cpu(), counts.cpu(), tgt.cpu())
+    s1 = score_questions(hidden, head, questions, mode="exact")
+    counts_t = torch.tensor([len(q.options) for q in questions], dtype=torch.long, device="cuda")
+    slot = torch.repeat_interleave(torch.arange(len(counts_t), device="cuda"), counts_t)
+    sums = torch.zeros(len(counts_t), device="cuda")
+    sums.index_add_(0, slot, res2.nll)
+    means = sums / counts_t.to(torch.float32)
+    ours = []
+    off = 0
+    for q in questions:
+        n = len(q.options)
+        ours.append(int(means[off:off + n].argmin()))  # argmin: first wins ties
+        off += n
+    assert ours == s1.winner_list()
+
+
+@requires_cuda
+@pytest.mark.parametrize("compute", [torch.float32, torch.bfloat16])
+def test_gpu_exact_state_lse_parity_vs_s1(compute):
+    ext = load_ext_or_skip()
+    reset_kernel_stats()
+    U, d, V_pad, valid, softcap = 5, 48, 17, 12, 30.0
+    g = torch.Generator().manual_seed(4)
+    hidden = torch.randn(U, d, generator=g, device="cuda")
+    w, b = make_weight(vocab_pad=V_pad, d=d, valid=valid, seed=8, dtype=compute)
+    w, b = w.cuda(), b.cuda()
+    head = NativeHead(weight=w, bias=b, valid_vocab=valid, compute_dtype=compute,
+                      output_dtype=torch.float32, softcap=softcap)
+    res = exact_state_lse(hidden, w, bias=b, valid_vocab=valid, compute_dtype=compute,
+                          output_dtype=torch.float32, softcap=softcap)
+    ref = exact_lse(hidden, head)
+    tol = 1e-6 if compute == torch.float32 else 5e-2
+    assert torch.allclose(res.lse, ref, atol=tol, rtol=tol)
+    assert res.plan.backend == "cuda" and res.plan.n_lse == U == res.plan.n_full_reductions
+    assert kernel_stats()["lse_calls"] == 1 and kernel_stats()["kernel_calls"] == 1
+    assert bool(torch.isfinite(res.lse).all())  # NaN pad rows never read
+
+
+@requires_cuda
+def test_gpu_exact_lm_argmax_parity_and_first_tie():
+    ext = load_ext_or_skip()
+    reset_kernel_stats()
+    U, d, V_pad, valid = 4, 32, 10, 8
+    g = torch.Generator().manual_seed(3)
+    hidden = torch.rand(U, d, generator=g, device="cuda") + 0.5  # positive rows
+    w = 0.1 * torch.randn(V_pad, d, generator=g, device="cuda")
+    w[8:] = float("nan")
+    w[2] = 5.0 * torch.ones(d, device="cuda")
+    w[6] = w[2]  # duplicate row -> exact argmax tie between 2 and 6
+    b = torch.zeros(V_pad, device="cuda")
+    head = NativeHead(weight=w, bias=b, valid_vocab=valid, softcap=30.0)
+    res = exact_lm_argmax(hidden, w, bias=b, valid_vocab=valid, softcap=30.0)
+    ref = lm_argmax(hidden, head)
+    assert torch.equal(res.argmax, ref)  # parity with the native projection argmax
+    assert bool((res.argmax == 2).all())  # first (lowest) index wins the exact tie
+    assert res.plan.n_lse == 0 and res.plan.n_full_reductions == U
+    assert kernel_stats()["argmax_calls"] == 1 and kernel_stats()["kernel_calls"] == 1
+
+
+@requires_cuda
+def test_gpu_exact_bounds_error_flag_single_sync():
+    ext = load_ext_or_skip()
+    U, d, V_pad, valid = 3, 16, 9, 6
+    hidden = torch.randn(U, d, device="cuda")
+    w, b = make_weight(vocab_pad=V_pad, d=d, valid=valid, seed=6)
+    w, b = w.cuda(), b.cuda()
+    with pytest.raises(CandidateBoundsError):
+        exact_token_nll(hidden, w, torch.tensor([0, U], device="cuda"),
+                        torch.tensor([0, 1], device="cuda"), valid_vocab=valid)
+    with pytest.raises(CandidateBoundsError, match="trimmed valid vocab"):
+        exact_token_nll(hidden, w, torch.tensor([0, 1], device="cuda"),
+                        torch.tensor([0, valid], device="cuda"), valid_vocab=valid)

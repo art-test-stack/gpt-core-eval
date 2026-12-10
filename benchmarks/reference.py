@@ -3,7 +3,7 @@
 import torch
 import torch.nn.functional as F
 
-from core_eval.data import get_bos_token_id
+from core_eval.data import get_pad_token_id
 from core_eval.evaluator import (
     EvalResult, EvaluatorError, ExecutionCounts, QuestionAudit, _aggregate, _core,
 )
@@ -23,7 +23,7 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
         raise EvaluatorError("native reference row/context budget exceeds supported bounds")
     context = min(max_context, int(adapter.capabilities.max_context))
     max_rows = min(max_rows, adapter.max_rows or max_rows)
-    bos = get_bos_token_id(adapter.tokenizer)
+    pad_token_id = get_pad_token_id(adapter.tokenizer)
     groups = {}
     for row in dataset.rows():
         groups.setdefault(row.question_id, []).append(row)
@@ -42,7 +42,7 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
         with adapter.eval_mode(), torch.no_grad():
             for question_id, rows in groups.items():
                 batches = plan_ordinary(rows, max_rows=max_rows, max_context=context,
-                                        pad_token_id=bos)
+                                        pad_token_id=pad_token_id)
                 offset = counts.batches
                 counts.batches += len(batches)
                 unscorable = False

@@ -806,7 +806,7 @@ class Runner:
     def audit_pass(self, ds):
         a = self.args
         ctx = min(a.max_context, int(self.adapter.capabilities.max_context))
-        bos = D.get_bos_token_id(self.tok)
+        pad_token_id = D.get_pad_token_id(self.tok)
         results, statuses = {}, {}
         for name in a.arms:
             spec = ARM_SPECS[name]
@@ -830,8 +830,8 @@ class Runner:
             for name, result in results.items():
                 if name != "reference":
                     shape_matches[name] = shape_matched_native_nll(
-                        self.adapter, ds, result, max_rows=a.max_rows, max_context=ctx, pad_token_id=bos)
-        self.parity = validate_audit(results, statuses, ds, a, ctx, bos, shape_matches=shape_matches)
+                        self.adapter, ds, result, max_rows=a.max_rows, max_context=ctx, pad_token_id=pad_token_id)
+        self.parity = validate_audit(results, statuses, ds, a, ctx, pad_token_id, shape_matches=shape_matches)
         for f in self.parity["failures"]:
             self.failures.append(f)
         self.audit_results = results
@@ -1077,7 +1077,7 @@ def _jsonable(o):
     return str(o)
 
 
-def validate_audit(results, statuses, ds, args, ctx, bos, *, shape_matches=None):
+def validate_audit(results, statuses, ds, args, ctx, pad_token_id, *, shape_matches=None):
     """Validate actual token IDs, logical positions, score spans, ID
     completeness/uniqueness, and cross-arm parity vs the reference arm."""
     shape_matches = shape_matches or {}
@@ -1235,7 +1235,7 @@ def validate_audit(results, statuses, ds, args, ctx, bos, *, shape_matches=None)
             continue
         if spec["kind"] != "ordinary":
             continue
-        batches = plan_ordinary(rows, max_rows=args.max_rows, max_context=ctx, pad_token_id=bos)
+        batches = plan_ordinary(rows, max_rows=args.max_rows, max_context=ctx, pad_token_id=pad_token_id)
         pos_bad = bound_bad = 0
         for b in batches:
             if b.n_rows > args.max_rows or b.width > ctx:

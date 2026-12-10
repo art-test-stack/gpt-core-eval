@@ -613,13 +613,20 @@ class Runner:
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.device = torch.device(args.device)
         self.device_ok, self.device_error = device_availability(self.device)
-        self.local_artifact, self.local_artifact_reason = local_kernel_artifact()
+        self.local_artifact, self.local_artifact_reason = (
+            local_kernel_artifact() if self.device_ok else (None, self.device_error)
+        )
         self.config = args.config
         self.cap = CONFIG_CAPS[self.config]
         self.cap_arg = -1 if self.cap is None else int(self.cap)
         self.tok = TinyTokenizer(vocab=args.vocab)
         self.failures: list[str] = []
         self.arm_attention: dict[str, dict] = {}  # per-arm actual attention-op instrumentation
+        self.audit_results = {}
+        self.timing = {}
+        self.timed_counts = {}
+        self.setup_seconds = {}
+        self.load_report = None
 
     # -- setup (never timed as part of an arm) ------------------------------ #
 
@@ -653,7 +660,7 @@ class Runner:
             self.model = make_tiny_model(
                 a.seed, a.vocab, a.d_model, a.layers, a.heads, a.kv_heads, a.head_dim, a.max_context
             ).to(dtype=dtype)
-        if self.device_ok and self.device.type != "cpu":
+        if self.device.type != "cpu":
             self.model.to(self.device)
         t2 = time.perf_counter()
         # one C4 adapter around the already-in-memory model; evaluate() accepts
@@ -803,13 +810,6 @@ class Runner:
         results, statuses = {}, {}
         for name in a.arms:
             spec = ARM_SPECS[name]
-            if not self.device_ok:
-                # e.g. --device cuda on a GPU-less host: original torch error
-                # surfaced, arm recorded unsupported, never faked
-                statuses[name] = (f"unsupported: device {self.device.type} unavailable on this "
-                                  f"host: {self.device_error}")
-                print(f"[audit] arm {name}: {statuses[name]}", flush=True)
-                continue
             if spec.get("requires_local_kernels") and self.local_artifact is None:
                 # fa4 / cuda-scoring arms: only with a BUILT artifact loadable
                 # via the official kernels loader (I1-style); else prepared
@@ -989,8 +989,9 @@ class Runner:
                 "results_location": "git-ignored .tmp workdir only; nothing checked in",
             },
             "setup_seconds": self.setup_seconds,
-            "model": {"checkpoint": self.args.checkpoint, "dtype": str(next(self.model.parameters()).dtype)},
-            "artifact": {
+            "model": ({"checkpoint": self.args.checkpoint, "dtype": str(next(self.model.parameters()).dtype)}
+                      if ds is not None else None),
+            "artifact": None if ds is None else {
                 "path": str(self.artifact), "config": self.config,
                 "n_rows": ds.n_rows, "n_questions": len(set(ds.question_ids)),
                 "task_table": ds.task_table,
@@ -1005,17 +1006,17 @@ class Runner:
 
     def run(self):
         a = self.args
-        self.setup()
-        ds = self.timed_loads()
-        self.audit_pass(ds)
-        if not self.device_ok:
-            # e.g. --device cuda without a GPU: clean failure (exit 1, no
-            # traceback); every arm was recorded unsupported with the original
-            # torch error; no timings fabricated
-            self.failures.append(
-                f"device {self.device.type} unavailable on this host: {self.device_error} "
-                f"— every arm recorded unsupported, nothing faked")
-        self.timing_pass(ds)
+        if self.device_ok:
+            self.setup()
+            ds = self.timed_loads()
+            self.audit_pass(ds)
+            self.timing_pass(ds)
+        else:
+            reason = f"device {self.device.type} unavailable on this host: {self.device_error}"
+            self.failures.append(reason)
+            self.arm_status = dict.fromkeys(a.arms, f"unsupported: {reason}")
+            self.parity = {"reference_arm": None, "checks": {}, "per_arm": {}, "failures": [reason]}
+            ds = None
         rep = self.report(ds)
         outdir = self.workdir / "results"
         outdir.mkdir(parents=True, exist_ok=True)

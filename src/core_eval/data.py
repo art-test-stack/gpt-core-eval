@@ -93,6 +93,7 @@ rows.
 from __future__ import annotations
 
 import array
+from collections.abc import Mapping
 import hashlib
 import inspect
 import json
@@ -366,14 +367,37 @@ def iter_rendered_rows(artifact: ArtifactRef, stats: LoadStats | None = None) ->
 # ---------------------------------------------------------------------------
 
 
-def tokenizer_identity(tokenizer) -> dict:
-    """Canonical identity of a tokenizer: vocab/special tokens/settings.
+def get_bos_token_id(tokenizer) -> int:
+    """Resolve stock and Hugging Face BOS conventions."""
+    getter = getattr(tokenizer, "get_bos_token_id", None)
+    value = getter() if callable(getter) else getattr(tokenizer, "bos_token_id", None)
+    if value is None:
+        raise DataError("tokenizer must define a BOS token ID")
+    return int(value)
 
-    Covers the class, name_or_path and init revision (HF), vocab size,
-    BOS/EOS/pad/unk/mask token ids (via the stock ``get_bos_token_id()``
-    protocol when present) and added/special token tables.  Everything is
-    read from attributes only — no tokenization happens here, so computing
-    the fingerprint never triggers tokenization.
+
+def _encoding_state(tokenizer):
+    hook = getattr(tokenizer, "core_eval_tokenizer_identity", None)
+    if callable(hook):
+        return hook()
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is not None and callable(getattr(backend, "to_str", None)):
+        return {"backend": json.loads(backend.to_str())}
+    # nanochat's stock Rust tokenizer wraps a tiktoken Encoding as .enc.
+    enc = getattr(tokenizer, "enc", None)
+    if enc is not None and all(hasattr(enc, k) for k in ("_mergeable_ranks", "_special_tokens", "_pat_str")):
+        return {"pattern": enc._pat_str,
+                "ranks": sorted((k.hex(), v) for k, v in enc._mergeable_ranks.items()),
+                "special": enc._special_tokens}
+    return None
+
+
+def tokenizer_identity(tokenizer) -> dict:
+    """Tokenizer metadata plus encoding state, without tokenizing text.
+
+    Custom tokenizers may supply ``core_eval_tokenizer_identity()`` returning
+    JSON-serializable state that identifies their complete encoding behavior.
+    Returning None disables persistent prepared-cache reuse.
     """
     ident: dict = {"class": f"{type(tokenizer).__module__}.{type(tokenizer).__qualname__}"}
     ident["name_or_path"] = str(getattr(tokenizer, "name_or_path", "") or "")
@@ -417,12 +441,17 @@ def tokenizer_identity(tokenizer) -> dict:
             ident["special_tokens_map"] = {str(k): str(v) for k, v in sorted(special.items())}
         except Exception:
             ident["special_tokens_map"] = str(special)
+    ident["encoding_state"] = _encoding_state(tokenizer)
     return ident
 
 
 def tokenizer_fingerprint(tokenizer) -> str:
     """sha256 hex of the canonical tokenizer identity."""
-    blob = json.dumps(tokenizer_identity(tokenizer), sort_keys=True, separators=(",", ":"), default=str)
+    return _json_hash(tokenizer_identity(tokenizer))
+
+
+def _json_hash(value) -> str:
+    blob = json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
@@ -440,6 +469,12 @@ def prepared_fingerprint(
     Dataset content/config/revision + tokenizer identity + context/crop
     policy + format version.  Rank-only selection is intentionally excluded.
     """
+    return _prepared_fingerprint(manifest, config, tokenizer_identity(tokenizer),
+                                 max_context, crop_policy, format_id)
+
+
+def _prepared_fingerprint(manifest, config, identity, max_context,
+                          crop_policy=CROP_POLICY, format_id=FORMAT_ID):
     src = manifest.get("source") or {}
     payload = {
         "format": format_id,
@@ -452,11 +487,10 @@ def prepared_fingerprint(
             "source_revision": src.get("revision"),
             "bundle_content_hash": src.get("content_hash"),
         },
-        "tokenizer_sha256": tokenizer_fingerprint(tokenizer),
+        "tokenizer_sha256": _json_hash(identity),
         "context": {"max_context": int(max_context), "crop": crop_policy},
     }
-    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    return _json_hash(payload)
 
 
 def default_cache_dir() -> Path:
@@ -475,9 +509,13 @@ def default_cache_dir() -> Path:
 
 def _supports_prepend(tokenizer) -> bool:
     try:
-        return "prepend" in inspect.signature(tokenizer.__call__).parameters
+        params = inspect.signature(tokenizer.__call__).parameters
     except (TypeError, ValueError):
         return False
+    return "prepend" in params or (
+        callable(getattr(tokenizer, "get_bos_token_id", None))
+        and any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    )
 
 
 def _encode_batch(tokenizer, prompts: Sequence[str], bos: int, stats: LoadStats | None) -> list[list[int]]:
@@ -495,7 +533,7 @@ def _encode_batch(tokenizer, prompts: Sequence[str], bos: int, stats: LoadStats 
         out = tokenizer(prompts, prepend=bos)
     else:
         enc = tokenizer(prompts, add_special_tokens=False)
-        ids = enc["input_ids"] if isinstance(enc, dict) else [e["input_ids"] for e in enc]
+        ids = enc["input_ids"] if isinstance(enc, Mapping) else [e["input_ids"] for e in enc]
         out = [[bos] + [int(t) for t in x] for x in ids]
     return [[int(t) for t in seq] for seq in out]
 
@@ -586,7 +624,7 @@ def prepare_rows(
     """
     if max_context < 1:
         raise DataError(f"max_context must be >= 1, got {max_context}")
-    bos = int(tokenizer.get_bos_token_id())
+    bos = get_bos_token_id(tokenizer)
     data = PreparedData()
     str_index: dict[str, int] = {}
 
@@ -1342,7 +1380,8 @@ def load_prepared(
     if man.get("cap") is not None and expected_cap is not None and int(man["cap"]) != expected_cap:
         raise DataError(f"manifest cap {man['cap']} != config {config!r} stock cap {expected_cap}")
     task_types = {str(t["task"]): str(t["type"]) for t in man.get("tasks", []) if isinstance(t, dict) and "task" in t}
-    fp = prepared_fingerprint(man, config, tokenizer, max_context=max_context)
+    identity = tokenizer_identity(tokenizer)
+    fp = _prepared_fingerprint(man, config, identity, max_context)
     stats.fingerprint = fp
     cache = Path(cache_dir) if cache_dir is not None else default_cache_dir()
     cpath = cache / f"{fp}{COREBIN_SUFFIX}"
@@ -1358,7 +1397,8 @@ def load_prepared(
         ds._rank_id = rank_id  # noqa: SLF001 - informational only, not part of fingerprint
         return ds
 
-    if cpath.exists():
+    reusable = identity["encoding_state"] is not None
+    if reusable and cpath.exists():
         try:
             ds = _read_backend(cpath, backend, max_context=max_context, task_types=task_types, strict=strict, stats=stats)
             stats.cache_hit = True
@@ -1370,9 +1410,17 @@ def load_prepared(
     # cold path: parse rendered rows + tokenize (instrumented)
     rows = iter_rendered_rows(artifact, stats)
     data = prepare_rows(rows, tokenizer, max_context=max_context, stats=stats)
-    write_corebin(cpath, data)
-    stats.cache_writes += 1
-    ds = _read_backend(cpath, backend, max_context=max_context, task_types=task_types, strict=strict, stats=stats)
+    if reusable:
+        write_corebin(cpath, data)
+        stats.cache_writes += 1
+        ds = _read_backend(cpath, backend, max_context=max_context, task_types=task_types, strict=strict, stats=stats)
+    else:
+        # Unknown encoding state cannot safely identify a persistent cache entry.
+        cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as scratch:
+            temporary = Path(scratch) / "prepared.corebin"
+            write_corebin(temporary, data)
+            ds = _read_backend(temporary, backend, max_context=max_context, task_types=task_types, strict=strict, stats=stats)
     stats.load_seconds = time.perf_counter() - t0
     return _attach_manifest_identity(ds)
 

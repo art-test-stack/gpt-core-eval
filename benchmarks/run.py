@@ -253,6 +253,9 @@ class TinyTokenizer:
     ``tokenizer(texts, prepend=bos_id)`` prepends BOS, ``get_bos_token_id()``.
     """
 
+    def core_eval_tokenizer_identity(self):
+        return {"algorithm": "tiny-char-ord-plus-four-v1", "vocab_size": self._vocab}
+
     def __init__(self, name="b0-tiny-char", revision="rev1", vocab=128):
         self.name_or_path = name
         self.init_kwargs = {"revision": revision}

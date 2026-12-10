@@ -98,6 +98,9 @@ class TinyTokenizer:
         self.eos_token = "<eos>"
         self.pad_token = "<pad>"
 
+    def core_eval_tokenizer_identity(self):
+        return {"algorithm": "ord-plus-four-v1", "bos": self.bos_token_id}
+
     def __len__(self):
         return 128
 
@@ -1430,3 +1433,50 @@ def test_r2_prepared_fingerprint_independent_of_sidecar(rank_artifact, tmp_path)
     sc_alt = D.load_rank_sidecar(rank_artifact / "ranks" / "alt.json", manifest=man)
     assert sc_hand.content_sha256 != sc_alt.content_sha256
     assert sc_hand.select(1) != sc_alt.select(1)
+
+
+def test_real_hf_tokenizer_state_and_bos():
+    tokenizers = pytest.importorskip("tokenizers")
+    transformers = pytest.importorskip("transformers")
+    tokens = []
+    for q, a in ((2, 3), (3, 2)):
+        backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(
+            {"[UNK]": 0, "[BOS]": 1, "Q": q, "A": a}, unk_token="[UNK]"))
+        tokenizer = transformers.PreTrainedTokenizerFast(
+            tokenizer_object=backend, bos_token="[BOS]", unk_token="[UNK]")
+        assert D.get_bos_token_id(tokenizer) == 1
+        assert D._encode_batch(tokenizer, ["Q"], 1, None) == [[1, q]]
+        tokens.append(tokenizer)
+    assert D.tokenizer_fingerprint(tokens[0]) != D.tokenizer_fingerprint(tokens[1])
+
+
+def test_real_gptlab_native_batch_bos():
+    module = pytest.importorskip("gpt_lab.tokenizer.tokenizer")
+    tiktoken = pytest.importorskip("tiktoken")
+    from benchmarks.gptlab import GPTLabTokenizer
+    native = object.__new__(module.Tokenizer)
+    native.main = tiktoken.Encoding(name="local-byte", pat_str=r"(?s).",
+        mergeable_ranks={bytes([i]): i for i in range(256)}, special_tokens={})
+    native.bos_token_id = 1
+    tokenizer = GPTLabTokenizer(native)
+    assert D._encode_batch(tokenizer, ["Q"], 1, None) == [[1, 81]]
+    assert D._encoding_state(tokenizer) is not None
+
+
+def test_unknown_tokenizer_disables_persistent_cache(artifact, tmp_path):
+    tokenizer = TinyTokenizer()
+    tokenizer.core_eval_tokenizer_identity = lambda: None
+    for _ in range(2):
+        stats = LoadStats()
+        load_prepared(artifact, "cap16", tokenizer=tokenizer, cache_dir=tmp_path / "cache", stats=stats)
+        assert not stats.cache_hit
+        assert stats.cache_writes == 0
+    assert not list((tmp_path / "cache").iterdir())
+
+
+def test_stock_keyword_forwarding_tokenizer():
+    class StockTokenizer(TinyTokenizer):
+        def __call__(self, texts, **kwargs):
+            return super().__call__(texts, **kwargs)
+
+    assert D._encode_batch(StockTokenizer(), ["Q"], 1, None) == [[1, ord("Q") + 4]]

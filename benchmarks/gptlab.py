@@ -243,4 +243,28 @@ def gptlab_adapter(model, tokenizer, **kwargs) -> ModelAdapter:
     """Build a C4 ModelAdapter for an in-memory GPT-Lab DenseTransformer."""
     if not is_gptlab_model(model):
         raise UnsupportedModelError("not a GPT-Lab DenseTransformer (see is_gptlab_model)")
+    if not isinstance(tokenizer, GPTLabTokenizer) and callable(getattr(tokenizer, "encode_batch", None)):
+        tokenizer = GPTLabTokenizer(tokenizer)
     return ModelAdapter(model, tokenizer, backend=GPTLabBackend(), **kwargs)
+
+
+class GPTLabTokenizer:
+    """Use GPT-Lab's native batch encoding through the stock preparation protocol."""
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+
+    def __getattr__(self, name):
+        return getattr(self.tokenizer, name)
+
+    @property
+    def enc(self):
+        return self.tokenizer.main
+
+    def get_bos_token_id(self):
+        return self.tokenizer.bos_token_id
+
+    def __call__(self, texts, prepend=None):
+        if prepend != self.get_bos_token_id():
+            raise ValueError("GPT-Lab preparation requires its native BOS")
+        return self.tokenizer.encode_batch(texts, prepend_bos=True)

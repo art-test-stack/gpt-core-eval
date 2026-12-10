@@ -62,6 +62,7 @@ if _gptlab_src:
     sys.path.insert(0, _gptlab_src)
 
 from core_eval.attention import shared_prefix_attn  # noqa: E402
+from core_eval import data as D  # noqa: E402
 from core_eval.data import load_prepared  # noqa: E402
 from core_eval.evaluator import (  # noqa: E402
     EvaluatorError,
@@ -72,7 +73,14 @@ from core_eval.evaluator import (  # noqa: E402
 from core_eval.layout import pack_shared_prefix, plan_packed  # noqa: E402
 from core_eval.model import ModelAdapter, UnsupportedModelError, normalize_window  # noqa: E402
 import core_eval.evaluator as evaluator_mod  # noqa: E402
-from test_data import TINY_TASKS, TinyTokenizer, make_artifact, tiny_rows, tok_ids  # noqa: E402
+from test_data import (  # noqa: E402
+    TINY_TASKS,
+    TinyTokenizer,
+    make_artifact,
+    make_rank_sidecar,
+    tiny_rows,
+    tok_ids,
+)
 
 import benchmarks.gptlab as gptlab_glue  # noqa: E402
 
@@ -1229,3 +1237,473 @@ def test_gptlab_packed_vs_native_rows(tmp_path, tok):
     print(f"GPT-Lab packed: core {rp.core:.6f} == native rows; max NLL diff {d:.2e}; "
           f"forwards {rp.counts.forwards}, attn {rp.counts.attention_calls}, "
           f"unique {rp.counts.unique_tokens} < logical {rp.counts.logical_tokens}")
+
+
+# --------------------------------------------------------------------------- #
+# R2 — opt-in stratified selection, estimators and uncertainty (TODO §12)     #
+#                                                                             #
+# Deterministic hand-specified strata fixture over a tiny "full" artifact:   #
+#   mcq     N_t=6: stratum 0 = {mcq/0,mcq/2,mcq/3,mcq/5} (N=4, ranks 1,2,5,6) #
+#                  stratum 1 = {mcq/1,mcq/4}           (N=2, ranks 3,4)       #
+#   schemaq N_t=4: stratum 0 = {schemaq/0,schemaq/2}   (N=2, ranks 1,3)      #
+#                  stratum 1 = {schemaq/1,schemaq/3}   (N=2, ranks 2,4)      #
+#   lmq     N_t=4: stratum 0 = {lmq/0,lmq/1,lmq/2}      (N=3, ranks 1,2,3)    #
+#                  stratum 1 = {lmq/3}                 (N=1, rank 4)        #
+# cap=2 -> mcq stratum1 and lmq stratum1 NOT entered (too-small-cap limitation);#
+# cap=4 -> mcq disproportionate (n_s0=2 of N=4, n_s1=2 of N=2=census),        #
+#          schemaq+lmq census; aggregate variance estimable.                 #
+# cap>=6 -> census everywhere: Var=0 and alpha=0 == stock full CORE.         #
+# --------------------------------------------------------------------------- #
+
+STRAT_RANK_ROWS = [
+    dict(task="mcq", question_id="mcq/0", stratum=0, rank=1),
+    dict(task="mcq", question_id="mcq/2", stratum=0, rank=2),
+    dict(task="mcq", question_id="mcq/1", stratum=1, rank=3),
+    dict(task="mcq", question_id="mcq/4", stratum=1, rank=4),
+    dict(task="mcq", question_id="mcq/3", stratum=0, rank=5),
+    dict(task="mcq", question_id="mcq/5", stratum=0, rank=6),
+    dict(task="schemaq", question_id="schemaq/0", stratum=0, rank=1),
+    dict(task="schemaq", question_id="schemaq/1", stratum=1, rank=2),
+    dict(task="schemaq", question_id="schemaq/2", stratum=0, rank=3),
+    dict(task="schemaq", question_id="schemaq/3", stratum=1, rank=4),
+    dict(task="lmq", question_id="lmq/0", stratum=0, rank=1),
+    dict(task="lmq", question_id="lmq/1", stratum=0, rank=2),
+    dict(task="lmq", question_id="lmq/2", stratum=0, rank=3),
+    dict(task="lmq", question_id="lmq/3", stratum=1, rank=4),
+]
+
+
+def strat_rows():
+    rows = []
+    for i in range(6):
+        rows.append(dict(task="mcq", question_id=f"mcq/{i}", source_index=i, type="mc",
+                         prompt=f"Q{i}? ", choices=[f"Q{i}? aa{i}", f"Q{i}? bb{i}"],
+                         gold=i % 2, full="", demo_ids=[], delimiter=" "))
+    for i in range(4):
+        rows.append(dict(task="schemaq", question_id=f"schemaq/{i}", source_index=i, type="schema",
+                         prompt="", choices=[f"ctx{i} one cont", f"ctx{i} two cont"],
+                         gold=i % 2, full="", demo_ids=[], delimiter=" "))
+    for i in range(4):
+        rows.append(dict(task="lmq", question_id=f"lmq/{i}", source_index=i, type="lm",
+                         prompt=f"ctx{i}", choices=[], gold=-1, full=f"ctx{i} ans",
+                         demo_ids=[], delimiter=" "))
+    return rows
+
+
+STRAT_TASKS = [
+    dict(task="mcq", type="mc", dataset_uri="mcq.jsonl", N_t=6, n_selected=6, random_baseline=0.5),
+    dict(task="schemaq", type="schema", dataset_uri="s.jsonl", N_t=4, n_selected=4, random_baseline=0.5),
+    dict(task="lmq", type="lm", dataset_uri="l.jsonl", N_t=4, n_selected=4, random_baseline=0.0),
+]
+
+
+@pytest.fixture()
+def strat_artifact(tmp_path):
+    art = make_artifact(tmp_path / "art", "full", None, strat_rows(), STRAT_TASKS)
+    man = D.load_manifest(art, "full")
+    make_rank_sidecar(art, "hand", STRAT_RANK_ROWS, manifest=man, seed=11)
+    return art
+
+
+def _hand_stratified(correct, cap, tasks=STRAT_TASKS, rank_rows=STRAT_RANK_ROWS):
+    """Independent test-side recomputation of the R2 stratified report from the
+    actual per-question correctness and the hand-specified sidecar (plain Python
+    arithmetic — NOT via evaluator internals)."""
+    rows = {r["question_id"]: r for r in rank_rows}
+    out = {}
+    for entry in tasks:
+        task = entry["task"]
+        N_t = int(entry["N_t"])
+        b = float(entry["random_baseline"])
+        members: dict[int, list[str]] = {}
+        for q, r in rows.items():
+            if q.startswith(task + "/"):
+                members.setdefault(r["stratum"], []).append(q)
+        lim = min(cap, N_t)
+        sel = {q for q, r in rows.items() if q.startswith(task + "/") and r["rank"] <= lim}
+        strata = {}
+        a_hat = 0.0
+        for h, mem in members.items():
+            N_th = len(mem)
+            s = [q for q in mem if q in sel]
+            ev = [q for q in s if q in correct]
+            n_cor = sum(1 for q in ev if correct[q])
+            a_th = (n_cor / len(ev)) if ev else None
+            strata[h] = dict(N_th=N_th, n_selected=len(s), n_evaluated=len(ev),
+                             n_correct=n_cor, a_th=a_th)
+            if ev:
+                a_hat += (N_th / N_t) * a_th
+        n_sel = sum(s["n_selected"] for s in strata.values())
+        n_ev = sum(s["n_evaluated"] for s in strata.values())
+        n_cor = sum(s["n_correct"] for s in strata.values())
+        raw = (n_cor / n_ev) if n_ev else float("nan")
+        missing = sorted(h for h, s in strata.items() if s["n_selected"] > 0 and s["n_evaluated"] == 0)
+        uncovered = sorted(h for h, s in strata.items() if s["n_selected"] == 0)
+        complete = bool(strata) and not missing and not uncovered
+        coverage = sum(s["N_th"] for h, s in strata.items() if s["n_selected"] > 0) / N_t
+        var = float("nan")
+        if complete and (n_sel - n_ev) == 0:
+            if any(strata[h]["n_evaluated"] != strata[h]["N_th"] and strata[h]["n_evaluated"] == 1
+                   for h in strata):
+                var = float("nan")  # singleton noncensus stratum
+            else:
+                var = 0.0
+                for h, s in strata.items():
+                    n = s["n_evaluated"]
+                    if n == s["N_th"]:
+                        continue  # census: zero
+                    p = s["a_th"]
+                    s2 = n * p * (1.0 - p) / (n - 1)  # binary sample variance
+                    var += (s["N_th"] / N_t) ** 2 * (1.0 - n / s["N_th"]) * s2 / n
+        c_t = ((a_hat - b) / (1.0 - b)) if n_ev else float("nan")
+        out[task] = dict(N_t=N_t, b=b, strata=strata, n_selected=n_sel, n_evaluated=n_ev,
+                         n_correct=n_cor, raw=raw, a_hat=a_hat, c_t=c_t, complete=complete,
+                         missing=missing, uncovered=uncovered, var=var, coverage=coverage)
+    return out
+
+
+def _hand_c_alpha(hand, alpha):
+    ev = [t for t, v in hand.items() if v["n_evaluated"] > 0]
+    w = {t: (1.0 if alpha == 0 else float(hand[t]["N_t"]) ** alpha) for t in ev}
+    s = sum(w.values())
+    w = {t: x / s for t, x in w.items()}
+    c = sum(w[t] * hand[t]["c_t"] for t in ev)
+    var = None
+    if all(hand[t]["var"] == hand[t]["var"] and hand[t]["complete"] for t in ev):
+        var = sum((w[t] / (1.0 - hand[t]["b"])) ** 2 * hand[t]["var"] for t in ev)
+    return c, w, var
+
+
+def test_r2_stratified_selection_cache_reuse_and_row_identity(strat_artifact, tok, tmp_path, model):
+    cache = tmp_path / "cache"
+    # stock full run first (cold) — establishes the prepared cache; stock protocol unchanged
+    r_stock = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                       attention_backend="native", audit=True)
+    assert r_stock.selection == "stock" and r_stock.stratified is None and r_stock.weighted is None
+    assert r_stock.counts.questions_evaluated == 14
+
+    # stratified cap=2: warm cache hit, identical prepared fingerprint (rank-only
+    # change does NOT invalidate prepared rows), zero parquet/tokenize work
+    r2 = evaluate(model, tok, (strat_artifact, "full"), device="cpu", attention_backend="native",
+                  ranks="hand", stratified_cap=2, audit=True)
+    assert r2.selection == "stratified" and r2.stratified is not None
+    assert r2.load["cache_hit"] is True
+    assert r2.load["parquet_rows_read"] == 0 and r2.load["tokenize_calls"] == 0
+    assert r2.load["fingerprint"] == r_stock.load["fingerprint"]
+
+    # nested selection by stable question_id: cap 2 selects ranks <= min(2, N_t)
+    exp_sel = {"mcq": {"mcq/0", "mcq/2"}, "schemaq": {"schemaq/0", "schemaq/1"},
+               "lmq": {"lmq/0", "lmq/1"}}
+    got = {t: {a.question_id for a in r2.audit if a.task == t} for t in exp_sel}
+    assert got == exp_sel
+    assert r2.counts.questions_evaluated == 6
+    assert r2.counts.forwards <= r_stock.counts.forwards  # selection really reduced work
+
+    # rank-only change (cap 4): SAME fingerprint, still a warm hit
+    r4 = evaluate(model, tok, (strat_artifact, "full"), device="cpu", attention_backend="native",
+                  ranks="hand", stratified_cap=4, audit=True)
+    assert r4.load["cache_hit"] is True and r4.load["fingerprint"] == r_stock.load["fingerprint"]
+    assert r4.load["parquet_rows_read"] == 0 and r4.load["tokenize_calls"] == 0
+    assert r4.counts.questions_evaluated == 12
+
+    # row/option/score identity preserved: audit rows equal the prepared rows exactly
+    ds = load_prepared(strat_artifact, "full", tokenizer=tok, cache_dir=cache)
+    rows_by_q: dict[str, list] = {}
+    for i in range(ds.n_rows):
+        r = ds.row(i)
+        rows_by_q.setdefault(r.question_id, []).append(r)
+    for a in r2.audit:
+        rws = rows_by_q[a.question_id]
+        assert sorted(tuple(t) for t in a.token_ids) == sorted(tuple(r.token_ids) for r in rws)
+        assert [tuple(s) for s in a.score_spans] == [(r.score_start, r.score_end) for r in rws]
+        assert a.gold == rws[0].gold and a.task == rws[0].task and a.n_options == len(rws)
+
+    # protocol metadata tracked: sidecar name, fingerprint, cap, seed, counts
+    sr = r2.stratified
+    assert sr.protocol == "stratified" and sr.ranks_name == "hand" and sr.seed == 11 and sr.cap == 2
+    assert sr.rank_content_sha256 == D.rank_content_hash(STRAT_RANK_ROWS)
+    assert sr.rank_content_sha256.startswith("sha256:")
+    assert sr.dataset_fingerprint == D.load_manifest(strat_artifact, "full")["fingerprint"]
+    assert sr.n_selected == 6 and sr.n_population == 14  # actual sample / population counts
+    assert "ranks/hand.json" in sr.ranks_path
+    print(f"R2 selection: cap2 -> {r2.counts.questions_evaluated} questions, warm cache hit "
+          f"(fp {r2.load['fingerprint'][:12]}...), cap4 -> {r4.counts.questions_evaluated}, "
+          f"forwards {r2.counts.forwards} <= stock {r_stock.counts.forwards}; rows identical")
+
+
+def test_r2_hand_computed_strata_estimates(strat_artifact, tok, model):
+    r_full = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                      attention_backend="native", audit=True)
+    correct = {a.question_id: a.correct for a in r_full.audit}
+    assert len(correct) == 14
+
+    for cap in (2, 4):
+        res = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                       attention_backend="native", ranks="hand", stratified_cap=cap, audit=True)
+        hand = _hand_stratified(correct, cap)
+        sr = res.stratified
+        assert sr is not None and sr.cap == cap and sr.alpha == 0.0
+        for task, exp in hand.items():
+            tr = sr.per_task[task]
+            assert tr.N_t == exp["N_t"] and tr.b_t == exp["b"]
+            assert (tr.n_selected, tr.n_evaluated, tr.n_correct) == \
+                   (exp["n_selected"], exp["n_evaluated"], exp["n_correct"])
+            assert tr.raw_a_t == pytest.approx(exp["raw"])
+            assert tr.a_hat_t == pytest.approx(exp["a_hat"])       # sum_h (N_th/N_t) a_hat_th
+            assert tr.c_t == pytest.approx(exp["c_t"])             # (a_hat_t - b_t)/(1-b_t)
+            assert tr.complete == exp["complete"]
+            assert tr.missing_strata == exp["missing"] and tr.uncovered_strata == exp["uncovered"]
+            assert tr.coverage == pytest.approx(exp["coverage"])
+            got_strata = {s.stratum: s for s in tr.strata}
+            for h, es in exp["strata"].items():
+                gs = got_strata[h]
+                assert (gs.N_th, gs.n_selected, gs.n_evaluated, gs.n_correct) == \
+                       (es["N_th"], es["n_selected"], es["n_evaluated"], es["n_correct"])
+                if es["a_th"] is None:
+                    assert math.isnan(gs.a_hat_th)
+                else:
+                    assert gs.a_hat_th == pytest.approx(es["a_th"])
+            if math.isnan(exp["var"]):
+                assert math.isnan(tr.var_a)
+            else:
+                assert tr.var_a == pytest.approx(exp["var"])
+        c0, w0, var0 = _hand_c_alpha(hand, 0.0)
+        assert sr.c_alpha == pytest.approx(c0)          # equal-task default over stratified c_t
+        assert sr.weights == pytest.approx(w0)
+        if var0 is not None:
+            assert sr.estimable and sr.var == pytest.approx(var0)
+            assert sr.se == pytest.approx(math.sqrt(var0))
+            z = 1.959963984540054
+            assert sr.interval95 == pytest.approx((c0 - z * math.sqrt(var0), c0 + z * math.sqrt(var0)))
+        else:
+            assert not sr.estimable and math.isnan(sr.var) and math.isnan(sr.se)
+            assert sr.interval95 is None
+
+    # cap=2: too-small cap for full stratum coverage is EXPOSED, not hidden
+    res2 = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                    attention_backend="native", ranks="hand", stratified_cap=2)
+    sr2 = res2.stratified
+    assert sr2.per_task["mcq"].uncovered_strata == [1] and not sr2.per_task["mcq"].complete
+    assert sr2.per_task["lmq"].uncovered_strata == [1] and not sr2.per_task["lmq"].complete
+    assert math.isnan(sr2.per_task["mcq"].var_a) and math.isnan(sr2.per_task["lmq"].var_a)
+    # schemaq at cap=2: both strata covered by exactly ONE question (singleton, noncensus)
+    sch = sr2.per_task["schemaq"]
+    assert sch.complete and sch.n_selected == 2
+    assert math.isnan(sch.var_a) and "singleton" in sch.var_reason
+    # partial mcq estimate uses ONLY the covered stratum (no silent fill from stratum 1)
+    hand2 = _hand_stratified(correct, 2)
+    mcq = sr2.per_task["mcq"]
+    s0 = {s.stratum: s for s in mcq.strata}[0]
+    assert mcq.a_hat_t == pytest.approx((s0.N_th / mcq.N_t) * s0.a_hat_th)
+    assert mcq.a_hat_t == pytest.approx(hand2["mcq"]["a_hat"])
+    assert any("INCOMPLETE" in w for w in sr2.warnings)
+    assert not sr2.estimable and sr2.interval95 is None  # no falsely-unbiased interval
+
+    # cap=4: mcq allocation is DISPROPORTIONATE (n_s0=2 of N=4, n_s1=2 of N=2) and the
+    # stratified estimator corrects it: a_hat = (4/6) a_s0 + (2/6) a_s1 != raw mean
+    res4 = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                    attention_backend="native", ranks="hand", stratified_cap=4)
+    hand4 = _hand_stratified(correct, 4)
+    mcq4 = res4.stratified.per_task["mcq"]
+    st = {s.stratum: s for s in mcq4.strata}
+    assert (st[0].N_th, st[0].n_selected) == (4, 2) and (st[1].N_th, st[1].n_selected) == (2, 2)
+    assert mcq4.a_hat_t == pytest.approx((4 / 6) * st[0].a_hat_th + (2 / 6) * st[1].a_hat_th)
+    assert mcq4.a_hat_t == pytest.approx(hand4["mcq"]["a_hat"])
+    assert mcq4.raw_a_t == pytest.approx(hand4["mcq"]["raw"])
+    print(f"R2 hand-computed: cap2 a_hat mcq={sr2.per_task['mcq'].a_hat_t:.4f} (partial, exposed), "
+          f"cap4 a_hat={mcq4.a_hat_t:.4f} vs raw={mcq4.raw_a_t:.4f} (disproportionate corrected), "
+          f"var_a cap4={mcq4.var_a:.6f}, aggregate estimable={res4.stratified.estimable}")
+
+
+def test_r2_variance_se_interval_and_census_full_equivalence(strat_artifact, tok, model):
+    r_full = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                      attention_backend="native", audit=True)
+    correct = {a.question_id: a.correct for a in r_full.audit}
+
+    # cap=4: finite-population variance aggregate is estimable; SE + labeled interval
+    res4 = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                    attention_backend="native", ranks="hand", stratified_cap=4)
+    hand4 = _hand_stratified(correct, 4)
+    c0, w0, var0 = _hand_c_alpha(hand4, 0.0)
+    sr4 = res4.stratified
+    assert var0 is not None and var0 >= 0
+    assert sr4.estimable and sr4.var == pytest.approx(var0)
+    assert sr4.se == pytest.approx(math.sqrt(var0))
+    z = 1.959963984540054
+    assert sr4.interval95 == pytest.approx((sr4.c_alpha - z * sr4.se, sr4.c_alpha + z * sr4.se))
+    assert any("APPROXIMATE" in w and "estimation" in w for w in sr4.warnings)
+    # per-task: census strata contribute exactly zero (schemaq, lmq at cap=4 are census)
+    assert res4.stratified.per_task["schemaq"].var_a == 0.0
+    assert res4.stratified.per_task["lmq"].var_a == 0.0
+    # mcq stratum 1 is census (n=2=N) -> zero; stratum 0 noncensus n=2 -> the only term
+    mcq4 = res4.stratified.per_task["mcq"]
+    st = {s.stratum: s for s in mcq4.strata}
+    p0 = st[0].a_hat_th
+    s2 = 2 * p0 * (1 - p0) / (2 - 1)
+    exp_var = (4 / 6) ** 2 * (1 - 2 / 4) * s2 / 2 + (2 / 6) ** 2 * 0.0
+    assert mcq4.var_a == pytest.approx(exp_var)
+
+    # cap >= N_t: census everywhere -> Var == 0, SE == 0, degenerate interval, and
+    # full-population alpha=0 == stock full CORE for the same inputs/demos
+    res99 = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                     attention_backend="native", ranks="hand", stratified_cap=99, audit=True)
+    sr99 = res99.stratified
+    for task, tr in sr99.per_task.items():
+        assert tr.complete and tr.var_a == 0.0 and tr.coverage == 1.0
+        assert tr.a_hat_t == pytest.approx(tr.raw_a_t)  # census: stratified == raw exactly
+    assert sr99.estimable and sr99.var == 0.0 and sr99.se == 0.0
+    assert sr99.interval95 == (sr99.c_alpha, sr99.c_alpha)
+    assert sr99.n_selected == sr99.n_population == 14
+    # full-population equivalence vs stock: identical questions/winners AND execution
+    a_stock = {a.question_id: a for a in r_full.audit}
+    a_strat = {a.question_id: a for a in res99.audit}
+    assert set(a_stock) == set(a_strat)
+    for q in a_stock:
+        assert a_stock[q].winner == a_strat[q].winner and a_stock[q].correct == a_strat[q].correct
+        assert a_stock[q].token_ids == a_strat[q].token_ids
+        assert a_stock[q].score_spans == a_strat[q].score_spans
+    assert res99.counts.forwards == r_full.counts.forwards  # no extra forward for selection/agg
+    assert res99.counts.rows == r_full.counts.rows
+    assert res99.core == r_full.core
+    assert sr99.c_alpha == pytest.approx(r_full.core)          # alpha=0 full pop == stock CORE
+    assert sr99.c_at_alpha(0.0) == pytest.approx(r_full.core)   # recompute without inference
+    print(f"R2 variance: cap4 var={sr4.var:.6f} se={sr4.se:.6f} interval={sr4.interval95}; "
+          f"census cap99 var=0, C_0={sr99.c_alpha:.6f} == stock core {r_full.core:.6f}")
+
+
+def test_r2_skipped_question_breaks_variance(tmp_path, tok, model):
+    """A selected but unscorable (cropped) question is reported as a skip and
+    makes the fixed-n variance NOT estimable — no invalid uncertainty estimate."""
+    rows = [
+        dict(task="mcrop", question_id="mcrop/0", source_index=0, type="mc",
+             prompt="same", choices=["same x", "same x"], gold=0, full="",
+             demo_ids=[], delimiter=" "),
+        dict(task="mcrop", question_id="mcrop/1", source_index=1, type="mc",
+             prompt="Q? ", choices=["Q? a", "Q? b"], gold=0, full="",
+             demo_ids=[], delimiter=" "),
+    ]
+    tasks = [dict(task="mcrop", type="mc", dataset_uri="r.jsonl", N_t=2, n_selected=2,
+                  random_baseline=0.5)]
+    art = make_artifact(tmp_path / "art", "full", None, rows, tasks)
+    man = D.load_manifest(art, "full")
+    make_rank_sidecar(art, "hand", [
+        dict(task="mcrop", question_id="mcrop/0", stratum=0, rank=1),
+        dict(task="mcrop", question_id="mcrop/1", stratum=0, rank=2),
+    ], manifest=man)
+    res = evaluate(model, tok, (art, "full"), device="cpu", attention_backend="native",
+                   ranks="hand", stratified_cap=2, audit=True)
+    assert {s["question_id"] for s in res.skipped} == {"mcrop/0"}  # explicit skip reporting
+    tr = res.stratified.per_task["mcrop"]
+    assert tr.n_selected == 2 and tr.n_evaluated == 1 and tr.n_skipped == 1
+    assert tr.complete  # the stratum IS covered; the skip is exposed via var_reason
+    assert math.isnan(tr.var_a) and "skipped" in tr.var_reason
+    assert not res.stratified.estimable and math.isnan(res.stratified.se)
+    assert res.stratified.interval95 is None
+    correct = {a.question_id: a.correct for a in res.audit}
+    exp_a = 1.0 if correct["mcrop/1"] else 0.0
+    assert tr.a_hat_t == pytest.approx(exp_a) and tr.raw_a_t == pytest.approx(exp_a)
+    print(f"R2 skip: mcrop n_selected=2 n_evaluated=1 n_skipped=1, var not estimable "
+          f"(reason={tr.var_reason!r}), a_hat={tr.a_hat_t:.1f}")
+
+
+def test_r2_alpha_weights_0_1_intermediate_and_no_extra_forward(strat_artifact, tok, model):
+    r_full = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                      attention_backend="native", audit=True)
+    N = {t: ta.N_t for t, ta in r_full.per_task.items()}
+    c = {t: ta.c_t for t, ta in r_full.per_task.items()}
+    assert N == {"mcq": 6, "schemaq": 4, "lmq": 4}
+
+    def hand(alpha):
+        w = {t: (1.0 if alpha == 0 else float(N[t]) ** alpha) for t in N}
+        s = sum(w.values())
+        return sum(w[t] / s * c[t] for t in N), {t: w[t] / s for t in w}
+
+    # alpha=0 == stock equal-task CORE; alpha=1 == population weights N_t/sum N_t;
+    # intermediate alpha recomputable from the same results WITHOUT inference
+    for alpha in (0.0, 0.25, 0.5, 1.0):
+        exp_c, exp_w = hand(alpha)
+        assert r_full.core_at_alpha(alpha) == pytest.approx(exp_c)
+        assert sum(exp_w.values()) == pytest.approx(1.0)
+    assert r_full.core_at_alpha(0.0) == pytest.approx(r_full.core)
+    _c1, w1 = hand(1.0)
+    assert w1 == pytest.approx({"mcq": 6 / 14, "schemaq": 4 / 14, "lmq": 4 / 14})
+
+    # opt-in alpha on evaluate: separately labeled weighted metric, stock core unchanged,
+    # and aggregation added NO extra forward
+    ra = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                  attention_backend="native", alpha=1.0)
+    assert ra.weighted is not None and ra.weighted["alpha"] == 1.0
+    assert ra.weighted["C_alpha"] == pytest.approx(hand(1.0)[0])
+    assert ra.weighted["weights"] == pytest.approx(w1)
+    assert "alpha=1.0" in ra.weighted["label"] and "separately" in ra.weighted["label"]
+    assert ra.core == r_full.core
+    assert ra.counts.forwards == r_full.counts.forwards and ra.counts.rows == r_full.counts.rows
+    f = ra.counts.forwards
+    assert ra.core_at_alpha(0.5) == pytest.approx(hand(0.5)[0])  # recompute, no inference
+    assert ra.counts.forwards == f
+
+    # weights use manifest N_t over the EVALUATED task set — never sample counts:
+    # a cap=2 run evaluates only 6 questions but the alpha=1 weights are still N_t-based
+    r2 = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                  attention_backend="native", ranks="hand", stratified_cap=2, alpha=1.0)
+    assert r2.counts.questions_evaluated == 6
+    assert r2.weighted["weights"] == pytest.approx(w1)
+    assert r2.stratified.c_at_alpha(1.0) == pytest.approx(
+        sum(w1[t] * r2.stratified.per_task[t].c_t for t in w1))
+    print(f"R2 alpha: C_0={r_full.core_at_alpha(0.0):.6f} == core; C_0.5={hand(0.5)[0]:.6f}; "
+          f"C_1={hand(1.0)[0]:.6f} weights={ {t: round(w, 4) for t, w in w1.items()} }; "
+          f"forwards alpha-run {ra.counts.forwards} == stock {r_full.counts.forwards}")
+
+
+def test_r2_distributed_combine_stratified(strat_artifact, tok, model):
+    W = 2
+    ranks_res = [
+        evaluate(model, tok, (strat_artifact, "full"), device="cpu", attention_backend="native",
+                 ranks="hand", stratified_cap=4, rank_id=r, world_size=W)
+        for r in range(W)
+    ]
+    comb = combine_results(ranks_res)
+    single = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                      attention_backend="native", ranks="hand", stratified_cap=4)
+    assert comb.selection == "stratified" and comb.stratified is not None
+    assert comb.core == single.core
+    # merged per-stratum counts sum to the single-rank totals; estimators recomputed
+    for task, tr in comb.stratified.per_task.items():
+        sr = single.stratified.per_task[task]
+        assert (tr.n_selected, tr.n_evaluated, tr.n_correct) == \
+               (sr.n_selected, sr.n_evaluated, sr.n_correct)
+        assert tr.a_hat_t == pytest.approx(sr.a_hat_t)
+        assert tr.c_t == pytest.approx(sr.c_t)
+        assert tr.var_a == pytest.approx(sr.var_a)
+    assert comb.stratified.c_alpha == pytest.approx(single.stratified.c_alpha)
+    assert comb.stratified.var == pytest.approx(single.stratified.var)
+    assert comb.stratified.estimable == single.stratified.estimable
+    assert comb.stratified.rank_content_sha256 == single.stratified.rank_content_sha256
+    assert comb.stratified.n_selected == single.stratified.n_selected == 12
+    print(f"R2 distributed: W=2 combined c_alpha={comb.stratified.c_alpha:.6f} == single-rank "
+          f"{single.stratified.c_alpha:.6f}, var={comb.stratified.var:.6f}, "
+          f"n_selected={comb.stratified.n_selected}")
+
+
+def test_r2_validation_errors(strat_artifact, tok, model, tmp_path):
+    with pytest.raises(EvaluatorError, match="stratified_cap"):
+        evaluate(model, tok, (strat_artifact, "full"), device="cpu", ranks="hand")
+    with pytest.raises(EvaluatorError, match="stratified_cap"):
+        evaluate(model, tok, (strat_artifact, "full"), device="cpu", ranks="hand", stratified_cap=0)
+    with pytest.raises(EvaluatorError, match="alpha"):
+        evaluate(model, tok, (strat_artifact, "full"), device="cpu", alpha=-0.5)
+    # stratified selection requires the FULL population (cap=None, config full)
+    art16 = make_artifact(tmp_path / "a16", "cap16", 16, strat_rows(), STRAT_TASKS)
+    with pytest.raises(EvaluatorError, match="FULL population"):
+        evaluate(model, tok, (art16, "cap16"), device="cpu", cap=16, ranks="hand", stratified_cap=2)
+    # unknown sidecar name
+    with pytest.raises(Exception):
+        evaluate(model, tok, (strat_artifact, "full"), device="cpu", ranks="nope", stratified_cap=2)
+    # sidecar whose IDs do not cover the full prepared population -> strict coverage error
+    bad = [dict(r) for r in STRAT_RANK_ROWS]
+    for r in bad:
+        if r["question_id"] == "lmq/3":
+            r["question_id"] = "lmq/9"
+    make_rank_sidecar(strat_artifact, "badcov", bad, manifest=D.load_manifest(strat_artifact, "full"))
+    with pytest.raises(EvaluatorError, match="ID coverage"):
+        evaluate(model, tok, (strat_artifact, "full"), device="cpu", ranks="badcov", stratified_cap=4)

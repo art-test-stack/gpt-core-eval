@@ -921,10 +921,10 @@ def test_strict_combine_reconciles_skips_and_empty_ranks(tmp_path, model, tok):
     art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
     ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache",
                        max_context=8)
-    single = evaluate(model, tok, ds, device="cpu", audit=True)
+    single = evaluate(model, tok, ds, device="cpu", max_context=8, audit=True)
     assert "shard_questions" not in single.load and "prepared_sha256" not in single.load
     assert combine_results([single]).core == single.core
-    ranks = [evaluate(model, tok, ds, device="cpu", rank_id=r, world_size=3, audit=True)
+    ranks = [evaluate(model, tok, ds, device="cpu", max_context=8, rank_id=r, world_size=3, audit=True)
              for r in range(3)]
     combined = combine_results(ranks)
     assert combined.counts.questions_evaluated == len(combined.audit) == 1

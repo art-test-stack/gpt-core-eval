@@ -480,6 +480,69 @@ def _validate_layer_config(scale, softcap, window, D: int) -> tuple[Optional[flo
     return scale, softcap
 
 
+def _require_sm90_cuda(q: torch.Tensor) -> None:
+    """Device gate shared by the K1 mask-only and K2b sparse FA4 arms."""
+    if q.device.type != "cuda":
+        raise RuntimeError(
+            f"FA4 path requires a CUDA device (SM90/Hopper target per K0-FA4); got {q.device}. "
+            "No CUDA execution is performed on CPU-only machines — the predicate "
+            "parity is covered by expand_visibility() vs the L1 oracle."
+        )
+    cc = torch.cuda.get_device_capability(q.device)
+    if cc[0] != 9:
+        raise RuntimeError(
+            f"FA4 arms target SM90 (Hopper) per the pinned K0-FA4 evidence; got compute capability "
+            f"{cc[0]}.{cc[1]}. Nothing Blackwell-specific (SM100+) is used or claimed."
+        )
+
+
+def _fa4_invoke(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    scale,
+    softcap,
+    mask_mod,
+    aux_tensors,
+    aux_scalars,
+    block_sparse_tensors=None,
+) -> torch.Tensor:
+    """Shared invocation of the pinned ``flash_attn_func`` (K1 mask-only + K2b sparse).
+
+    Both FA4 arms call this with the original contiguous unique ``(T, H, D)``
+    Q/K/V as ``unsqueeze(0)`` views (batch size 1, no copy/expansion/pages),
+    ``causal=False`` (a ``mask_mod`` forces causal/local off per
+    ``interface.py::_resolve_causal_local_window`` — the mod encodes logical
+    causality/window), ``pack_gqa=None`` (native GQA), native ``softmax_scale``/
+    ``softcap`` (softcap as a tanh score_mod pre-mask, same order as the L1
+    oracle).  ``block_sparse_tensors`` is forwarded only when given: the K1
+    mask-only arm passes ``None`` (masked tiles still execute); the K2b sparse
+    arm passes the K2a :class:`BlockSparseTensorsTorchView`, and on SM90 the
+    kernel then runs full-list blocks with ``mask_mod=None`` and mask-list
+    blocks with the element ``mask_mod``
+    (``block_sparse_utils.py::consume_block_sparse_loads`` at the Dao-AILab pin),
+    skipping fully masked tiles entirely.
+    """
+    _require_sm90_cuda(q)
+    flash_attn_func = _load_fa4_flash_attn_func()
+    kwargs = dict(
+        softmax_scale=scale,
+        softcap=softcap,
+        causal=False,
+        pack_gqa=None,
+        mask_mod=mask_mod,
+        aux_tensors=list(aux_tensors),
+        aux_scalars=tuple(aux_scalars),
+    )
+    if block_sparse_tensors is not None:
+        kwargs["block_sparse_tensors"] = block_sparse_tensors
+    # (1, T, H, D) views of the original contiguous unique Q/K/V — no copy.
+    result = flash_attn_func(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), **kwargs)
+    out = result[0] if isinstance(result, (tuple, list)) else result
+    return out.squeeze(0)
+
+
 def shared_prefix_attn_fa4(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -532,39 +595,25 @@ def shared_prefix_attn_fa4(
         if metadata.seg_id.device != q.device:
             raise ValueError(f"metadata device {metadata.seg_id.device} != q device {q.device}")
 
-    if q.device.type != "cuda":
-        raise RuntimeError(
-            f"K1 FA4 path requires a CUDA device (SM90/Hopper target per K0-FA4); got {q.device}. "
-            "No CUDA execution is performed by this task on CPU-only machines — the predicate "
-            "parity is covered by expand_visibility() vs the L1 oracle."
-        )
-    cc = torch.cuda.get_device_capability(q.device)
-    if cc[0] != 9:
-        raise RuntimeError(
-            f"K1 targets SM90 (Hopper) per the pinned K0-FA4 evidence; got compute capability "
-            f"{cc[0]}.{cc[1]}. Nothing Blackwell-specific (SM100+) is used or claimed."
-        )
-
     md = build_metadata(seg, pos, device=q.device) if metadata is None else metadata
     w = window_scalar(window)
 
-    flash_attn_func = _load_fa4_flash_attn_func()
-    # (1, T, H, D) views of the original contiguous unique Q/K/V — no copy.
-    # causal=False and no window_size: mask_mod forces causal/local off
+    # Mask-only arm (K1 hypothesis, preserved separately): block_sparse_tensors
+    # is NOT passed, so masked tiles still execute.  The K2b sparse arm
+    # (sparse_attn.shared_prefix_attn_fa4_sparse) shares this exact invocation
+    # path via _fa4_invoke and adds block_sparse_tensors.  causal=False and no
+    # window_size: mask_mod forces causal/local off
     # (interface._resolve_causal_local_window); the mod encodes both.
     # pack_gqa=None → native GQA (qhead_per_kvhead > 1).  softcap is applied by
     # FA4 as tanh score_mod pre-mask, same order as the oracle.
-    result = flash_attn_func(
-        q.unsqueeze(0),
-        k.unsqueeze(0),
-        v.unsqueeze(0),
-        softmax_scale=scale,
+    return _fa4_invoke(
+        q,
+        k,
+        v,
+        scale=scale,
         softcap=softcap,
-        causal=False,
-        pack_gqa=None,
         mask_mod=branch_mask_mod,
         aux_tensors=md.aux_tensors(),
         aux_scalars=(w,),
+        block_sparse_tensors=None,
     )
-    out = result[0] if isinstance(result, (tuple, list)) else result
-    return out.squeeze(0)

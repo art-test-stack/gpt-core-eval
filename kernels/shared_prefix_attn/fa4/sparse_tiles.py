@@ -548,8 +548,9 @@ class SparseMetadataCache:
 
     @staticmethod
     def _key(segments, positions, tile_m, tile_n, window) -> tuple:
-        seg = torch.as_tensor(segments).to(torch.int32).cpu().reshape(-1).numpy().tobytes()
-        pos = torch.as_tensor(positions).to(torch.int32).cpu().reshape(-1).numpy().tobytes()
+        # pure-torch value key (no numpy dependency)
+        seg = tuple(torch.as_tensor(segments).to(torch.int32).cpu().reshape(-1).tolist())
+        pos = tuple(torch.as_tensor(positions).to(torch.int32).cpu().reshape(-1).tolist())
         return (seg, pos, tile_m, tile_n, window)
 
     def get(

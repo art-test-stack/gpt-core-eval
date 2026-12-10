@@ -499,3 +499,71 @@ def test_cli_generate_validate_select(dataset_dir, emb_npz, tmp_path, capsys):
     pq.write_table(pa.Table.from_pylist(rows, schema=R.rank_arrow_schema()), bad)
     rc = R.main(["validate", "--dataset", str(dataset_dir), "--ranks", str(bad)])
     assert rc == 1 and "VALIDATE: FAILED" in capsys.readouterr().out
+
+
+def test_rank_text_from_raw_r3_inputs_preserves_scored_artifact(tmp_path, monkeypatch):
+    from dataset import build as B
+    from benchmarks.run import write_r3_bundle
+    bundle = B.load_bundle(write_r3_bundle(tmp_path / "bundle", 32))
+    root = tmp_path / "artifact"
+    try:
+        manifest = B.build_config(bundle, root, "full", None)
+        _, scored = R.load_population(root, columns=("task", "question_id", "prompt"))
+        assert any("\n\n" in text for entries in scored.values() for _, text in entries)
+        scans = []
+        verify = R.verify_dataset_files
+        def record_scan(*args):
+            scans.append(1)
+            return verify(*args)
+        monkeypatch.setattr(R, "verify_dataset_files", record_scan)
+        _, population = R.load_population(root)
+        assert len(scans) == 1
+        text = {qid: value for entries in population.values() for qid, value in entries}
+        for task in bundle.tasks:
+            for index, item in B.load_task_items(bundle.root, task["dataset_uri"]):
+                qid = B.question_id(task["label"], index)
+                expected = (item["query"] if task["task_type"] == "multiple_choice" else
+                            item["context"] if task["task_type"] == "language_modeling" else
+                            "\n".join(sorted(item["context_options"])))
+                assert text[qid] == expected
+        assert text == R.load_rank_text(root, manifest)
+        captured = []
+        def encode(texts, model, revision, batch_size):
+            captured.extend(texts)
+            return np.ones((len(texts), 2))
+        monkeypatch.setattr(R, "embed_with_model", encode)
+        scans.clear()
+        meta = R.generate_ranks(root, embeddings="model:local@" + "a" * 40, name="clean-text")
+        assert len(scans) == 1
+        assert meta["embedding"]["rank_text_sha256"] == manifest["rank_text"]["sha256"]
+        assert len(captured) == len(text)
+        assert sorted(captured) == sorted(text.values())
+        before = {entry["path"]: _sha256(root / entry["path"]) for entry in manifest["files"]}
+        assert before == {entry["path"]: entry["sha256"] for entry in manifest["files"]}
+        sidecar = root / manifest["rank_text"]["path"]
+        sidecar.write_text("{}")
+        with pytest.raises(ValueError, match="digest"):
+            R.load_rank_text(root, manifest)
+        manifest["rank_text"]["sha256"] = _sha256(sidecar)
+        with pytest.raises(ValueError, match="IDs"):
+            R.load_rank_text(root, manifest)
+    finally:
+        bundle.close()
+
+
+def test_embedding_provenance_requires_pin_and_hashes_matrix(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit) as missing:
+        R.main(["generate", "--dataset", str(tmp_path)])
+    assert missing.value.code == 2
+    path = write_npz(tmp_path / "embedding.npz", ["t/0"], np.array([[1., 0.]]))
+    _, config = R.resolve_embeddings(f"matrix:{path}", ["t/0"], [])
+    assert config["sha256"] == _sha256(path)
+    calls = []
+    monkeypatch.setattr(R, "embed_with_model", lambda *args: calls.append(args) or np.array([[1., 0.]]))
+    for suffix in ("", "@main"):
+        with pytest.raises(ValueError, match="40-hex"):
+            R.resolve_embeddings("model:encoder" + suffix, ["t/0"], ["question"])
+    assert not calls
+    revision = "a" * 40
+    _, config = R.resolve_embeddings("model:encoder@" + revision, ["t/0"], ["question"])
+    assert config["revision"] == revision

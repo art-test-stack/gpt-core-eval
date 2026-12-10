@@ -543,6 +543,21 @@ def build_config(bundle, out_dir, config, cap, shard_rows=DEFAULT_SHARD_ROWS):
         "redistribution_status": ("staged locally only; task-level redistribution rights of the "
                                   "CORE sources not verified; do NOT publish"),
     }
+    if config == "full":
+        rank_text = {}
+        for task in bundle.tasks:
+            for source_index, item in load_task_items(bundle.root, task["dataset_uri"]):
+                if task["task_type"] == "multiple_choice":
+                    text = item["query"]
+                elif task["task_type"] == "language_modeling":
+                    text = item["context"]
+                else:
+                    text = "\n".join(sorted(item["context_options"]))
+                rank_text[question_id(task["label"], source_index)] = text
+        rank_path = out_dir / "rank_text" / "full.json"
+        rank_path.parent.mkdir(parents=True, exist_ok=True)
+        rank_path.write_text(json.dumps(rank_text, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+        manifest["rank_text"] = {"path": "rank_text/full.json", "sha256": sha256_file(rank_path)}
     manifests_dir = out_dir / "manifests"
     manifests_dir.mkdir(parents=True, exist_ok=True)
     mpath = manifests_dir / f"{config}.json"

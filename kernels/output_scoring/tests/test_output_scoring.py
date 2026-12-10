@@ -32,6 +32,7 @@ hardware-toolchain reason; a skip is NOT a pass.
 
 from __future__ import annotations
 
+import importlib.util
 import shutil
 import sys
 from pathlib import Path
@@ -54,24 +55,26 @@ from core_eval.scoring import (  # noqa: E402
     score_questions,
     token_nll,
 )
-from kernels.output_scoring.cuda import output_scoring as os_cuda  # noqa: E402
-from kernels.output_scoring.cuda import (  # noqa: E402
-    CandidateBatchPlan,
-    CandidateBoundsError,
-    OutputScoringError,
-    UnsupportedBackendError,
-    build_candidate_pairs,
-    candidate_scores,
-    check_pair_bounds,
-    cuda_available,
-    exact_lm_argmax,
-    exact_state_lse,
-    exact_token_nll,
-    kernel_stats,
-    plan_candidate_scores,
-    plan_exact_token_nll,
-    reset_kernel_stats,
-)
+_binding_path = REPO_ROOT / "kernels/output_scoring/cuda/output_scoring.py"
+_spec = importlib.util.spec_from_file_location("core_eval_scoring_test_binding", _binding_path)
+os_cuda = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = os_cuda
+_spec.loader.exec_module(os_cuda)
+CandidateBatchPlan = os_cuda.CandidateBatchPlan
+CandidateBoundsError = os_cuda.CandidateBoundsError
+OutputScoringError = os_cuda.OutputScoringError
+UnsupportedBackendError = os_cuda.UnsupportedBackendError
+build_candidate_pairs = os_cuda.build_candidate_pairs
+candidate_scores = os_cuda.candidate_scores
+check_pair_bounds = os_cuda.check_pair_bounds
+cuda_available = os_cuda.cuda_available
+exact_lm_argmax = os_cuda.exact_lm_argmax
+exact_state_lse = os_cuda.exact_state_lse
+exact_token_nll = os_cuda.exact_token_nll
+kernel_stats = os_cuda.kernel_stats
+plan_candidate_scores = os_cuda.plan_candidate_scores
+plan_exact_token_nll = os_cuda.plan_exact_token_nll
+reset_kernel_stats = os_cuda.reset_kernel_stats
 
 CUDA_PRESENT = cuda_available()
 requires_cuda = pytest.mark.skipif(
@@ -81,13 +84,9 @@ requires_cuda = pytest.mark.skipif(
 )
 
 
-def load_ext_or_skip():
-    """Load the CUDA extension for the prepared GPU tests; skip cleanly when
-    no local nvcc exists to build the .cu (build-only would still need nvcc)."""
-    try:
-        return os_cuda._get_extension()
-    except RuntimeError as exc:
-        pytest.skip(f"CUDA extension not loadable on this host (no nvcc / no prebuilt .so): {exc}")
+def load_ext():
+    """Load the extension on CUDA hosts and propagate build failures."""
+    return os_cuda._get_extension()
 
 
 # ---------------------------------------------------------------------------
@@ -365,9 +364,9 @@ def test_pair_mapping_ties_and_variable_counts():
 
 @requires_cuda
 def test_gpu_parity_vs_s1_candidate_columns_fp32():
-    ext = load_ext_or_skip()
+    ext = load_ext()
     reset_kernel_stats()
-    g = torch.Generator().manual_seed(0)
+    g = torch.Generator(device="cuda").manual_seed(0)
     U, d, V_pad, valid = 5, 64, 12, 9
     hidden = torch.randn(U, d, generator=g, device="cuda")
     w, b = make_weight(vocab_pad=V_pad, d=d, valid=valid, seed=1)
@@ -392,9 +391,9 @@ def test_gpu_parity_vs_s1_candidate_columns_fp32():
 
 @requires_cuda
 def test_gpu_padded_vocab_rows_never_projected():
-    ext = load_ext_or_skip()
+    ext = load_ext()
     U, d, V_pad, valid = 3, 32, 10, 6
-    g = torch.Generator().manual_seed(2)
+    g = torch.Generator(device="cuda").manual_seed(2)
     hidden = torch.randn(U, d, generator=g, device="cuda")
     w, b = make_weight(vocab_pad=V_pad, d=d, valid=valid, seed=5)  # pad rows are NaN
     w, b = w.cuda(), b.cuda()
@@ -406,9 +405,9 @@ def test_gpu_padded_vocab_rows_never_projected():
 
 @requires_cuda
 def test_gpu_bounds_error_flag_single_sync():
-    ext = load_ext_or_skip()
+    ext = load_ext()
     U, d, V_pad, valid = 2, 16, 8, 5
-    hidden = torch.randn(U, d, device="cuda")
+    hidden = torch.randn(U, d, device="cuda", generator=torch.Generator(device="cuda").manual_seed(0))
     w, b = make_weight(vocab_pad=V_pad, d=d, valid=valid, seed=6)
     w = w.cuda()
     states = torch.tensor([0, 1], device="cuda")
@@ -423,9 +422,9 @@ def test_gpu_bounds_error_flag_single_sync():
 
 @requires_cuda
 def test_gpu_exact_ties_and_variable_choice_counts():
-    ext = load_ext_or_skip()
+    ext = load_ext()
     d, V_pad, valid = 32, 8, 8
-    g = torch.Generator().manual_seed(3)
+    g = torch.Generator(device="cuda").manual_seed(3)
     w = torch.randn(V_pad, d, generator=g, device="cuda")
     w[6] = w[2]  # duplicated candidate row
     hidden = torch.randn(3, d, generator=g, device="cuda")
@@ -443,7 +442,7 @@ def test_gpu_exact_ties_and_variable_choice_counts():
 @requires_cuda
 @pytest.mark.parametrize("compute", [torch.bfloat16, torch.float16, torch.float32])
 def test_gpu_mixed_dtype_bf16_softcap_bias_parity(compute):
-    ext = load_ext_or_skip()
+    ext = load_ext()
     U, d, V_pad, valid, softcap = 4, 48, 13, 10, 30.0
     g = torch.Generator().manual_seed(4)
     hidden = torch.randn(U, d, generator=g).cuda()  # fp32 hidden, reduced compute
@@ -805,9 +804,9 @@ def test_exact_routing_cpu_uses_torch_mirror_never_loads_ext(monkeypatch):
 
 @requires_cuda
 def test_gpu_exact_token_nll_parity_one_lse_per_unique_state():
-    ext = load_ext_or_skip()
+    ext = load_ext()
     reset_kernel_stats()
-    g = torch.Generator().manual_seed(0)
+    g = torch.Generator(device="cuda").manual_seed(0)
     U, d, V_pad, valid, softcap = 6, 64, 20, 15, 30.0
     hidden = torch.randn(U, d, generator=g, device="cuda")
     w, b = make_weight(vocab_pad=V_pad, d=d, valid=valid, seed=1, dtype=torch.bfloat16)  # NaN pad
@@ -847,16 +846,11 @@ def test_gpu_exact_token_nll_parity_one_lse_per_unique_state():
                            compute_dtype=torch.bfloat16, output_dtype=torch.float32, softcap=softcap)
     questions = questions_from_pairs(soq.cpu(), counts.cpu(), tgt.cpu())
     s1 = score_questions(hidden, head, questions, mode="exact")
-    counts_t = torch.tensor([len(q.options) for q in questions], dtype=torch.long, device="cuda")
-    slot = torch.repeat_interleave(torch.arange(len(counts_t), device="cuda"), counts_t)
-    sums = torch.zeros(len(counts_t), device="cuda")
-    sums.index_add_(0, slot, res2.nll)
-    means = sums / counts_t.to(torch.float32)
     ours = []
     off = 0
     for q in questions:
         n = len(q.options)
-        ours.append(int(means[off:off + n].argmin()))  # argmin: first wins ties
+        ours.append(int(res2.nll[off:off + n].argmin()))  # argmin: first wins ties
         off += n
     assert ours == s1.winner_list()
 
@@ -864,10 +858,10 @@ def test_gpu_exact_token_nll_parity_one_lse_per_unique_state():
 @requires_cuda
 @pytest.mark.parametrize("compute", [torch.float32, torch.bfloat16])
 def test_gpu_exact_state_lse_parity_vs_s1(compute):
-    ext = load_ext_or_skip()
+    ext = load_ext()
     reset_kernel_stats()
     U, d, V_pad, valid, softcap = 5, 48, 17, 12, 30.0
-    g = torch.Generator().manual_seed(4)
+    g = torch.Generator(device="cuda").manual_seed(4)
     hidden = torch.randn(U, d, generator=g, device="cuda")
     w, b = make_weight(vocab_pad=V_pad, d=d, valid=valid, seed=8, dtype=compute)
     w, b = w.cuda(), b.cuda()
@@ -885,10 +879,10 @@ def test_gpu_exact_state_lse_parity_vs_s1(compute):
 
 @requires_cuda
 def test_gpu_exact_lm_argmax_parity_and_first_tie():
-    ext = load_ext_or_skip()
+    ext = load_ext()
     reset_kernel_stats()
     U, d, V_pad, valid = 4, 32, 10, 8
-    g = torch.Generator().manual_seed(3)
+    g = torch.Generator(device="cuda").manual_seed(3)
     hidden = torch.rand(U, d, generator=g, device="cuda") + 0.5  # positive rows
     w = 0.1 * torch.randn(V_pad, d, generator=g, device="cuda")
     w[8:] = float("nan")
@@ -906,9 +900,9 @@ def test_gpu_exact_lm_argmax_parity_and_first_tie():
 
 @requires_cuda
 def test_gpu_exact_bounds_error_flag_single_sync():
-    ext = load_ext_or_skip()
+    ext = load_ext()
     U, d, V_pad, valid = 3, 16, 9, 6
-    hidden = torch.randn(U, d, device="cuda")
+    hidden = torch.randn(U, d, device="cuda", generator=torch.Generator(device="cuda").manual_seed(0))
     w, b = make_weight(vocab_pad=V_pad, d=d, valid=valid, seed=6)
     w, b = w.cuda(), b.cuda()
     with pytest.raises(CandidateBoundsError):
@@ -917,3 +911,16 @@ def test_gpu_exact_bounds_error_flag_single_sync():
     with pytest.raises(CandidateBoundsError, match="trimmed valid vocab"):
         exact_token_nll(hidden, w, torch.tensor([0, 1], device="cuda"),
                         torch.tensor([0, valid], device="cuda"), valid_vocab=valid)
+
+
+def test_bf16_input_rounding_before_accumulation():
+    hidden = torch.tensor([[1.003]])
+    weight = torch.tensor([[1.0], [1.003]])
+    result = os_cuda._torch_project_chunk(hidden, weight, None, None, torch.bfloat16, torch.float32)
+    expected = torch.nn.functional.linear(hidden.bfloat16(), weight.bfloat16()).float()
+    assert torch.equal(result, expected)
+    candidate = os_cuda._torch_candidate_logits(
+        hidden, weight, None, torch.tensor([0, 0]), torch.tensor([0, 1]),
+        None, torch.bfloat16, torch.float32,
+    )
+    assert torch.equal(candidate, expected.flatten())

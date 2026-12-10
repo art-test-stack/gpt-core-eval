@@ -458,7 +458,7 @@ def _get_extension():
         mod = load(
             name="core_eval_output_scoring_cuda",
             sources=[str(_CU_SOURCE)],
-            extra_cuda_cflags=["-O3"],
+            extra_cuda_cflags=["-O3", "-DCORE_EVAL_STANDALONE"],
             build_directory=str(build_dir),
             verbose=False,
         )
@@ -813,7 +813,8 @@ def _torch_project_chunk(hidden, w_chunk, b_chunk, softcap, compute_dtype, outpu
     the compute dtype, per-op softcap, cast to the output dtype."""
     acc = _acc_dtype(compute_dtype)
     logits = F.linear(
-        hidden.to(acc), w_chunk.to(acc), b_chunk.to(acc) if b_chunk is not None else None
+        hidden.to(compute_dtype).to(acc), w_chunk.to(compute_dtype).to(acc),
+        b_chunk.to(compute_dtype).to(acc) if b_chunk is not None else None
     ).to(compute_dtype)
     if softcap is not None:
         logits = _softcap_per_op_torch(logits, softcap, compute_dtype)
@@ -881,11 +882,11 @@ def _torch_candidate_logits(hidden, weight, bias, states, targets, softcap, comp
         return torch.empty(0, dtype=output_dtype, device=hidden.device)
     acc = _acc_dtype(compute_dtype)
     with torch.no_grad():
-        h = hidden[states].to(acc)  # (E, d)
-        w = weight[targets].to(acc)  # (E, d) candidate rows only
+        h = hidden[states].to(compute_dtype).to(acc)  # (E, d)
+        w = weight[targets].to(compute_dtype).to(acc)  # (E, d) candidate rows only
         logits = (h * w).sum(dim=-1)  # acc-type dot: exact products, acc accumulation
         if bias is not None:
-            logits = logits + bias[targets].to(acc)  # bias in the accumulator
+            logits = logits + bias[targets].to(compute_dtype).to(acc)  # bias in the accumulator
         logits = logits.to(compute_dtype)  # single rounding to the compute dtype
         if softcap is not None:
             logits = _softcap_per_op_torch(logits, softcap, compute_dtype)

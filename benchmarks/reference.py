@@ -129,6 +129,7 @@ def shape_matched_native_nll(adapter, dataset, result, *, max_rows, max_context,
 
     rows = dataset.rows()
     packed = result.strategy == "packed"
+    flattened_oracle = not packed and result.attention_backend == "torch"
     batches = (plan_packed(rows, max_rows=max_rows, max_context=max_context, max_width=max_context)
                if packed else plan_ordinary(rows, max_rows=max_rows, max_context=max_context,
                                             pad_token_id=pad_token_id))
@@ -156,8 +157,51 @@ def shape_matched_native_nll(adapter, dataset, result, *, max_rows, max_context,
                 ids, positions = ids.unsqueeze(0), positions.unsqueeze(0)
             else:
                 mask = batch.attention_mask.to(adapter.device)
-            logits = adapter.model(input_ids=ids, attention_mask=mask, position_ids=positions,
-                                   use_cache=False, return_dict=True).logits
+            if flattened_oracle:
+                from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+                if adapter.capabilities.attn_impl != "sdpa":
+                    raise EvaluatorError("flattened oracle native reference requires SDPA")
+                row_count, row_width = ids.shape
+                block = torch.ones((row_width, row_width), dtype=torch.bool, device=ids.device).tril()
+                visibility = torch.block_diag(*([block] * row_count))
+                calls = []
+
+                def native_row_attention(module, query, key, value, attention_mask=None,
+                                         dropout=0.0, scaling=None, **kwargs):
+                    # Only attention is flattened. Native trunk/head retain bounded B x W.
+                    B, heads, W, dim = query.shape
+                    if (B, W) != (row_count, row_width):
+                        raise EvaluatorError("native oracle attention geometry differs from planned rows")
+                    q = query.transpose(1, 2).reshape(B * W, heads, dim).transpose(0, 1).unsqueeze(0)
+                    k = key.transpose(1, 2).reshape(B * W, key.shape[1], dim).transpose(0, 1).unsqueeze(0)
+                    v = value.transpose(1, 2).reshape(B * W, value.shape[1], dim).transpose(0, 1).unsqueeze(0)
+                    layer_mask = visibility
+                    window = adapter.backend._window_for(module)
+                    if window is not None:
+                        local_positions = positions.flatten()
+                        layer_mask = visibility & (local_positions[:, None] - local_positions[None, :] < window)
+                    out = F.scaled_dot_product_attention(q, k, v, attn_mask=layer_mask,
+                        dropout_p=dropout, scale=scaling, enable_gqa=heads != key.shape[1])
+                    calls.append(module)
+                    return out.squeeze(0).transpose(0, 1).reshape(B, W, heads, dim), None
+
+                registry = ALL_ATTENTION_FUNCTIONS._local_mapping
+                had_local, previous = "sdpa" in registry, registry.get("sdpa")
+                try:
+                    registry["sdpa"] = native_row_attention
+                    logits = adapter.model(input_ids=ids, attention_mask=mask, position_ids=positions,
+                                           use_cache=False, return_dict=True).logits
+                    if calls != [layer.self_attn for layer in adapter.model.model.layers]:
+                        raise EvaluatorError("native oracle reference did not intercept every attention layer")
+                finally:
+                    if had_local:
+                        registry["sdpa"] = previous
+                    else:
+                        registry.pop("sdpa", None)
+            else:
+                logits = adapter.model(input_ids=ids, attention_mask=mask, position_ids=positions,
+                                       use_cache=False, return_dict=True).logits
             for row, meta in enumerate(batch.row_meta):
                 if meta.question_id not in evaluated:
                     continue

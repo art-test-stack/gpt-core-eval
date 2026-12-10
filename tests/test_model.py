@@ -1275,16 +1275,46 @@ def test_hf_native_eager_bypass_rejected_and_restored():
     assert torch.equal(adapter.forward_hidden(ids).hidden, native)
 
 
-@pytest.mark.parametrize("seed", [1234, 125])
+@pytest.mark.parametrize("seed", [1234, 125, 40])
 @pytest.mark.parametrize("kv_heads", [1, 2])
-def test_cpu_bf16_benchmark_matches_native(seed, kv_heads, tmp_path):
+def test_cpu_bf16_benchmark_matches_native(seed, kv_heads, tmp_path, monkeypatch):
     import json
 
     from benchmarks.run import main
 
+    model_widths, attention_widths = [], []
+    if seed == 40 and kv_heads == 2:
+        import benchmarks.run as runner
+
+        matched = runner.shape_matched_native_nll
+        sdpa = torch.nn.functional.scaled_dot_product_attention
+
+        def observe(adapter, dataset, result, **kwargs):
+            if result.strategy != "ordinary" or result.attention_backend != "torch":
+                return matched(adapter, dataset, result, **kwargs)
+
+            def model_input(module, args, keywords):
+                model_widths.append(keywords["input_ids"].shape[1])
+
+            def attention_input(query, key, value, **options):
+                attention_widths.append(query.shape[2])
+                return sdpa(query, key, value, **options)
+
+            hook = adapter.model.register_forward_pre_hook(model_input, with_kwargs=True)
+            try:
+                with monkeypatch.context() as patch:
+                    patch.setattr(torch.nn.functional, "scaled_dot_product_attention", attention_input)
+                    return matched(adapter, dataset, result, **kwargs)
+            finally:
+                hook.remove()
+
+        monkeypatch.setattr(runner, "shape_matched_native_nll", observe)
+
     assert main(["--device", "cpu", "--dtype", "bfloat16", "--seed", str(seed), "--kv-heads", str(kv_heads),
                  "--repeats", "1", "--warmups", "0", "--workdir", str(tmp_path)]) == 0
 
+    if seed == 40 and kv_heads == 2:
+        assert max(model_widths) <= 258 < max(attention_widths)
     report, = (tmp_path / "results").glob("*.json")
     qualification = json.loads(report.read_text())["parity"]["per_arm"]
     for arm in qualification.values():

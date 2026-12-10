@@ -1731,9 +1731,13 @@ def run_r3(args) -> int:
     (arm x cap x seed) sampling-estimator grid through the public evaluator."""
     from dataset import rank as R
 
+    device = torch.device(args.device)
+    available, device_error = device_availability(device)
+    if not available:
+        print(f"[r3 FAIL] requested device unavailable: {device_error}", flush=True)
+        return 1
     workdir = Path(args.workdir).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
-    device = torch.device(args.device)
     seeds = [int(x) for x in str(args.r3_seeds).split(",") if str(x).strip() != ""]
     caps = [int(x) for x in str(args.r3_caps).split(",") if str(x).strip() != ""]
     if not seeds or not caps or min(caps) < 1:
@@ -1758,14 +1762,15 @@ def run_r3(args) -> int:
           f"cap16 n_rows={ds_cap16.n_rows}", flush=True)
 
     model = make_tiny_model(args.seed, args.vocab, args.d_model, args.layers, args.heads,
-                            args.kv_heads, args.head_dim, args.max_context)
+                            args.kv_heads, args.head_dim, args.max_context).to(dtype=getattr(torch, args.dtype))
     if device.type != "cpu":
         model.to(device)
+    model_dtype = str(next(model.parameters()).dtype)
     adapter = ModelAdapter(model, tok, max_rows=args.max_rows)
     ctx = min(args.max_context, int(adapter.capabilities.max_context))
     print(f"[r3] model: layers={args.layers} d_model={args.d_model} heads={args.heads} "
           f"kv_heads={args.kv_heads} head_dim={args.head_dim} vocab={args.vocab} device={device} "
-          f"ctx={ctx}", flush=True)
+          f"ctx={ctx} dtype={model_dtype}", flush=True)
 
     # -- R1 rank sidecars per (arm, seed); validate + nesting-check each ---- #
     sidecars: dict[tuple[str, int], dict] = {}
@@ -1944,6 +1949,7 @@ def run_r3(args) -> int:
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git": _git_info(),
         "args": vars(args),
+        "model": {"dtype": model_dtype},
         "limits_enforced": {
             "max_layers": MAX_LAYERS, "max_dmodel_over_depth": MAX_DMODEL_OVER_DEPTH,
             "max_heads": MAX_HEADS, "max_rows_per_forward": MAX_ROWS_PER_FORWARD,

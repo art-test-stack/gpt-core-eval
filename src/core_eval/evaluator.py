@@ -150,7 +150,7 @@ import json
 import math
 import os
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Mapping, Optional, Sequence
 
 import torch
@@ -387,6 +387,7 @@ class QuestionAudit:
     event_nlls: list[float]      # per scored token, in span order
     greedy_tokens: list[int]     # per scored token, native argmax (lm decision trace)
     selected_logits: Optional[list[list[float]]] = None  # per unique state, full vocab
+    option_ids: list[int] = field(default_factory=list)  # aligned with token_ids/score_spans
 
 
 @dataclass
@@ -1210,15 +1211,20 @@ def evaluate(
     else:
         adapter = ModelAdapter(model, tokenizer, max_rows=max_rows)
     if tokenizer is None:
-        raise EvaluatorError("a tokenizer is required (stock protocol: get_bos_token_id)")
+        raise EvaluatorError("a tokenizer is required")
     dev = torch.device(device)
     if adapter.device != dev:
         adapter.model.to(dev)  # explicit device request
 
+    # -- context bound: laptop limit and actual model capacity ---------------- #
+    model_cap = int(adapter.capabilities.max_context)
+    ctx = min(int(max_context), model_cap)  # crops are recorded, never silent
+
     # -- one prepared dataset/config through the D2/D3 runtime loader ------- #
     ds, config, warnings, load, source_root = _load_dataset(
-        dataset, tokenizer, cap, max_context, strict, rank_id
+        dataset, tokenizer, cap, ctx, strict, rank_id
     )
+    load["effective_context"] = ctx
 
     # -- R2 opt-in: load + validate the rank sidecar and select nested ranks - #
     stratified_proto: dict | None = None
@@ -1309,15 +1315,11 @@ def evaluate(
             identity.update(values.astype(values.dtype.newbyteorder("<"), copy=False).tobytes())
         load["prepared_sha256"] = identity.hexdigest()
 
-    # -- context bound: laptop limit and actual model capacity ---------------- #
-    model_cap = int(adapter.capabilities.max_context)
-    ctx = min(int(max_context), model_cap)  # crops are recorded, never silent
-    load["effective_context"] = ctx
     # packed physical width budget: must fit actual model capacity (C4 check_batch
     # rejects T > max_context anyway); recorded separately from logical context
     packed_width = ctx if strategy == "packed" else 0
 
-    bos = int(tokenizer.get_bos_token_id())
+    bos = D.get_bos_token_id(tokenizer)
     compute_dtype = next(adapter.model.parameters()).dtype
 
     # -- I1: resolve the attention backend ONCE per evaluate() call ---------- #
@@ -1502,6 +1504,7 @@ def evaluate(
                     event_nlls=list(part.get("nlls", [])),
                     greedy_tokens=list(part.get("greedy", [])),
                     selected_logits=sel_logits,
+                    option_ids=list(part.get("options", [])),
                 )
             )
 

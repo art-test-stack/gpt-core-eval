@@ -248,6 +248,77 @@ def stock_reference(model, tok, ds):
 
 
 @pytest.mark.parametrize("strategy", ["ordinary", "packed"])
+def test_source_preparation_respects_model_capacity(tmp_path, tok, strategy):
+    model = make_model(max_pos=3)
+    rows = [
+        dict(task="lmq", question_id=f"lmq/{i}", source_index=i, type="lm",
+             prompt=p, choices=[], gold=-1, full=p + a, demo_ids=[], delimiter=" ")
+        for i, (p, a) in enumerate((("ctx", "abcd"), ("a", "b")))
+    ]
+    tasks = [dict(task="lmq", type="lm", dataset_uri="lm.jsonl", N_t=2,
+                  n_selected=2, random_baseline=0.0)]
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
+    stats = D.LoadStats()
+    narrow = load_prepared(art, "cap16", tokenizer=tok, max_context=3,
+                           cache_dir=tmp_path / "narrow", stats=stats)
+    wide = load_prepared(art, "cap16", tokenizer=tok, max_context=64,
+                         cache_dir=tmp_path / "wide")
+    results = [evaluate(model, tok, source, device="cpu", strategy=strategy,
+                        max_context=64, audit=True)
+               for source in ((art, "cap16"), narrow, wide)]
+    direct = results[0]
+    assert direct.load["fingerprint"] == stats.fingerprint
+    row = narrow.row(1)
+    ids = torch.tensor([row.token_ids])
+    with torch.no_grad():
+        predictions = model(ids).logits.argmax(-1)
+    correct = bool((predictions[0, row.score_start - 1:row.score_end - 1]
+                    == ids[0, row.score_start:row.score_end]).all())
+    for result in results:
+        assert result.load["effective_context"] == 3
+        assert result.counts.questions_evaluated == result.counts.questions_skipped == 1
+        assert [s["question_id"] for s in result.skipped] == ["lmq/0"]
+        assert result.audit[0].token_ids == [list(row.token_ids)]
+        assert result.audit[0].correct == correct
+        assert result.core == float(correct)
+
+
+@pytest.mark.parametrize("strategy", ["ordinary", "packed"])
+def test_real_hf_tokenizer_source_evaluation(tmp_path, strategy):
+    import tokenizers
+
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(
+        {"[UNK]": 0, "[BOS]": 1, "A": 2, "B": 3}, unk_token="[UNK]"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    tok = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=backend, bos_token="[BOS]", unk_token="[UNK]")
+    rows = [dict(task="lmq", question_id="lmq/0", source_index=0, type="lm",
+                 prompt="A", choices=[], gold=-1, full="A B", demo_ids=[], delimiter=" ")]
+    tasks = [dict(task="lmq", type="lm", dataset_uri="lm.jsonl", N_t=1,
+                  n_selected=1, random_baseline=0.0)]
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
+    model = make_model(vocab=4)
+    with torch.no_grad():
+        logits = model(torch.tensor([[1, 2, 3]])).logits
+    result = evaluate(model, tok, (art, "cap16"), device="cpu", strategy=strategy, audit=True)
+    assert result.audit[0].token_ids == [[1, 2, 3]]
+    assert result.audit[0].score_spans == [(2, 3)]
+    assert result.audit[0].correct == bool(logits[0, 1].argmax() == 3)
+    assert result.audit[0].event_nlls == pytest.approx(
+        [float(F.cross_entropy(logits[0, 1:2], torch.tensor([3])))], abs=1e-6)
+
+
+def test_audit_option_ids_follow_token_and_span_order(prepared, model, tok):
+    prepared.options[:3] = [2, 0, 1]
+    result = evaluate(model, tok, prepared, device="cpu", max_rows=1, audit=True)
+    for record in result.audit:
+        rows = [r for r in prepared.rows() if r.question_id == record.question_id]
+        assert list(zip(record.option_ids, record.token_ids, record.score_spans)) == [
+            (r.option, list(r.token_ids), (r.score_start, r.score_end)) for r in rows
+        ]
+
+
+@pytest.mark.parametrize("strategy", ["ordinary", "packed"])
 def test_multitoken_lm_requires_every_token(tmp_path, model, tok, strategy):
     prompt = "ctx"
     ids = torch.tensor([tok_ids(prompt)])

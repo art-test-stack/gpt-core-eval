@@ -1,66 +1,13 @@
-"""Python host binding for the candidate-only CUDA output projection (S2a).
+"""Compiler-free host plans and dispatch for output-scoring artifact ops.
 
-Implements the tensor-only rank-only candidate operation of TODO §10 S2a on
-top of the CUDA kernel in ``candidate_scores.cu`` (kernel-builder compiled
-backend source; K5 owns build.toml/flake/lockfiles/registration):
-
-* :func:`build_candidate_pairs` maps a batch of questions with *variable*
-  choice counts to flat ``(state, target)`` pairs over unique hidden rows,
-  using ``torch.repeat_interleave`` with the repeat counts given as a tensor.
-* :func:`plan_candidate_scores` validates the C4/C6 head contract and returns
-  a metadata-only :class:`CandidateBatchPlan` — no data reads, hence no device
-  sync — recording the candidate-dot FLOPs and row count for later benchmarks
-  and ``n_lse == 0`` (rank-only mode never computes a full-vocab LSE).
-* :func:`candidate_scores` dispatches **one** kernel launch for the whole
-  batch (no per-option launch/sync; a single int32 bounds-error flag is
-  checked once per call) and returns the per-pair candidate logits in the
-  output (loss) dtype plus the plan.
-
-Semantics match the S1 reference (``core_eval.scoring``, contract C6): only
-candidate weight rows ``target < valid_vocab`` are read — padded rows
-``[valid_vocab, V_pad)`` are never projected — compute happens in
-``compute_dtype`` (dot in the CUDA accumulation type, bias added in the
-accumulator, single rounding, then the tanh softcap ``(x/sc).tanh()*sc`` with
-per-op rounding), and the result is cast to ``output_dtype``.  The supported
-mixed-dtype contract is respected explicitly: hidden/weight/bias may have
-different floating dtypes and are cast to ``compute_dtype``; loss-downcast
-(output precision below compute precision), quantized or non-floating inputs
-are rejected, never silently cast.
-
-CUDA dispatch requires an explicit lazy ``ops_provider`` supplied by the
-artifact loader or repository development wrapper. This installed host never
-builds or loads extension source itself.
-
-S2b (TODO §10, exact/streamed normalization — this task) adds the exact API on
-top of the same extension source:
-
-* :func:`exact_state_lse` — ONE full trimmed-vocab online LSE per unique
-  predictor state, streamed over the vocabulary in the CUDA kernel
-  (``state_lse``) without materializing full logits; on CPU tensors a portable
-  Torch mirror of the same chunked online-LSE algorithm runs instead (backend
-  recorded as ``"torch"`` — an explicit, reported backend, never a silent
-  substitution; the dedicated CUDA path is backend ``"cuda"``).
-* :func:`exact_token_nll` — exact conditional NLL per actual target at
-  arbitrary predictor positions: it REUSES :func:`exact_state_lse` (one LSE per
-  *unique* state, ``n_lse == n_unique_states``, never repeated per expanded
-  choice) and the existing S2a candidate op for the per-pair target logits,
-  then ``nll = lse[state] - logit[state, target]`` in the output (loss) dtype.
-  Normalizers are never canceled across differing states.
-* :func:`exact_lm_argmax` — LM argmax streamed per state from the native
-  selected projection semantics (validated equivalent of the full-projection
-  argmax, first index wins exact ties), consuming hidden states only — no
-  repeated transformer pass.
-
-Native semantics are preserved end to end: native bias and trimmed vocabulary
-(padded rows ``[valid_vocab, V_pad)`` are never read), projection compute
-dtype rounding, then native tanh softcap, then cast to the FP32 loss dtype.
-The streamed-vocab reduction is a hypothesis: scalar streamed-vocab loops may
-be slower than an optimized GEMM — no throughput is claimed until measured.
-
-Every actual dispatch (kernel or mirror) is recorded in :func:`kernel_stats`
-so tests can assert real invocation and the actual counts of full-vocab
-reductions (``n_full_reductions``) and selected rows (``n_selected_rows``), not
-just imports.
+Candidate projection is CUDA-only. Exact LSE/NLL/argmax also have an explicit
+CPU Torch mirror. Both preserve trimmed vocabulary, compute-dtype rounding,
+bias then per-op tanh softcap, and output loss precision. Exact NLL reuses one
+LSE per unique predictor state. Normalizers never cancel across states.
+CUDA ops come from an explicit lazy provider. This module never compiles or
+loads extension source. Stats record actual successful dispatches. Streamed
+vocabulary reduction throughput requires measurement. It is not assumed to
+outperform native GEMM. See TODO §10 and kernels/output_scoring/README.md.
 """
 
 from __future__ import annotations
@@ -800,13 +747,9 @@ def _torch_state_argmax(hidden, weight, bias, valid_vocab, softcap, compute_dtyp
         best_idx = torch.zeros((s_n,), dtype=torch.long, device=hidden.device)
         for v0 in range(0, valid_vocab, chunk):
             v1 = min(v0 + chunk, valid_vocab)
-            c = v1 - v0
             b_chunk = b_all[v0:v1] if b_all is not None else None
             x = _torch_project_chunk(hidden, w_all[v0:v1], b_chunk, softcap, compute_dtype, output_dtype)  # (S, c)
-            c_max = x.max(dim=1).values  # (S,)
-            # first index attaining the chunk max (explicit first-wins)
-            ar = torch.arange(c, device=x.device)
-            c_idx = torch.where(x == c_max.unsqueeze(1), ar, torch.full_like(ar, c)).min(dim=1).values
+            c_max, c_idx = x.max(dim=1)  # first index wins within each chunk
             take = (c_max > best) | ((c_max == best) & (v0 + c_idx < best_idx))
             best = torch.where(take, c_max, best)
             best_idx = torch.where(take, v0 + c_idx, best_idx)
@@ -878,25 +821,18 @@ def exact_state_lse(
             plan.softcap if plan.softcap is not None else 0.0,
             _dtype_name(plan.compute_dtype), _dtype_name(plan.output_dtype),
         )
-        _record_dispatch("state_lse", {
-            "backend": "cuda", "n_states": plan.n_states, "n_lse": plan.n_lse,
-            "n_full_reductions": plan.n_full_reductions, "valid_vocab": plan.valid_vocab,
-            "hidden_dim": plan.hidden_dim, "compute_dtype": str(plan.compute_dtype),
-            "output_dtype": str(plan.output_dtype), "softcap": plan.softcap,
-            "has_bias": plan.has_bias, "dot_flops": plan.dot_flops, "device": str(hidden.device),
-        }, on_cuda=True, increments={"kernel": plan.n_launches, "lse_calls": 1}, stats=stats)
     else:
         lse = _torch_state_lse(
             hidden, weight, bias, plan.valid_vocab, plan.softcap,
             plan.compute_dtype, plan.output_dtype,
         )
-        _record_dispatch("state_lse", {
-            "backend": "torch", "n_states": plan.n_states, "n_lse": plan.n_lse,
-            "n_full_reductions": plan.n_full_reductions, "valid_vocab": plan.valid_vocab,
-            "hidden_dim": plan.hidden_dim, "compute_dtype": str(plan.compute_dtype),
-            "output_dtype": str(plan.output_dtype), "softcap": plan.softcap,
-            "has_bias": plan.has_bias, "dot_flops": plan.dot_flops, "device": str(hidden.device),
-        }, on_cuda=False, increments={"lse_calls": 1}, stats=stats)
+    _record_dispatch("state_lse", {
+        "backend": plan.backend, "n_states": plan.n_states, "n_lse": plan.n_lse,
+        "n_full_reductions": plan.n_full_reductions, "valid_vocab": plan.valid_vocab,
+        "hidden_dim": plan.hidden_dim, "compute_dtype": str(plan.compute_dtype),
+        "output_dtype": str(plan.output_dtype), "softcap": plan.softcap,
+        "has_bias": plan.has_bias, "dot_flops": plan.dot_flops, "device": str(hidden.device),
+    }, on_cuda=plan.backend == "cuda", increments={"kernel": plan.n_launches, "lse_calls": 1}, stats=stats)
     return StateLse(lse=lse, plan=plan)
 
 
@@ -932,25 +868,18 @@ def exact_lm_argmax(
             plan.softcap if plan.softcap is not None else 0.0,
             _dtype_name(plan.compute_dtype), _dtype_name(plan.output_dtype),
         )
-        _record_dispatch("state_argmax", {
-            "backend": "cuda", "n_states": plan.n_states, "n_lse": 0,
-            "n_full_reductions": plan.n_full_reductions, "valid_vocab": plan.valid_vocab,
-            "hidden_dim": plan.hidden_dim, "compute_dtype": str(plan.compute_dtype),
-            "output_dtype": str(plan.output_dtype), "softcap": plan.softcap,
-            "has_bias": plan.has_bias, "dot_flops": plan.dot_flops, "device": str(hidden.device),
-        }, on_cuda=True, increments={"kernel": plan.n_launches, "argmax_calls": 1}, stats=stats)
     else:
         argmax = _torch_state_argmax(
             hidden, weight, bias, plan.valid_vocab, plan.softcap,
             plan.compute_dtype, plan.output_dtype,
         )
-        _record_dispatch("state_argmax", {
-            "backend": "torch", "n_states": plan.n_states, "n_lse": 0,
-            "n_full_reductions": plan.n_full_reductions, "valid_vocab": plan.valid_vocab,
-            "hidden_dim": plan.hidden_dim, "compute_dtype": str(plan.compute_dtype),
-            "output_dtype": str(plan.output_dtype), "softcap": plan.softcap,
-            "has_bias": plan.has_bias, "dot_flops": plan.dot_flops, "device": str(hidden.device),
-        }, on_cuda=False, increments={"argmax_calls": 1}, stats=stats)
+    _record_dispatch("state_argmax", {
+        "backend": plan.backend, "n_states": plan.n_states, "n_lse": 0,
+        "n_full_reductions": plan.n_full_reductions, "valid_vocab": plan.valid_vocab,
+        "hidden_dim": plan.hidden_dim, "compute_dtype": str(plan.compute_dtype),
+        "output_dtype": str(plan.output_dtype), "softcap": plan.softcap,
+        "has_bias": plan.has_bias, "dot_flops": plan.dot_flops, "device": str(hidden.device),
+    }, on_cuda=plan.backend == "cuda", increments={"kernel": plan.n_launches, "argmax_calls": 1}, stats=stats)
     return LmArgmax(argmax=argmax, plan=plan)
 
 
@@ -1027,10 +956,6 @@ def exact_token_nll(
     )
     s = torch.as_tensor(states, dtype=torch.long, device=hidden.device)
     t = torch.as_tensor(targets, dtype=torch.long, device=hidden.device)
-    if plan.backend == "torch":
-        # host-side bounds before any indexing (CUDA path is bounds-checked
-        # in-kernel by the candidate op's error flag, called first below)
-        check_pair_bounds(s, t, plan.n_states, plan.valid_vocab)
     # Reused candidate op for the per-pair target logits (on CUDA this also
     # enforces the pair bounds via the single in-kernel error flag).
     logits = _candidate_pair_logits(plan.backend, hidden, weight, bias, s, t, plan, ops_provider, stats)

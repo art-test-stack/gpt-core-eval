@@ -16,50 +16,7 @@ K5-owned) with the Python host binding in ``output_scoring.py``:
   (backend ``"torch"``, always recorded in the plan).
 """
 
-from .output_scoring import (
-    CandidateBatchPlan,
-    CandidateBoundsError,
-    CandidateScores,
-    ExactBatchPlan,
-    ExactReductionPlan,
-    ExactScores,
-    LmArgmax,
-    OutputScoringError,
-    StateLse,
-    UnsupportedBackendError,
-    build_candidate_pairs,
-    candidate_scores,
-    check_pair_bounds,
-    cuda_available,
-    exact_lm_argmax,
-    exact_state_lse,
-    exact_token_nll,
-    kernel_stats,
-    plan_candidate_scores,
-    plan_exact_token_nll,
-    reset_kernel_stats,
-)
+from .output_scoring import *
+from .output_scoring import __all__ as _dev_exports
 
-__all__ = [
-    "CandidateBatchPlan",
-    "CandidateBoundsError",
-    "CandidateScores",
-    "ExactBatchPlan",
-    "ExactReductionPlan",
-    "ExactScores",
-    "LmArgmax",
-    "OutputScoringError",
-    "StateLse",
-    "UnsupportedBackendError",
-    "build_candidate_pairs",
-    "candidate_scores",
-    "check_pair_bounds",
-    "cuda_available",
-    "exact_lm_argmax",
-    "exact_state_lse",
-    "exact_token_nll",
-    "kernel_stats",
-    "plan_candidate_scores",
-    "plan_exact_token_nll",
-    "reset_kernel_stats",
-]
+__all__ = sorted(_dev_exports)

@@ -141,7 +141,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | K4b | K4a, applicable local kernel build | Same Metal paths; isolated parity/benchmark evidence, serialized MPS time | pending |
 | S2a | S1 | CUDA output kernel candidate operation source/tests in kernels/output_scoring | merged (PR #10, squash 8e96bf1; GPU checks pending) |
 | S2b | S2a (merged) | Same output kernel files; exact/streaming operations | merged (PR #14, squash 0a22b58; GPU checks pending) |
-| K5 | P1, relevant source task | Coordinator: shared bindings/build/lock/exports/loaders, per-backend small PRs | pending |
+| K5 | P1, relevant source task | Coordinator: shared bindings/build/lock/exports/loaders, per-backend small PRs | in_progress (worker k5, rewrite/k5; narrow schema-config slice, no builds) |
 | I1 | E2, relevant K5 | Coordinator: attention.py/model.py/evaluator.py integration, scoped tests | pending |
 | I2 | E1, S2a/S2b + relevant K5 | Coordinator: scoring/model/evaluator integration, scoped tests | pending |
 | B0 | E1 | benchmarks/run.py, optional reference.py | pending |

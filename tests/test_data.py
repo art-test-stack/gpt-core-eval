@@ -1554,3 +1554,46 @@ def test_explicit_hf_style_bos_id_changes_prepared_cache(artifact, tmp_path):
     ds3 = load_prepared(artifact, "cap16", tokenizer=second, cache_dir=cache, stats=warm)
     assert warm.cache_hit and warm.tokenize_calls == 0
     assert ds3.row(0).token_ids[0] == 2
+
+
+def test_model_rank_text_digest_bound_to_manifest_and_prepared_routes(rank_artifact, tok, tmp_path, monkeypatch):
+    manifest_path = rank_artifact / "manifests" / "full.json"
+    manifest = json.loads(manifest_path.read_text())
+    text_path = rank_artifact / "rank_text.json"
+    text_path.write_text(json.dumps({row["question_id"]: row["prompt"] for row in rank_rows_artifact()}))
+    digest = D._sha256_file(text_path)
+    manifest["rank_text"] = {"path": text_path.name, "sha256": digest}
+    manifest_path.write_text(json.dumps(manifest))
+    path = make_rank_sidecar(rank_artifact, "model", RANK_ROWS, manifest=manifest,
+        meta_overrides={"embedding.kind": "pinned_model", "embedding.source": "model:local@" + "a" * 40,
+                        "embedding.model": "local", "embedding.revision": "a" * 40,
+                        "embedding.rank_text_sha256": digest})
+    assert D.load_rank_sidecar(path, manifest=manifest).task_sizes == {"taskA": 4, "taskB": 2}
+    metadata = json.loads(path.read_text())
+    metadata["embedding"]["rank_text_sha256"] = "0" * 64
+    path.write_text(json.dumps(metadata))
+    with pytest.raises(DataError, match="rank.text"):
+        D.load_rank_sidecar(path, manifest=manifest)
+    metadata["embedding"]["rank_text_sha256"] = digest
+    path.write_text(json.dumps(metadata))
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("CORE_EVAL_CACHE_DIR", str(cache))
+    cold, warm = LoadStats(), LoadStats()
+    ds = load_prepared(rank_artifact, "full", tokenizer=tok, cache_dir=cache, stats=cold)
+    ready = load_prepared(rank_artifact, "full", tokenizer=tok, cache_dir=cache, stats=warm)
+    assert not cold.cache_hit and warm.cache_hit
+    assert ds.manifest_rank_text_sha256 == ready.manifest_rank_text_sha256 == digest
+    from benchmarks.run import make_tiny_model
+    from core_eval.evaluator import evaluate
+    model = make_tiny_model(1234, 128, 32, 2, 2, 2, 16, 64)
+    for source in ((rank_artifact, "full"), ready):
+        result = evaluate(model, tok, source, device="cpu", ranks=path, stratified_cap=2)
+        assert result.selection == "stratified"
+    metadata["embedding"]["rank_text_sha256"] = "0" * 64
+    path.write_text(json.dumps(metadata))
+    for source in ((rank_artifact, "full"), ready):
+        with pytest.raises(DataError, match="rank.text"):
+            evaluate(model, tok, source, device="cpu", ranks=path, stratified_cap=2)
+    metadata["embedding"].update(kind="supplied_matrix", source="matrix:test", model=None, revision=None)
+    path.write_text(json.dumps(metadata))
+    assert D.load_rank_sidecar(path, manifest=manifest).task_sizes == {"taskA": 4, "taskB": 2}

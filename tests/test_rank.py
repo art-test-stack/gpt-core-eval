@@ -538,6 +538,15 @@ def test_rank_text_from_raw_r3_inputs_preserves_scored_artifact(tmp_path, monkey
         assert meta["embedding"]["rank_text_sha256"] == manifest["rank_text"]["sha256"]
         assert len(captured) == len(text)
         assert sorted(captured) == sorted(text.values())
+        metadata_path = root / "ranks" / "clean-text.json"
+        assert R.validate_rank_set(metadata_path, root)["ok"]
+        meta["embedding"]["rank_text_sha256"] = "0" * 64
+        metadata_path.write_text(json.dumps(meta))
+        invalid = R.validate_rank_set(metadata_path, root)
+        assert not invalid["ok"] and "rank_text_sha256" in invalid["checks"]
+        meta["embedding"].update(kind="supplied_matrix", source="matrix:test", model=None, revision=None)
+        metadata_path.write_text(json.dumps(meta))
+        assert R.validate_rank_set(metadata_path, root)["ok"]
         before = {entry["path"]: _sha256(root / entry["path"]) for entry in manifest["files"]}
         assert before == {entry["path"]: entry["sha256"] for entry in manifest["files"]}
         sidecar = root / manifest["rank_text"]["path"]

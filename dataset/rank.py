@@ -649,6 +649,13 @@ def validate_rank_set(ranks_path, dataset_dir, config=DEFAULT_CONFIG):
             fail("dataset_content_sha256", "rank dataset content_sha256 != manifest content_sha256")
         else:
             ok("dataset_content_sha256")
+        embedding = meta.get("embedding") or {}
+        if embedding.get("kind") == "pinned_model":
+            digest = (manifest.get("rank_text") or {}).get("sha256")
+            if not digest or embedding.get("rank_text_sha256") != digest:
+                fail("rank_text_sha256", "model-derived rank-text digest != full manifest rank_text.sha256")
+            else:
+                ok("rank_text_sha256")
         if meta.get("num_rows") is not None and meta["num_rows"] != len(rows):
             fail("num_rows", f"metadata num_rows {meta['num_rows']} != {len(rows)} rank rows")
         else:

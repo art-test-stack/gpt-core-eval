@@ -1299,6 +1299,7 @@ def evaluate(
             "config": config,
             "fingerprint": ds.manifest_fingerprint,
             "content_sha256": ds.manifest_content_sha256,
+            "rank_text": {"sha256": ds.manifest_rank_text_sha256},
             "tasks": ds.task_table,
         }
         sidecar = D.load_rank_sidecar(rank_path, manifest=manifest_view, config="full")

@@ -950,6 +950,7 @@ class PreparedDataset:
         # R2 validate a rank sidecar's dataset fingerprint without any parquet
         self.manifest_fingerprint: str = ""
         self.manifest_content_sha256: str = ""
+        self.manifest_rank_text_sha256: str = ""
         d = data
         self.n_rows = d.n_rows
         self.strings = d.strings
@@ -1395,6 +1396,7 @@ def load_prepared(
         ds.task_table = [dict(t) for t in man.get("tasks", []) if isinstance(t, dict)]
         ds.manifest_fingerprint = str(man.get("fingerprint") or "")
         ds.manifest_content_sha256 = str(man.get("content_sha256") or "")
+        ds.manifest_rank_text_sha256 = str((man.get("rank_text") or {}).get("sha256") or "")
         ds._rank_id = rank_id  # noqa: SLF001 - informational only, not part of fingerprint
         return ds
 
@@ -1690,6 +1692,11 @@ def load_rank_sidecar(
                 )
             if ds_sha and manifest.get("content_sha256") and ds_sha != manifest.get("content_sha256"):
                 raise DataError("rank sidecar dataset content_sha256 != manifest content_sha256")
+            embedding = meta.get("embedding") or {}
+            if embedding.get("kind") == "pinned_model":
+                digest = (manifest.get("rank_text") or {}).get("sha256")
+                if not digest or embedding.get("rank_text_sha256") != digest:
+                    raise DataError("model-derived rank-text digest != full manifest rank_text.sha256")
 
     return RankSidecar(
         name=name,

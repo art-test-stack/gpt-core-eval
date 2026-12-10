@@ -105,7 +105,7 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
                     records.append(QuestionAudit(
                         question_id=question_id, task=first.task, kind=first.kind,
                         gold=first.gold, n_options=len(options), winner=winner, correct=correct,
-                        option_scores=[score for _, score in sorted(zip(options, scores))],
+                        option_scores=scores,
                         score_spans=spans, token_ids=tokens, cropped=flags,
                         batch_rows=traces, event_nlls=event_nlls, greedy_tokens=greedy_tokens,
                         option_ids=options))

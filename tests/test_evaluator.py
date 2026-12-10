@@ -489,14 +489,23 @@ def test_real_hf_tokenizer_source_evaluation(tmp_path, strategy):
         [float(F.cross_entropy(logits[0, 1:2], torch.tensor([3])))], abs=1e-6)
 
 
-def test_audit_option_ids_follow_token_and_span_order(prepared, model, tok):
+@pytest.mark.parametrize("reference", [False, True])
+def test_audit_option_ids_follow_token_and_span_order(prepared, model, tok, reference):
     prepared.options[:3] = [2, 0, 1]
-    result = evaluate(model, tok, prepared, device="cpu", max_rows=1, audit=True)
+    if reference:
+        from benchmarks.reference import native_reference
+        result = native_reference(ModelAdapter(model, tok), prepared, max_rows=1, audit=True)
+    else:
+        result = evaluate(model, tok, prepared, device="cpu", max_rows=1, audit=True)
     for record in result.audit:
         rows = [r for r in prepared.rows() if r.question_id == record.question_id]
         assert list(zip(record.option_ids, record.token_ids, record.score_spans)) == [
             (r.option, list(r.token_ids), (r.score_start, r.score_end)) for r in rows
         ]
+        if record.question_id == "mcq/0":
+            assert record.option_ids == [2, 0, 1]
+            assert record.option_scores == pytest.approx(record.event_nlls, abs=1e-6)
+            assert record.winner == min(zip(record.event_nlls, record.option_ids))[1]
 
 
 @pytest.mark.parametrize("strategy", ["ordinary", "packed"])

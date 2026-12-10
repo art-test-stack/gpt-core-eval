@@ -1532,7 +1532,7 @@ def evaluate(
             if m is None:
                 continue
             part = audit_parts.get(q, {})
-            opts = sorted(score_by_q.get(q, []))
+            opts = score_by_q.get(q, [])
             oc = outcomes.get(q, (m.task, m.kind, m.gold, False, -1))
             tok_ids: list[list[int]] = []
             spans: list[tuple[int, int]] = []

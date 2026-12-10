@@ -1273,3 +1273,19 @@ def test_hf_native_eager_bypass_rejected_and_restored():
     assert dict(model.model._forward_hooks) == hooks
     assert model.config._attn_implementation == "eager"
     assert torch.equal(adapter.forward_hidden(ids).hidden, native)
+
+
+@pytest.mark.parametrize("seed", [1234, 125])
+def test_cpu_bf16_benchmark_matches_native(seed, tmp_path):
+    from benchmarks.run import main
+
+    assert main(["--device", "cpu", "--dtype", "bfloat16", "--seed", str(seed),
+                 "--repeats", "1", "--warmups", "0", "--workdir", str(tmp_path)]) == 0
+
+
+def test_cpu_benchmark_rejects_empty_comparison(tmp_path, capsys):
+    from benchmarks.run import main
+
+    assert main(["--arms", "reference,ordinary", "--max-context", "1",
+                 "--repeats", "1", "--warmups", "0", "--workdir", str(tmp_path)]) == 1
+    assert "no evaluated questions" in capsys.readouterr().out

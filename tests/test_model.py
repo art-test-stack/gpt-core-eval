@@ -1210,6 +1210,7 @@ def test_select_hidden_deduplicates_predictor_states_without_head():
     assert len(adapter.stats.head_calls) == head_calls_before  # full head skipped
     uniq, _ = torch.unique(keys, return_inverse=True)
     assert hidden_u.shape == (int(uniq.numel()), D)  # (U, D) unique states
+    assert torch.equal(hidden_u, hidden.reshape(-1, D)[uniq])
     assert inverse.shape == keys.shape
     # inverse maps back: selected states reconstruct via first occurrence
     sel = hidden.reshape(-1, D)[keys]
@@ -1221,6 +1222,16 @@ def test_select_hidden_deduplicates_predictor_states_without_head():
     keys_flat = torch.tensor([5, 2, 5, 9], dtype=torch.long)
     hu2, inv2 = adapter.select_hidden(hidden.reshape(1, B * T, D), keys_flat)
     assert hu2.shape == (3, D) and torch.equal(hu2[inv2], hidden.reshape(1, B * T, D)[0][keys_flat])
+    # Preserve ordinary indexing semantics, including negative and empty keys.
+    negative = torch.tensor([-1, 0, -1, -B * T])
+    hu3, inv3 = adapter.select_hidden(hidden, negative)
+    assert torch.equal(hu3, hidden.reshape(-1, D)[torch.unique(negative)])
+    assert torch.equal(hu3[inv3], hidden.reshape(-1, D)[negative])
+    empty, empty_inverse = adapter.select_hidden(hidden, torch.empty(0, dtype=torch.long))
+    assert empty.shape == (0, D) and empty_inverse.shape == (0,)
+    for invalid in (B * T, -B * T - 1):
+        with pytest.raises(IndexError):
+            adapter.select_hidden(hidden, torch.tensor([invalid]))
     # bad inputs rejected
     with pytest.raises(ValueError, match="3D"):
         adapter.select_hidden(torch.zeros(4, 4), keys)

@@ -362,16 +362,8 @@ class ModelAdapter:
         if k.dim() != 1:
             raise ValueError(f"keys must be a 1D tensor of flat predictor keys, got shape {tuple(k.shape)}")
         hidden_flat = hidden.reshape(-1, hidden.shape[-1])
-        sel = hidden_flat[k]  # (S, D) selected predictor states
         uniq, inverse = torch.unique(k, return_inverse=True)
-        # first occurrence of each unique key -> deduplicated predictor states
-        # (float scatter: exact for indices < 2**24, MPS-safe)
-        n_sel = sel.shape[0]
-        firstf = torch.full((uniq.numel(),), float(n_sel), dtype=torch.float32, device=hidden.device)
-        firstf.scatter_reduce_(
-            0, inverse, torch.arange(n_sel, dtype=torch.float32, device=hidden.device), reduce="amin"
-        )
-        hidden_u = sel[firstf.to(torch.long)]  # (U, D) unique predictor states
+        hidden_u = hidden_flat[uniq]
         return hidden_u, inverse.reshape(-1)
 
 

@@ -1256,6 +1256,12 @@ def read_prepared_rust(
     if stats is not None:
         stats.backend = "rust"
         stats.rust_convert_seconds = time.perf_counter() - t0
+    return _from_rust_payload(payload, path, max_context=max_context,
+                              task_types=task_types, source=f"rust:{path}")
+
+
+def _from_rust_payload(payload, path, *, max_context, task_types, source):
+    """Finalize already decoded Rust columns without invoking the Python parser."""
     data = PreparedData(
         token_ids=[int(t) for t in payload["token_ids"]],
         row_offsets=[int(x) for x in payload["row_offsets"]],
@@ -1271,7 +1277,7 @@ def read_prepared_rust(
         options=[int(x) for x in payload["options"]],
         kinds=[""] * int(payload["n_rows"]),
     )
-    ds = PreparedDataset(data, task_types=task_types, source=f"rust:{path}", raw=Path(path).read_bytes())
+    ds = PreparedDataset(data, task_types=task_types, source=source, raw=Path(path).read_bytes())
     if task_types:
         ds.kinds = [task_types.get(t, "") for t in ds.tasks]
     # enforce max_context on the Rust path too (same compatibility check)
@@ -1313,33 +1319,11 @@ def read_prepared_via_cli(
     if stats is not None:
         stats.backend = "rust-cli"
         stats.rust_convert_seconds = time.perf_counter() - t0
-    data = PreparedData(
-        token_ids=[int(t) for t in payload["token_ids"]],
-        row_offsets=[int(x) for x in payload["row_offsets"]],
-        qid_idx=[int(x) for x in payload["qid_idx"]],
-        task_idx=[int(x) for x in payload["task_idx"]],
-        score_start=[int(x) for x in payload["score_start"]],
-        score_end=[int(x) for x in payload["score_end"]],
-        gold=[int(x) for x in payload["gold"]],
-        cropped=[int(x) for x in payload["cropped"]],
-        strings=[str(s) for s in payload["strings"]],
-        question_ids=[r["question_id"] for r in payload["rows"]],
-        tasks=[r["task"] for r in payload["rows"]],
-        options=[int(r["option"]) for r in payload["rows"]],
-        kinds=[""] * payload["n_rows"],
-    )
-    ds = PreparedDataset(data, task_types=task_types, source=f"rust-cli:{path}", raw=Path(path).read_bytes())
-    if task_types:
-        ds.kinds = [task_types.get(t, "") for t in ds.tasks]
-    if max_context is not None:
-        mx = int(ds.row_lengths().max()) if ds.n_rows else 0
-        if mx > max_context:
-            raise DataError(f"row length {mx} > max_context {max_context}: cache incompatible")
-    rust_digest = str(payload.get("content_digest", ""))
-    py_digest = ds.content_digest()
-    if rust_digest and rust_digest != py_digest:
-        raise DataError(f"Rust/Python content digest mismatch: {rust_digest} != {py_digest}")
-    return ds
+    payload["question_ids"] = [row["question_id"] for row in payload["rows"]]
+    payload["tasks"] = [row["task"] for row in payload["rows"]]
+    payload["options"] = [row["option"] for row in payload["rows"]]
+    return _from_rust_payload(payload, path, max_context=max_context,
+                              task_types=task_types, source=f"rust-cli:{path}")
 
 
 # ---------------------------------------------------------------------------

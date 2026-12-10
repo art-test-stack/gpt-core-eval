@@ -152,6 +152,7 @@ class DeviceMetadataCache:
     """
 
     def __init__(self) -> None:
+        # Retain at most eight configurations in FIFO order while reusing layer metadata.
         self._cache: dict = {}
         self.hits = 0
         self.misses = 0
@@ -171,6 +172,8 @@ class DeviceMetadataCache:
         self.misses += 1
         md = build_metadata(segments, positions, device=device)
         meta = get_sparse_metadata(segments, positions, head_dim=head_dim, window=window).to(device)
+        if len(self._cache) >= 8:
+            del self._cache[next(iter(self._cache))]
         self._cache[key] = (md, meta)
         return md, meta
 

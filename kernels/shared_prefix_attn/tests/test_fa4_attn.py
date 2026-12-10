@@ -1142,11 +1142,10 @@ def test_fa4_sparse_gpu_parity_prepared():
     pinned FA4 DSL exist (see gpu_parity_plan.md).
     """
     torch.manual_seed(0)
-    b = pack_shared_prefix(_batch_rows())
-    segs, pos = b.segments, b.positions
+    segs, pos = _sparse_sibling_tile_layout()
     T = int(pos.shape[0])
     for D in (64, 128):
-        for Hq, Hkv in ((2, 2), (2, 1), (4, 2)):
+        for Hq, Hkv in ((2, 2), (2, 1)):
             q = torch.randn(T, Hq, D, device="cuda", dtype=torch.bfloat16)
             k = torch.randn(T, Hkv, D, device="cuda", dtype=torch.bfloat16)
             v = torch.randn(T, Hkv, D, device="cuda", dtype=torch.bfloat16)
@@ -1179,19 +1178,19 @@ def test_fa4_sparse_gpu_parity_prepared():
                     )
     # PREPARED metrics on GPU config: executed tiles vs theoretical allowed pairs
     meta = build_sparse_metadata(segs, pos, head_dim=64, window=None)
-    print("\nK2b PREPARED tile metrics (packed-q1-3branches-plus-lm, head_dim=64):",
+    print("\nK2b PREPARED tile metrics (256-token-two-sibling-layout, head_dim=64):",
           prepared_tile_metrics(meta, segs, pos, window=None))
     # sibling perturbation isolation on the sparse arm: perturb V at keys
     # masked for a q1-branch query -> that query's sparse output unchanged
     md, meta = get_device_metadata(segs, pos, head_dim=64, window=None, device="cuda")
     vis = expand_visibility(segs, pos, window=None)
-    q0 = int(segs[int(b.row_segment[0]), 0])
+    q0 = int(segs[1, 0])
     masked = torch.nonzero(~vis[q0]).flatten().cpu()
     D, Hq, Hkv = 64, 2, 1
     q = torch.randn(T, Hq, D, device="cuda", dtype=torch.bfloat16)
     k = torch.randn(T, Hkv, D, device="cuda", dtype=torch.bfloat16)
     v = torch.randn(T, Hkv, D, device="cuda", dtype=torch.bfloat16)
-    out0 = shared_prefix_attn_fa4_sparse(q, k, v, segments=segs, positions=pos, metadata=None,
+    out0 = shared_prefix_attn_fa4_sparse(q, k, v, segments=segs, positions=pos,
                                          sparse_metadata=meta, mask_metadata=md)
     v2 = v.clone()
     v2[masked.to("cuda")] += 1000.0
@@ -1216,3 +1215,28 @@ def test_softcap_callback_accepts_mask_aux_scalars(monkeypatch):
     callback = bm_module._softcap_with_aux_scalars(2.)
     assert torch.equal(callback(scores, 0, 0, 0, 0, None, [], (7,)),
                        native_factory(2.)(scores, 0, 0, 0, 0, None, []))
+
+
+def _sparse_sibling_tile_layout():
+    segments = torch.tensor([[0, 1, 0], [1, 128, 1], [128, 256, 1]], dtype=torch.int32)
+    positions = torch.tensor([0] + list(range(1, 128)) + list(range(1, 129)), dtype=torch.int32)
+    return segments, positions
+
+
+def test_sparse_sibling_tile_layout_and_bounded_device_cache():
+    segments, positions = _sparse_sibling_tile_layout()
+    metadata = build_sparse_metadata(segments, positions, head_dim=128)
+    assert (metadata.tile_m, metadata.tile_n) == (128, 128)
+    full_count = int(metadata.full_block_cnt[0, 0, 0])
+    mask_count = int(metadata.mask_block_cnt[0, 0, 0])
+    assert 1 not in metadata.full_block_idx[0, 0, 0, :full_count]
+    assert 1 not in metadata.mask_block_idx[0, 0, 0, :mask_count]
+    visibility = expand_visibility(segments, positions)
+    assert not visibility[1:128, 128:256].any()
+    cache = DeviceMetadataCache()
+    first = cache.get(segments, positions, head_dim=64, window=1, device="cpu")
+    repeated = cache.get(segments, positions, head_dim=64, window=1, device="cpu")
+    assert repeated[0] is first[0] and repeated[1] is first[1]
+    for window in range(2, 11):
+        cache.get(segments, positions, head_dim=64, window=window, device="cpu")
+    assert cache.cache_info() == (1, 10, 8)

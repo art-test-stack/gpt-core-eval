@@ -717,6 +717,9 @@ class TorchScoringBackend:
     def lm_matches(self, hidden, head, pairs):
         return lm_match(hidden, head, pairs)
 
+    def lm_argmax(self, hidden, head):
+        return lm_argmax(hidden, head)
+
     def stats(self) -> dict:
         return {
             "backend": self.name,
@@ -917,13 +920,19 @@ class CudaScoringBackend:
         audit.event_scores = event_scores
         return event_scores
 
+    def lm_argmax(self, hidden, head):
+        head.validate()
+        if hidden.shape[0] == 0:
+            return torch.empty(0, dtype=torch.long, device=hidden.device)
+        return self.module.exact_lm_argmax(hidden, head.weight, **self._head_kwargs(head)).argmax
+
     def lm_matches(self, hidden, head, pairs):
         """Native LM greedy argmax per unique state (streamed, first index wins
         ties), matched against the actual targets — no repeated trunk pass."""
         head.validate()
         if pairs.shape[0] == 0:
             return torch.empty(0, dtype=torch.bool, device=hidden.device)
-        am = self.module.exact_lm_argmax(hidden, head.weight, **self._head_kwargs(head)).argmax
+        am = self.lm_argmax(hidden, head)
         s = torch.as_tensor(pairs[:, 0], dtype=torch.long, device=hidden.device)
         t = torch.as_tensor(pairs[:, 1], dtype=torch.long, device=hidden.device)
         return am[s] == t

@@ -198,6 +198,10 @@ class EvaluatorError(ValueError):
     """Evaluator input violates the C7 contract."""
 
 
+# At most 65,536 diagnostic scalars (256 KiB in FP32), across all ranks.
+_MAX_AUDIT_LOGIT_VALUES = 65_536
+
+
 # --------------------------------------------------------------------------- #
 # Result types (C7)                                                           #
 # --------------------------------------------------------------------------- #
@@ -386,7 +390,7 @@ class QuestionAudit:
     batch_rows: list[tuple[int, int]]  # (batch_idx, row_idx) per option
     event_nlls: list[float]      # per scored token, in span order
     greedy_tokens: list[int]     # per scored token, native argmax (lm decision trace)
-    selected_logits: Optional[list[list[float]]] = None  # per unique state, full vocab
+    selected_logits: Optional[list[list[float]]] = None  # tiny diagnostics only, full vocab per state
     option_ids: list[int] = field(default_factory=list)  # aligned with token_ids/score_spans
 
 
@@ -575,8 +579,9 @@ def _run_batches(
     pad_token_id: int,
     strategy: str,
     attn_backend,          # resolved by get_attention_backend (I1): .name + .op_for_batch
-    sc_backend,            # resolved by get_scoring_backend (I2): .event_scores/.lm_matches/.stats
+    sc_backend,            # resolved by get_scoring_backend (I2): .event_scores/.lm_argmax/.stats
     audit: bool,
+    capture_logits: bool,
 ):
     """Plan, execute and score all batches of this rank (ordinary or packed).
 
@@ -751,21 +756,24 @@ def _run_batches(
 
         if lm_parts:
             lm_pairs = torch.cat([p[2] for p in lm_parts], dim=0)
-            match = sc_backend.lm_matches(hidden_u, head, lm_pairs)  # native argmax on the same states; NO repeat trunk
+            lm_states, lm_inverse = torch.unique(lm_pairs[:, 0], sorted=True, return_inverse=True)
+            lm_predictions = sc_backend.lm_argmax(hidden_u[lm_states], head)[lm_inverse]
+            match = lm_predictions == lm_pairs[:, 1]
             counts.head_calls += 1
-            counts.projected_states += int(hidden_u.shape[0])
+            counts.projected_states += int(lm_states.numel())
             off = 0
             for qid, r, ev in lm_parts:
-                lm_records.append((qid, match[off : off + ev.shape[0]], ev[:, 0]))
+                lm_records.append((qid, match[off : off + ev.shape[0]], lm_predictions[off : off + ev.shape[0]]))
                 off += ev.shape[0]
 
         if audit:
-            native_logits = adapter.head(hidden_u)  # native selected-position head (audit only)
-            counts.head_calls += 1
-            counts.projected_states += int(hidden_u.shape[0])
-            batch_logits[bi] = native_logits
-            greedy = native_logits.argmax(dim=-1)
+            if capture_logits:
+                native_logits = adapter.head(hidden_u)  # bounded native-head diagnostics
+                counts.head_calls += 1
+                counts.projected_states += int(hidden_u.shape[0])
+                batch_logits[bi] = native_logits
             event_scores = scoring_audit.event_scores
+            lm_offset = 0
             for qid, members in groups.items():
                 part = audit_parts.setdefault(
                     qid, {"batch_rows": [], "spans": [], "options": [], "cropped": [],
@@ -777,9 +785,11 @@ def _run_batches(
                     part["spans"].append((m.score_start, m.score_end))
                     part["options"].append(m.option)
                     part["cropped"].append(m.cropped)
-                    part["logit_rows_by_batch"].append((bi, sorted({int(s) for s in inverse[a:b]})))
+                    if capture_logits:
+                        part["logit_rows_by_batch"].append((bi, sorted({int(s) for s in inverse[a:b]})))
                     if m.kind == "lm":
-                        part["greedy"].extend(int(g) for g in greedy[inverse[a:b]])
+                        part["greedy"].extend(lm_predictions[lm_offset : lm_offset + b - a].tolist())
+                        lm_offset += b - a
             if event_scores is not None:
                 for qid, off, n in audit_slices:
                     audit_parts[qid]["nlls"].extend(float(x) for x in event_scores[off : off + n])
@@ -1346,6 +1356,9 @@ def evaluate(
     sc_backend = get_scoring_backend(scoring_backend, device=dev, strict=strict)
     head = _native_head(adapter, compute_dtype)
 
+    capture_logits = audit and (
+        int((ds.score_end - ds.score_start).sum()) * adapter.vocab_size <= _MAX_AUDIT_LOGIT_VALUES
+    )
     # -- run with eval mode set and state restored on normal/exceptional exit - #
     with adapter.eval_mode(), torch.no_grad():
         (
@@ -1362,7 +1375,7 @@ def evaluate(
             adapter, head, rows,
             device=dev, max_rows=max_rows, max_context=ctx, max_width=packed_width or ctx,
             pad_token_id=bos, strategy=strategy,
-            attn_backend=attn_backend, sc_backend=sc_backend, audit=audit,
+            attn_backend=attn_backend, sc_backend=sc_backend, audit=audit, capture_logits=capture_logits,
         )
     backend_detail = attn_backend.stats()
     scoring_detail = sc_backend.stats()

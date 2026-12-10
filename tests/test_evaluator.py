@@ -247,6 +247,49 @@ def stock_reference(model, tok, ds):
 # --------------------------------------------------------------------------- #
 
 
+def test_mixed_batch_projects_only_lm_states_for_greedy(prepared, model, tok, monkeypatch):
+    from core_eval.scoring import NativeHead
+
+    lm_row = next(r for r in prepared.rows() if r.kind == "lm")
+    lm_count = lm_row.score_end - lm_row.score_start
+    with torch.no_grad():
+        logits = model(torch.tensor([lm_row.token_ids])).logits
+    expected = logits.argmax(-1)[0, lm_row.score_start - 1:lm_row.score_end - 1].tolist()
+    calls = []
+    project = NativeHead.project
+
+    def recording_project(self, hidden, rows=None):
+        calls.append(hidden.shape[0])
+        return project(self, hidden, rows)
+
+    monkeypatch.setattr(NativeHead, "project", recording_project)
+    result = evaluate(model, tok, prepared, device="cpu", max_rows=4, audit=True)
+    assert calls[-1] == lm_count
+    events = sum(r.score_end - r.score_start for r in prepared.rows())
+    assert result.counts.projected_states == events * 2 + lm_count
+    record = next(a for a in result.audit if a.kind == "lm")
+    assert record.greedy_tokens == expected
+    assert record.correct == (expected == list(lm_row.token_ids[lm_row.score_start:lm_row.score_end]))
+
+
+@pytest.mark.parametrize("vocab, capture", [(4096, True), (4097, False)])
+def test_full_logit_audit_is_bounded(tmp_path, tok, vocab, capture):
+    rows = [dict(task="lmq", question_id="lmq/0", source_index=0, type="lm", prompt="ctx",
+                 choices=[], gold=-1, full="ctx" + "a" * 16, demo_ids=[], delimiter=" ")]
+    tasks = [dict(task="lmq", type="lm", dataset_uri="lm.jsonl", N_t=1,
+                  n_selected=1, random_baseline=0.0)]
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
+    model = make_model(vocab=vocab)
+    result = evaluate(model, tok, ds, device="cpu", audit=True)
+    record = result.audit[0]
+    assert (record.selected_logits is not None) == capture
+    assert len(record.greedy_tokens) == len(record.event_nlls) == 16
+    assert record.token_ids == [list(ds.row(0).token_ids)]
+    assert record.score_spans == [(4, 20)]
+    assert result.counts.head_calls == 2 + int(capture)
+
+
 @pytest.mark.parametrize("strategy", ["ordinary", "packed"])
 def test_gptlab_bf16_native_tie_uses_activation_precision(tmp_path, tok, monkeypatch, strategy):
     from test_model import make_gptlab_model
@@ -501,7 +544,8 @@ def test_single_vs_cross_question_batching_identical(prepared, model, tok):
     n_events = sum(r.score_end - r.score_start for r in prepared.rows())
     assert exp_u == n_events  # ordinary: every selected (row, col) is a distinct state
     # audit=True adds one native head call per batch; lm adds one lm_match per lm batch
-    assert r4.counts.projected_states == exp_u * 2 + 16  # 2 batches + lm_match(16 states) + audit head
+    lm_states = sum(r.score_end - r.score_start for r in prepared.rows() if r.kind == "lm")
+    assert r4.counts.projected_states == exp_u * 2 + lm_states
     assert r4.counts.projected_states < r4.counts.rows * r4.counts.max_width
     print(f"batching: batches/forwards r4={r4.counts.batches} r3={r3.counts.batches} r1={r1.counts.batches}, "
           f"core identical {r4.core:.6f}")
@@ -707,7 +751,8 @@ def test_max_rows_bound_and_forward_counts(prepared, model, tok):
     n_events = sum(row.score_end - row.score_start for row in prepared.rows())
     # head projects only selected predictor states (unique per row/col in ordinary),
     # never the full padded (rows x width) grid
-    assert r.counts.projected_states == n_events + 9  # + lm_match re-projects batch-4's 9 states
+    lm_states = sum(row.score_end - row.score_start for row in prepared.rows() if row.kind == "lm")
+    assert r.counts.projected_states == n_events + lm_states
     assert r.counts.projected_states < r.counts.rows * r.counts.max_width
 
 
@@ -1195,10 +1240,8 @@ def test_packed_vs_ordinary_vs_native_rows_hf(prepared, model, tok):
             lm_batches += 1
     n_uniq = sum(uniq_per_batch)
     # score_questions per batch + lm_match per lm batch + audit native head per batch
-    assert r_pk.counts.projected_states == n_uniq * 2 + sum(uniq_per_batch[i] for i in range(len(batches))
-                                                             if any(batches[i].row_meta[r].kind == "lm"
-                                                                    and batches[i].row_meta[r].score_end > batches[i].row_meta[r].score_start
-                                                                    for r in range(batches[i].n_rows)))
+    lm_states = sum(row.score_end - row.score_start for row in prepared.rows() if row.kind == "lm")
+    assert r_pk.counts.projected_states == n_uniq * 2 + lm_states
     assert r_pk.counts.head_calls == len(batches) + lm_batches + len(batches)
     assert r_pk.counts.projected_states < r_pk.counts.rows * r_pk.counts.max_width
 

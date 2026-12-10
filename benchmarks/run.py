@@ -208,6 +208,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
@@ -1076,16 +1077,21 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         rows_by_q.setdefault(r.question_id, []).append(r)
 
     audits = {}
+    malformed_arms = set()
     for name, res in results.items():
         recs = res.audit or []
         audits[name] = {a.question_id: a for a in recs}
         # -- ID audit: missing/duplicate question IDs FAIL ------------------- #
         ids = [a.question_id for a in recs]
-        dup = sorted({q for q in ids if ids.count(q) > 1})
+        dup = sorted(q for q, count in Counter(ids).items() if count > 1)
         if dup:
             failures.append(f"arm {name}: duplicate question IDs in audit: {dup[:5]}")
         evaluated = set(ids)
         skipped = {s["question_id"] for s in res.skipped}
+        unexpected = sorted((evaluated | skipped) - set(qids))
+        overlap = sorted(evaluated & skipped)
+        if unexpected or overlap:
+            failures.append(f"arm {name}: unexpected IDs {unexpected[:5]} or evaluated/skipped overlap {overlap[:5]}")
         missing = sorted(set(qids) - evaluated - skipped)
         if missing:
             failures.append(f"arm {name}: missing question IDs: {missing[:5]}")
@@ -1096,23 +1102,38 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         # -- token IDs + score spans vs prepared rows (post-crop expected) --- #
         bad_tok = bad_span = 0
         for qid, rec in audits[name].items():
-            exp = sorted(tuple(r.token_ids) for r in rows_by_q.get(qid, []))
-            got = sorted(tuple(t) for t in rec.token_ids)
-            if got != exp:
+            expected_rows = rows_by_q.get(qid, [])
+            expected = [(r.option, tuple(r.token_ids), (r.score_start, r.score_end))
+                        for r in expected_rows]
+            lengths = (len(rec.option_ids), len(rec.token_ids), len(rec.score_spans), len(rec.batch_rows))
+            if any(length != len(expected) for length in lengths):
                 bad_tok += 1
-            exp_spans = sorted((r.score_start, r.score_end) for r in rows_by_q.get(qid, []))
-            got_spans = sorted(tuple(s) for s in rec.score_spans)
-            if got_spans != exp_spans:
+                malformed_arms.add(name)
+                continue
+            actual = [(option, tuple(tokens), tuple(span)) for option, tokens, span
+                      in zip(rec.option_ids, rec.token_ids, rec.score_spans)]
+            if actual != expected:
+                bad_tok += 1
+            if expected_rows and (rec.task, rec.kind, rec.gold) != (
+                expected_rows[0].task, expected_rows[0].kind, expected_rows[0].gold
+            ):
                 bad_span += 1
+            expected_events = sum(end - start for _, _, (start, end) in expected)
+            if (len(rec.event_nlls) != expected_events
+                or len(rec.option_scores) != len(expected)
+                or not all(math.isfinite(x) for x in rec.event_nlls + rec.option_scores)):
+                failures.append(f"arm {name}: invalid score lengths or nonfinite values for {qid}")
         if bad_tok:
-            failures.append(f"arm {name}: token-ID mismatch vs prepared rows on {bad_tok} questions")
+            failures.append(f"arm {name}: ordered option/token/span identity mismatch vs prepared rows on {bad_tok} questions")
         if bad_span:
-            failures.append(f"arm {name}: score-span mismatch vs prepared rows on {bad_span} questions")
+            failures.append(f"arm {name}: task/kind/gold mismatch vs prepared rows on {bad_span} questions")
         checks.setdefault("token_span_audit", {})[name] = {
             "questions_token_mismatch": bad_tok, "questions_span_mismatch": bad_span}
 
     # -- logical positions + planned layout bounds (non-sharded arms) -------- #
     for name, res in results.items():
+        if name in malformed_arms:
+            continue
         spec = ARM_SPECS[name]
         if spec["kind"] == "packed":
             # re-plan with the SAME limits evaluate() used and audit the actual
@@ -1150,6 +1171,8 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
                 for k, (bi, r) in enumerate(rec.batch_rows):
                     b = batches[bi]
                     m = b.row_meta[r]
+                    if m.option != rec.option_ids[k]:
+                        trace_bad += 1
                     s, e, pl = (int(x) for x in b.segments[m.segment])
                     toks = (b.input_ids[:pl].tolist() + b.input_ids[s:e].tolist()) \
                         if pl > 0 else b.input_ids[s:e].tolist()
@@ -1185,6 +1208,8 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
             for k, (bi, r) in enumerate(rec.batch_rows):
                 b = batches[bi]
                 L = int(b.attention_mask[r].sum().item())
+                if b.row_meta[r].option != rec.option_ids[k]:
+                    trace_bad += 1
                 if b.input_ids[r, :L].tolist() != rec.token_ids[k]:
                     trace_bad += 1
                 if tuple(rec.score_spans[k]) != (b.row_meta[r].score_start, b.row_meta[r].score_end):
@@ -1225,11 +1250,22 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
                 lm_total += 1
                 if a.greedy_tokens == b.greedy_tokens:
                     lm_match += 1
+            if (a.task, a.kind, a.gold, a.option_ids, a.token_ids, a.score_spans) != (
+                b.task, b.kind, b.gold, b.option_ids, b.token_ids, b.score_spans
+            ):
+                failures.append(f"parity {baseline} vs {name}: ordered input mismatch for {qid}")
+            if len(a.option_scores) != len(b.option_scores) or len(a.event_nlls) != len(b.event_nlls):
+                failures.append(f"parity {baseline} vs {name}: score length mismatch for {qid}")
+                continue
+            for x, y in zip(a.event_nlls, b.event_nlls):
+                max_nll = max(max_nll, abs(x - y))
             for x, y in zip(a.option_scores, b.option_scores):
                 max_nll = max(max_nll, abs(x - y))
         agreement = winners_ok / n if n else float("nan")
         lm_agreement = lm_match / lm_total if lm_total else float("nan")
         core_drift = abs(results[baseline].core - res.core)
+        if set(results[baseline].per_task) != set(res.per_task):
+            failures.append(f"parity {baseline} vs {name}: different task sets")
         task_counts_equal = {
             t: (results[baseline].per_task[t].n_evaluated, results[baseline].per_task[t].n_correct)
             == (res.per_task[t].n_evaluated, res.per_task[t].n_correct)

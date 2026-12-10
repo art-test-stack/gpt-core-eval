@@ -617,7 +617,8 @@ def test_audit_option_ids_follow_token_and_span_order(prepared, model, tok, mode
         from benchmarks.reference import native_reference
         result = native_reference(ModelAdapter(model, tok), prepared, max_rows=1, audit=True)
     else:
-        result = evaluate(model, tok, prepared, device="cpu", max_rows=1, scoring=mode, audit=True)
+        result = evaluate(model, tok, prepared, device="cpu", max_rows=1, scoring=mode,
+                          strategy="packed" if mode == "rank" else "ordinary", audit=True)
     for record in result.audit:
         rows = [r for r in prepared.rows() if r.question_id == record.question_id]
         assert list(zip(record.option_ids, record.token_ids, record.score_spans)) == [
@@ -675,6 +676,16 @@ def test_nonfinite_scores_rejected(prepared, model, tok, strategy, value):
     with pytest.raises(EvaluatorError, match="nonfinite"):
         evaluate(model, tok, prepared, device="cpu", strategy=strategy,
                  attention_backend="torch")
+
+
+@pytest.mark.parametrize("scoring", ["exact", "rank"])
+def test_scoring_rejects_target_in_padded_vocab(prepared, model, tok, scoring):
+    from core_eval.scoring import ScoringError
+
+    model.config.vocab_size = 127  # embedding/head storage still has 128 rows
+    prepared.token_ids[int(prepared.row_offsets[1]) - 1] = 127
+    with pytest.raises(ScoringError, match="target.*trimmed valid vocab"):
+        evaluate(model, tok, prepared, device="cpu", strategy="packed", scoring=scoring)
 
 
 def test_stock_parity_native_attention(prepared, model, tok):

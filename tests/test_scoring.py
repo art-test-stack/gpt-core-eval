@@ -373,6 +373,10 @@ def test_heterogeneous_questions_empty_cases_and_bounds():
     # state bounds
     with pytest.raises(ScoringError, match="state"):
         token_nll(hidden, head, ev((3, 0)))
+    # Bounds validation precedes rank eligibility, including multi-token options.
+    bad = QuestionSpec("bad", (OptionEvents(0, ev((3, 0), (0, 0))),))
+    with pytest.raises(ScoringError, match="state"):
+        score_questions(hidden, head, [bad], mode="rank")
 
 
 def test_first_option_wins_exact_tie():

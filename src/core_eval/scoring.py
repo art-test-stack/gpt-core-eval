@@ -473,44 +473,22 @@ class ScoringResult:
         return self.winners.tolist()
 
 
-def _flatten_events(specs: Sequence[QuestionSpec], device, head: NativeHead):
-    """Flatten per-question option events into batch-wide ``(E, 2)`` pairs.
-
-    Returns ``(all_pairs, slot, qidx_of_slot, counts, n_slots)`` where ``slot``
-    maps each event to its flattened option slot and ``counts`` is the per-slot
-    scored-token count (in ``head.output_dtype``).
-    """
-    flat_pairs: list[torch.Tensor] = []
-    slot_of_event: list[int] = []
-    qidx_of_slot: list[int] = []
-    n_slots = 0
-    for qi, q in enumerate(specs):
-        for opt in q.options:
-            ev = opt.events
-            if ev.shape[0] > 0:
-                flat_pairs.append(ev)
-            for _ in range(ev.shape[0]):
-                slot_of_event.append(n_slots)
-            qidx_of_slot.append(qi)
-            n_slots += 1
-    if flat_pairs:
-        all_pairs = torch.cat(flat_pairs, dim=0).to(device)
-    else:
-        all_pairs = torch.empty(0, 2, dtype=torch.long, device=device)
-    counts = torch.tensor(
-        [opt.events.shape[0] for q in specs for opt in q.options],
-        dtype=head.output_dtype,
-        device=device,
-    )
-    slot = torch.tensor(slot_of_event, dtype=torch.long, device=device)
-    return all_pairs, slot, qidx_of_slot, counts, n_slots
+def _flatten_events(specs: Sequence[QuestionSpec], device):
+    """Preserve question/option/event order when lowering the public specs."""
+    options = [opt for q in specs for opt in q.options]
+    lengths = [opt.events.shape[0] for opt in options]
+    nonempty = [opt.events for opt in options if opt.events.shape[0] > 0]
+    pairs = (torch.cat(nonempty, dim=0).to(device) if nonempty
+             else torch.empty(0, 2, dtype=torch.long, device=device))
+    qidx_of_slot = [qi for qi, q in enumerate(specs) for _ in q.options]
+    return pairs, lengths, qidx_of_slot
 
 
-def _validate_rank_mode(specs, all_pairs, counts, slot, qidx_of_slot, n_slots, device) -> None:
+def _validate_rank_mode(specs, all_pairs, lengths, qidx_of_slot, device) -> None:
     """Rank-mode validation with a constant number of scalar host reads (no
     per-option sync): every option must have exactly one event and, per
     question, all options must share one predictor state."""
-    if counts.numel() > 0 and not bool((counts == 1).all()):
+    if any(n != 1 for n in lengths):
         for q in specs:
             for opt in q.options:
                 if opt.events.shape[0] != 1:
@@ -518,9 +496,8 @@ def _validate_rank_mode(specs, all_pairs, counts, slot, qidx_of_slot, n_slots, d
                         f"rank mode is only valid for single-token options; question {q.question_id!r} "
                         f"option {opt.option} has {opt.events.shape[0]} scored tokens — use mode='exact'"
                     )
-    if n_slots > 0 and all_pairs.shape[0] > 0:
-        slot_state = torch.empty(n_slots, dtype=torch.long, device=device)
-        slot_state[slot] = all_pairs[:, 0]
+    if lengths:
+        slot_state = all_pairs[:, 0]  # exactly one event per option after the check above
         q_of_slot = torch.tensor(qidx_of_slot, dtype=torch.long, device=device)
         n_q = len(specs)
         big = torch.iinfo(torch.long).max
@@ -569,27 +546,31 @@ def _torch_event_scores(
     return event_scores
 
 
-def _reduce_events(specs, event_scores, counts, slot, n_slots, head: NativeHead, mode: str):
-    """Reduce per-event scores to per-option means and on-device winners.
-
-    Shared by every scoring backend (I2: no reduction fork).  First option wins
-    an exact tie; empty spans score NaN and never win unless all are empty.
-    """
-    sums = torch.zeros(n_slots, dtype=head.output_dtype, device=event_scores.device)
-    if n_slots > 0 and event_scores.shape[0] > 0:
+def _score_option_means(backend, hidden, head, pairs, lengths, *, mode, audit):
+    """Score ordered flat events and reduce them to option means on device."""
+    counts = torch.tensor(lengths, dtype=head.output_dtype, device=hidden.device)
+    slot = torch.tensor([i for i, n in enumerate(lengths) for _ in range(n)],
+                        dtype=torch.long, device=hidden.device)
+    event_scores = backend.event_scores(hidden, head, pairs, mode=mode, audit=audit)
+    sums = torch.zeros(counts.numel(), dtype=head.output_dtype, device=event_scores.device)
+    if sums.numel() > 0 and event_scores.shape[0] > 0:
         sums.index_add_(0, slot, event_scores)
     with torch.no_grad():
-        means = sums / counts  # 0/0 -> NaN for empty spans (never a winner unless all empty)
+        return sums / counts  # empty option: 0/0 -> NaN
+
+
+def _question_winners(specs, means):
+    """Standalone winners are option positions; the first position wins ties."""
     option_scores: list[torch.Tensor] = []
     winner_parts: list[torch.Tensor] = []
     offset = 0
-    inf = torch.tensor(float("inf"), dtype=head.output_dtype, device=event_scores.device)
+    inf = torch.tensor(float("inf"), dtype=means.dtype, device=means.device)
     for q in specs:
         n = len(q.options)
         s = means[offset : offset + n]
         option_scores.append(s)
         if n == 0:
-            winner_parts.append(torch.tensor([-1], dtype=torch.long, device=event_scores.device))
+            winner_parts.append(torch.tensor([-1], dtype=torch.long, device=means.device))
         else:
             decision = torch.where(torch.isnan(s), inf, s)
             winner_parts.append(decision.argmin().to(torch.long).reshape(1))
@@ -597,9 +578,16 @@ def _reduce_events(specs, event_scores, counts, slot, n_slots, head: NativeHead,
     winners = (
         torch.cat(winner_parts)
         if winner_parts
-        else torch.empty(0, dtype=torch.long, device=event_scores.device)
+        else torch.empty(0, dtype=torch.long, device=means.device)
     )
     return option_scores, winners
+
+
+def _validate_scoring_hidden(hidden, head):
+    head.validate()
+    if not isinstance(hidden, torch.Tensor) or hidden.dim() != 2 or not torch.is_floating_point(hidden):
+        raise ScoringError("hidden must be a 2D floating tensor (U, d) of unique predictor states")
+    return hidden.shape[0]
 
 
 def score_questions_backend(
@@ -625,19 +613,16 @@ def score_questions_backend(
     """
     if mode not in ("exact", "rank"):
         raise ScoringError(f"mode must be 'exact' or 'rank', got {mode!r}")
-    head.validate()
-    if not isinstance(hidden, torch.Tensor) or hidden.dim() != 2 or not torch.is_floating_point(hidden):
-        raise ScoringError("hidden must be a 2D floating tensor (U, d) of unique predictor states")
-    u = hidden.shape[0]
+    u = _validate_scoring_hidden(hidden, head)
     if audit is None:
         audit = ScoringAudit()
     specs = list(questions)
-    all_pairs, slot, qidx_of_slot, counts, n_slots = _flatten_events(specs, hidden.device, head)
+    all_pairs, lengths, qidx_of_slot = _flatten_events(specs, hidden.device)
     all_pairs = _as_pairs(all_pairs, u, head, name="question events")
     if mode == "rank":
-        _validate_rank_mode(specs, all_pairs, counts, slot, qidx_of_slot, n_slots, hidden.device)
-    event_scores = backend.event_scores(hidden, head, all_pairs, mode=mode, audit=audit)
-    option_scores, winners = _reduce_events(specs, event_scores, counts, slot, n_slots, head, mode)
+        _validate_rank_mode(specs, all_pairs, lengths, qidx_of_slot, hidden.device)
+    means = _score_option_means(backend, hidden, head, all_pairs, lengths, mode=mode, audit=audit)
+    option_scores, winners = _question_winners(specs, means)
     return ScoringResult(
         kind=RESULT_NLL if mode == "exact" else RESULT_RANKING_PROXY,
         question_ids=tuple(q.question_id for q in specs),
@@ -669,7 +654,8 @@ def score_questions(
 
     This is the S1 Torch/native reference backend
     (:class:`TorchScoringBackend`); see :func:`score_questions_backend` for the
-    backend-pluggable entry point used by the evaluator (I2).
+    backend-pluggable question entry point. The evaluator uses the same flat
+    event/option-mean reducer without constructing public question specs.
 
     All reductions happen on device; no per-option host sync occurs.  Audit
     counters (including ``n_lse``) are recorded on the optional ``audit``.

@@ -57,7 +57,7 @@ shared-prefix packed differ only in the L1 layout planner):
    deduplicated by :meth:`core_eval.model.ModelAdapter.select_hidden` (a
    shared predictor — e.g. the final shared-prompt token serving every
    single-token option — is projected once), then scored by
-   :func:`core_eval.scoring.score_questions_backend` with the resolved
+   the shared flat event/option-mean reducer with the resolved
    ``scoring_backend`` (I2, TODO §11) over the native head contract
    (:class:`core_eval.scoring.NativeHead` built from the adapter
    capabilities), ``mode="exact"``: one LSE per unique predictor state,
@@ -169,12 +169,12 @@ from .layout import (
 from .model import ModelAdapter
 from .scoring import (
     NativeHead,
-    OptionEvents,
-    QuestionSpec,
     SCORING_BACKENDS,
     ScoringAudit,
     get_scoring_backend,
-    score_questions_backend,
+    _as_pairs,
+    _score_option_means,
+    _validate_scoring_hidden,
 )
 
 __all__ = [
@@ -744,7 +744,7 @@ def _run_batches(
         for r in row_slice:
             groups.setdefault(batch.row_meta[r].question_id, []).append(r)
 
-        specs: list[QuestionSpec] = []
+        event_pairs = torch.stack([inverse, targets], dim=1)
         mode_by_q: dict[str, str] = {}
         lm_parts: list[tuple[str, int, torch.Tensor]] = []  # (qid, row, events)
         for qid, members in groups.items():
@@ -757,15 +757,10 @@ def _run_batches(
                 and len({int(batch.score_map[r][0, 0]) for r in members}) == 1
             )
             mode_by_q[qid] = "rank" if eligible else "exact"
-            opts: list[OptionEvents] = []
             for r in members:
-                m = batch.row_meta[r]
-                a, b = row_slice[r]
-                ev = torch.stack([inverse[a:b], targets[a:b]], dim=1)
-                opts.append(OptionEvents(option=m.option, events=ev))
-                if m.kind == "lm":
-                    lm_parts.append((qid, r, ev))
-            specs.append(QuestionSpec(question_id=qid, options=tuple(opts)))
+                if batch.row_meta[r].kind == "lm":
+                    a, b = row_slice[r]
+                    lm_parts.append((qid, r, event_pairs[a:b]))
 
         # Both modes use the existing scoring op. Exact normalization sees only
         # its referenced states when a candidate-only group shares the batch.
@@ -775,43 +770,43 @@ def _run_batches(
         nlls_by_q: dict[str, torch.Tensor] = {}
         score_kind_by_q: dict[str, str] = {}
         for mode in ("exact", "rank"):
-            pass_specs = [q for q in specs if mode_by_q[q.question_id] == mode]
-            if not pass_specs:
+            pass_rows = [r for qid, members in groups.items() if mode_by_q[qid] == mode for r in members]
+            if not pass_rows:
                 continue
+            lengths = [row_slice[r][1] - row_slice[r][0] for r in pass_rows]
+            pairs = (event_pairs if pass_rows == list(row_slice) else
+                     torch.cat([event_pairs[slice(*row_slice[r])] for r in pass_rows]))
             pass_hidden = hidden_u
             if has_rank:
-                states = torch.unique(torch.cat([o.events[:, 0] for q in pass_specs for o in q.options]))
+                states = torch.unique(pairs[:, 0])
                 pass_hidden = hidden_u[states]
-                compact = []
-                for q in pass_specs:
-                    options = []
-                    for o in q.options:
-                        pairs = torch.stack([torch.searchsorted(states, o.events[:, 0].contiguous()), o.events[:, 1]], dim=1)
-                        options.append(OptionEvents(option=o.option, events=pairs))
-                    compact.append(QuestionSpec(question_id=q.question_id, options=tuple(options)))
-                pass_specs = compact
+                pairs = torch.stack([torch.searchsorted(states, pairs[:, 0].contiguous()), pairs[:, 1]], dim=1)
+            n_states = _validate_scoring_hidden(pass_hidden, head)
+            pairs = _as_pairs(pairs, n_states, head, name="question events")
             scoring_audit.greedy_states = None
             if mode == "exact" and lm_pairs is not None and sc_backend.name == "torch":
                 scoring_audit.greedy_states = (
                     torch.searchsorted(states, lm_pairs[:, 0].contiguous()) if has_rank else lm_pairs[:, 0]
                 )
-            res = score_questions_backend(sc_backend, pass_hidden, head, pass_specs,
-                                          mode=mode, audit=scoring_audit)
+            means = _score_option_means(sc_backend, pass_hidden, head, pairs, lengths,
+                                        mode=mode, audit=scoring_audit)
             if mode == "exact" and scoring_audit.greedy_states is not None:
                 lm_predictions = scoring_audit.greedy_tokens
             counts.head_calls += 1
             counts.projected_states += int(pass_hidden.shape[0])
+            for r, score in zip(pass_rows, means):
+                m = batch.row_meta[r]
+                kind = batch.row_meta[groups[m.question_id][0]].kind
+                option_records.append((m.question_id, m.option, kind, score.reshape(1)))
             if audit:
                 offset = 0
-            for q, scores in zip(pass_specs, res.option_scores):
-                kind = batch.row_meta[groups[q.question_id][0]].kind
-                for option, score in zip(q.options, scores):
-                    option_records.append((q.question_id, option.option, kind, score.reshape(1)))
-                if audit:
-                    score_kind_by_q[q.question_id] = res.kind
-                    n = sum(o.events.shape[0] for o in q.options)
-                    if res.kind == "nll":
-                        nlls_by_q[q.question_id] = scoring_audit.event_scores[offset : offset + n]
+                for qid, members in groups.items():
+                    if mode_by_q[qid] != mode:
+                        continue
+                    score_kind_by_q[qid] = "nll" if mode == "exact" else "ranking_proxy"
+                    n = sum(row_slice[r][1] - row_slice[r][0] for r in members)
+                    if mode == "exact":
+                        nlls_by_q[qid] = scoring_audit.event_scores[offset : offset + n]
                     offset += n
 
         if lm_pairs is not None:

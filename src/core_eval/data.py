@@ -1031,7 +1031,7 @@ class PreparedDataset:
             raise DataError(f"{logical} logical tokens > max_tokens {max_tokens}")
         n = len(idx)
         input_ids = torch.full((n, width), int(pad_token_id), dtype=torch.int32)
-        positions = torch.zeros((n, width), dtype=torch.int32)
+        positions = torch.arange(width, dtype=torch.int32).repeat(n, 1)
         mask = torch.zeros((n, width), dtype=torch.bool)
         spans = torch.zeros((n, 2), dtype=torch.int32)
         meta: list[RowMeta] = []
@@ -1039,8 +1039,6 @@ class PreparedDataset:
             L = lens[r]
             a, b = int(self.row_offsets[i]), int(self.row_offsets[i + 1])
             input_ids[r, :L] = self.token_ids[a:b]
-            positions[r, :L] = torch.arange(L, dtype=torch.int32)
-            positions[r, L:] = L  # pads sit past the last valid position
             mask[r, :L] = True
             spans[r, 0] = int(self.score_start[i])
             spans[r, 1] = int(self.score_end[i])

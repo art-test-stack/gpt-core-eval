@@ -1196,7 +1196,10 @@ def read_prepared_rust(
             stats.backend = "python"
             stats.fallback_reason = f"rust extension unavailable: {e}"
         return read_prepared(path, max_context=max_context, task_types=task_types)
-    payload = mod.read(str(path))  # dict of flat lists + digests, converted in Rust
+    try:
+        payload = mod.read(str(path))  # dict of flat lists + digests, converted in Rust
+    except ValueError as e:
+        raise DataError(f"cannot read prepared cache {path}: {e}") from e
     if stats is not None:
         stats.backend = "rust"
         stats.rust_convert_seconds = time.perf_counter() - t0

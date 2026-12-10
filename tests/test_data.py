@@ -74,7 +74,10 @@ from core_eval.layout import plan_ordinary
 REPO = Path(__file__).resolve().parents[1]
 RUST_BIN = Path(os.environ.get("CORE_EVAL_RUST_BIN", REPO / ".tmp/codex/d2/cargo-target/release/corebin-dump"))
 RUST_MODULE_DIR = os.environ.get("CORE_EVAL_RUST_MODULE_DIR", str(REPO / ".tmp/codex/d2"))
-RUST_MODULE_SO = Path(RUST_MODULE_DIR) / "corebin_py.so"
+RUST_EXTENSION = ".pyd" if sys.platform == "win32" else ".so"
+RUST_LIBRARY = {"darwin": "libcorebin_py.dylib", "win32": "corebin_py.dll"}.get(
+    sys.platform, "libcorebin_py.so")
+RUST_MODULE_SO = Path(RUST_MODULE_DIR) / ("corebin_py" + RUST_EXTENSION)
 
 
 # ---------------------------------------------------------------------------
@@ -636,15 +639,16 @@ def rust_module():
         env = dict(os.environ)
         env["CARGO_TARGET_DIR"] = str(REPO / ".tmp/codex/d2/cargo-target-py")
         env["PYO3_PYTHON"] = sys.executable
-        env["RUSTFLAGS"] = ("-C link-args=-undefined -C link-args=dynamic_lookup "
-                            "-C link-args=-Wl,-platform_version,macos,14.0,14.0")
+        if sys.platform == "darwin":
+            env["RUSTFLAGS"] = ("-C link-args=-undefined -C link-args=dynamic_lookup "
+                                "-C link-args=-Wl,-platform_version,macos,14.0,14.0")
         try:
             subprocess.run(
                 ["cargo", "build", "--release", "--offline", "--manifest-path",
                  str(REPO / "rust/corebin_py/Cargo.toml")],
                 env=env, check=True, capture_output=True, timeout=900,
             )
-            dylib = REPO / ".tmp/codex/d2/cargo-target-py/release/libcorebin_py.dylib"
+            dylib = REPO / ".tmp/codex/d2/cargo-target-py/release" / RUST_LIBRARY
             if dylib.is_file():
                 shutil.copy(dylib, RUST_MODULE_SO)
                 return Path(RUST_MODULE_DIR)
@@ -887,22 +891,23 @@ def d3_rust_bin():
 @pytest.fixture(scope="session")
 def d3_rust_module():
     """Importable corebin_py extension built into .tmp/codex/d3."""
-    so = D3_TMP / "corebin_py.so"
+    so = D3_TMP / ("corebin_py" + RUST_EXTENSION)
     if so.is_file():
         return D3_TMP
     if shutil.which("cargo"):
         env = dict(os.environ)
         env["CARGO_TARGET_DIR"] = str(D3_TMP / "cargo-target-py")
         env["PYO3_PYTHON"] = sys.executable
-        env["RUSTFLAGS"] = ("-C link-args=-undefined -C link-args=dynamic_lookup "
-                            "-C link-args=-Wl,-platform_version,macos,14.0,14.0")
+        if sys.platform == "darwin":
+            env["RUSTFLAGS"] = ("-C link-args=-undefined -C link-args=dynamic_lookup "
+                                "-C link-args=-Wl,-platform_version,macos,14.0,14.0")
         try:
             subprocess.run(
                 ["cargo", "build", "--release", "--offline", "--manifest-path",
                  str(REPO / "rust/corebin_py/Cargo.toml")],
                 env=env, check=True, capture_output=True, timeout=900,
             )
-            dylib = D3_TMP / "cargo-target-py" / "release" / "libcorebin_py.dylib"
+            dylib = D3_TMP / "cargo-target-py" / "release" / RUST_LIBRARY
             if dylib.is_file():
                 shutil.copy(dylib, so)
                 return D3_TMP
@@ -1496,3 +1501,19 @@ def test_manifest_cap_must_match_config_before_cache(tmp_path, tok, config, vali
         load_prepared(artifact, config, tokenizer=tok, cache_dir=cache, stats=stats)
     assert stats.fingerprint == ""
     assert stats.tokenize_calls == 0
+
+
+def test_strict_rust_rebuilds_corrupt_cache(rust_module, artifact, tok, tmp_path, monkeypatch):
+    monkeypatch.setenv("CORE_EVAL_RUST_MODULE_DIR", str(rust_module))
+    cache = tmp_path / "cache"
+    expected = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache)
+    next(cache.glob("*.corebin")).write_bytes(b"corrupt")
+    stats = LoadStats()
+    recovered = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache,
+                              backend="rust", strict=True, stats=stats)
+    assert recovered.content_digest() == expected.content_digest()
+    assert stats.invalid_cache_entries == 1
+    assert stats.cache_writes == 1
+    assert stats.backend == "rust"
+    assert not stats.cache_hit
+    assert not stats.fallback_reason

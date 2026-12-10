@@ -288,15 +288,14 @@ def _row_meta(row: Row, original_length: int, segment: int) -> RowMeta:
 
 def _make_ordinary(prepped, max_rows, max_tokens, max_context, pad_token_id) -> OrdinaryBatch:
     return _ordinary_batch(
-        [r.token_ids for _, r in prepped],
+        [r.token_ids for _, r in prepped], [r.length for _, r in prepped],
         [_row_meta(r, original_length, i) for i, (original_length, r) in enumerate(prepped)],
         max_rows, max_tokens, max_context, pad_token_id,
     )
 
 
-def _ordinary_batch(token_rows, row_meta, max_rows, max_tokens, max_context, pad_token_id) -> OrdinaryBatch:
+def _ordinary_batch(token_rows, lengths, row_meta, max_rows, max_tokens, max_context, pad_token_id) -> OrdinaryBatch:
     """Collate validated, cropped token sequences or tensor views without owning them."""
-    lengths = [len(tokens) for tokens in token_rows]
     n, width = len(lengths), max(lengths)
     input_ids = torch.full((n, width), int(pad_token_id), dtype=torch.int32)
     positions = torch.arange(width, dtype=torch.int32).repeat(n, 1)

@@ -120,6 +120,7 @@ from .layout import (
     OrdinaryBatch,
     Row,
     RowMeta,
+    _ordinary_batch,
 )
 
 # ---------------------------------------------------------------------------
@@ -1069,7 +1070,7 @@ class PreparedDataset:
     ) -> OrdinaryBatch:
         """Collate flat records into a right-padded OrdinaryBatch.
 
-        Same semantics as ``layout._make_ordinary`` but built directly from
+        Uses the layout slab builder directly from
         the flat corebin arrays (no per-row Python token lists).
         """
         idx = [int(i) for i in indices]
@@ -1084,19 +1085,12 @@ class PreparedDataset:
         logical = sum(lens)
         if logical > max_tokens:
             raise DataError(f"{logical} logical tokens > max_tokens {max_tokens}")
-        n = len(idx)
-        input_ids = torch.full((n, width), int(pad_token_id), dtype=torch.int32)
-        positions = torch.arange(width, dtype=torch.int32).repeat(n, 1)
-        mask = torch.zeros((n, width), dtype=torch.bool)
-        spans = torch.zeros((n, 2), dtype=torch.int32)
+        token_rows = []
         meta: list[RowMeta] = []
         for r, i in enumerate(idx):
             L = lens[r]
             a, b = int(self.row_offsets[i]), int(self.row_offsets[i + 1])
-            input_ids[r, :L] = self.token_ids[a:b]
-            mask[r, :L] = True
-            spans[r, 0] = int(self.score_start[i])
-            spans[r, 1] = int(self.score_end[i])
+            token_rows.append(self.token_ids[a:b])
             meta.append(
                 RowMeta(
                     question_id=self.question_ids[i],
@@ -1111,19 +1105,7 @@ class PreparedDataset:
                     segment=r,
                 )
             )
-        return OrdinaryBatch(
-            input_ids=input_ids,
-            positions=positions,
-            attention_mask=mask,
-            score_spans=spans,
-            row_meta=meta,
-            width=width,
-            logical_tokens=logical,
-            pad_token_id=int(pad_token_id),
-            max_rows=max_rows,
-            max_tokens=max_tokens,
-            max_context=max_context,
-        )
+        return _ordinary_batch(token_rows, lens, meta, max_rows, max_tokens, max_context, pad_token_id)
 
     # -- cross-language digest --------------------------------------------
     def content_digest(self) -> str:

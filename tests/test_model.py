@@ -1284,8 +1284,14 @@ def test_cpu_bf16_benchmark_matches_native(seed, tmp_path):
 
 
 def test_cpu_benchmark_rejects_empty_comparison(tmp_path, capsys):
+    import json
+
     from benchmarks.run import main
 
     assert main(["--arms", "reference,ordinary", "--max-context", "1",
                  "--repeats", "1", "--warmups", "0", "--workdir", str(tmp_path)]) == 1
     assert "no evaluated questions" in capsys.readouterr().out
+    report, = (tmp_path / "results").glob("*.json")
+    result = json.loads(report.read_text(), parse_constant=lambda value: pytest.fail(f"invalid JSON {value}"))
+    assert result["arms"]["reference"]["core"] is None
+    assert result["failures"]

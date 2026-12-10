@@ -1022,10 +1022,11 @@ class Runner:
         outdir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         out = outdir / f"b1-{self.config}-{self.device.type}-{stamp}.json"
-        out.write_text(json.dumps(rep, indent=2, default=_jsonable) + "\n")
+        out.write_text(json.dumps(_jsonable(rep), indent=2, allow_nan=False) + "\n")
         print(f"[done] report written to {out} (git-ignored under .tmp/)", flush=True)
         print("[summary] arm statuses: " + json.dumps(self.arm_status), flush=True)
-        print("[summary] parity: " + json.dumps({k: v for k, v in self.parity.items() if k != "failures"}),
+        print("[summary] parity: " + json.dumps(
+            _jsonable({k: v for k, v in self.parity.items() if k != "failures"}), allow_nan=False),
               flush=True)
         if self.failures:
             print("[FAIL] audit failures:", flush=True)
@@ -1059,10 +1060,10 @@ def _timing_dict(samples):
 
 
 def _jsonable(o):
+    if isinstance(o, float) and not math.isfinite(o):
+        return None
     if isinstance(o, (int, float, str, bool)) or o is None:
         return o
-    if isinstance(o, float) and math.isnan(o):
-        return "nan"
     if isinstance(o, dict):
         return {str(k): _jsonable(v) for k, v in o.items()}
     if isinstance(o, (list, tuple)):
@@ -1997,7 +1998,7 @@ def run_r3(args) -> int:
     outdir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     out = outdir / f"r3-{device.type}-{stamp}.json"
-    out.write_text(json.dumps(report, indent=2, default=_jsonable) + "\n")
+    out.write_text(json.dumps(_jsonable(report), indent=2, allow_nan=False) + "\n")
     print(f"[r3 done] report written to {out} (git-ignored under .tmp/)", flush=True)
     if failures:
         print("[r3 FAIL] failures:", flush=True)

@@ -1480,3 +1480,19 @@ def test_stock_keyword_forwarding_tokenizer():
             return super().__call__(texts, **kwargs)
 
     assert D._encode_batch(StockTokenizer(), ["Q"], 1, None) == [[1, ord("Q") + 4]]
+
+
+@pytest.mark.parametrize("config,valid_cap,tampered_cap", [("full", None, 16), ("cap16", 16, None)])
+def test_manifest_cap_must_match_config_before_cache(tmp_path, tok, config, valid_cap, tampered_cap):
+    artifact = make_artifact(tmp_path / "artifact", config, valid_cap, tiny_rows(), TINY_TASKS)
+    cache = tmp_path / "cache"
+    load_prepared(artifact, config, tokenizer=tok, cache_dir=cache)
+    path = artifact / "manifests" / f"{config}.json"
+    manifest = json.loads(path.read_text())
+    manifest["cap"] = tampered_cap
+    path.write_text(json.dumps(manifest))
+    stats = LoadStats()
+    with pytest.raises(DataError, match="manifest cap"):
+        load_prepared(artifact, config, tokenizer=tok, cache_dir=cache, stats=stats)
+    assert stats.fingerprint == ""
+    assert stats.tokenize_calls == 0

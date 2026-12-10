@@ -1377,8 +1377,8 @@ def load_prepared(
             raise DataError(
                 f"cap {cap} incompatible with config {config!r} (stock max_per_task={want})"
             )
-    if man.get("cap") is not None and expected_cap is not None and int(man["cap"]) != expected_cap:
-        raise DataError(f"manifest cap {man['cap']} != config {config!r} stock cap {expected_cap}")
+    if "cap" not in man or man["cap"] != expected_cap:
+        raise DataError(f"manifest cap {man.get('cap')!r} != config {config!r} stock cap {expected_cap}")
     task_types = {str(t["task"]): str(t["type"]) for t in man.get("tasks", []) if isinstance(t, dict) and "task" in t}
     identity = tokenizer_identity(tokenizer)
     fp = _prepared_fingerprint(man, config, identity, max_context)

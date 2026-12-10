@@ -705,21 +705,24 @@ def test_manifest_schema_hashes_and_fingerprint(built):
 # ---------------------------------------------------------------------------
 # Deterministic rebuild + tamper detection
 # ---------------------------------------------------------------------------
-def test_deterministic_rebuild_byte_identical(tmp_path, tiny_bundle):
+@pytest.mark.parametrize("config,cap", [("cap3", 3), ("full", None)])
+def test_deterministic_rebuild_byte_identical(tmp_path, tiny_bundle, config, cap):
     outs = []
     for i in range(2):
         out = tmp_path / f"out{i}"
         bundle = B.load_bundle(tiny_bundle)
         try:
-            m = B.build_config(bundle, out, "cap3", 3)
+            m = B.build_config(bundle, out, config, cap)
         finally:
             bundle.close()
         outs.append((out, m))
     (out0, m0), (out1, m1) = outs
     for e0 in m0["files"]:
         assert (out0 / e0["path"]).read_bytes() == (out1 / e0["path"]).read_bytes()
-    assert (out0 / "manifests" / "cap3.json").read_bytes() == (out1 / "manifests" / "cap3.json").read_bytes()
+    assert (out0 / "manifests" / f"{config}.json").read_bytes() == (out1 / "manifests" / f"{config}.json").read_bytes()
     assert m0["fingerprint"] == m1["fingerprint"]
+    if config == "full":
+        assert (out0 / "rank_text/full.json").read_bytes() == (out1 / "rank_text/full.json").read_bytes()
 
 
 def test_tamper_detection_on_parquet_and_manifest(tmp_path, tiny_bundle):

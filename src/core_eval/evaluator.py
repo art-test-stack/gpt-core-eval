@@ -648,89 +648,55 @@ def _run_batches(
 
     for bi, batch in enumerate(batches):
         packed = isinstance(batch, PackedBatch)
+        B, W = (1, batch.physical_width) if packed else batch.input_ids.shape
+        seg = batch.segments if packed else None
         row_slice: dict[int, tuple[int, int]] = {}
-        if packed:
-            # contiguous shared-prefix batch: one (1, T) row, branch-local
-            # positions, compact segments, exact per-row score map
-            T = int(batch.physical_width)
-            ids_flat = batch.input_ids.to(device).long()          # (T,)
-            ids = ids_flat.unsqueeze(0)                            # (1, T)
-            pos = batch.positions.to(device).long().unsqueeze(0)   # (1, T)
-            seg = batch.segments  # compact C5 metadata; the wrapper hands it to the op on CPU
-            key_parts: list[torch.Tensor] = []
-            tgt_parts: list[torch.Tensor] = []
-            logical = 0
-            for r, m in enumerate(batch.row_meta):
-                if m.cropped:
-                    cropped.append({
-                        "question_id": m.question_id, "option": m.option, "task": m.task,
-                        "original_length": m.original_length, "batch": bi, "row": r, "padded_width": T,
-                    })
-                if m.score_end <= m.score_start:
-                    unscorable_qids.add(m.question_id)
-                    continue
-                s, e, pl = (int(x) for x in batch.segments[m.segment])
-                logical += (e - s) + (pl if pl > 0 else 0)  # effective row length
-                a = sum(p.numel() for p in key_parts)
-                sm = batch.score_map[r].to(device).long()      # (M, 2) packed (predictor, target)
-                key_parts.append(sm[:, 0])
-                tgt_parts.append(ids_flat[sm[:, 1]])
-                row_slice[r] = (a, a + sm.shape[0])
-            if not key_parts:
-                continue  # nothing scorable in this batch: no forward, no head
-            keys = torch.cat(key_parts)                        # (S,) packed predictor positions
-            targets = torch.cat(tgt_parts)                     # (S,) actual scored target tokens
-            counts.rows += batch.n_rows
-            counts.logical_tokens += logical
-            counts.unique_tokens += T                          # prefix stored exactly once
-            counts.max_width = max(counts.max_width, T)
-        else:
-            B, W = batch.input_ids.shape
-            sel_r: list[int] = []
-            sel_c: list[int] = []
-            for r, m in enumerate(batch.row_meta):
-                if m.cropped:
-                    cropped.append({
-                        "question_id": m.question_id, "option": m.option, "task": m.task,
-                        "original_length": m.original_length, "batch": bi, "row": r, "padded_width": W,
-                    })
-                if m.score_end <= m.score_start:
-                    unscorable_qids.add(m.question_id)
-                    continue
-                a = len(sel_r)
-                for t in range(m.score_start, m.score_end):
-                    sel_r.append(r)
-                    sel_c.append(t - 1)  # the predictor of token t is t-1
-                row_slice[r] = (a, len(sel_r))
-            if not sel_r:
-                continue  # nothing scorable in this batch: no forward, no head
-            counts.rows += B
-            counts.logical_tokens += batch.logical_tokens
-            counts.unique_tokens += batch.logical_tokens  # ordinary: no sharing
-            counts.max_width = max(counts.max_width, batch.width)
-
-            ids = batch.input_ids.to(device).long()
-            pos = batch.positions.to(device).long()
-            rows_t = torch.tensor(sel_r, dtype=torch.long, device=device)
-            cols_t = torch.tensor(sel_c, dtype=torch.long, device=device)
-            targets = ids[rows_t, cols_t + 1]  # (S,) actual scored target tokens
-            keys = rows_t * W + cols_t          # (S,) flat (row, col) predictor keys
-            seg = None
-
-        # I1: resolve the attention op for THIS batch.  The torch oracle is the
-        # module-level function (monkeypatchable in tests); the metal backend
-        # builds its op once per batch here — its op factory validates and
-        # transfers the compact segments/positions to the device exactly once
-        # per batch and reuses them for every layer of this forward.
-        if attn_backend.name in ("metal", "fa4-mask", "fa4-sparse"):
+        packed_maps: list[torch.Tensor] = []
+        target_positions: list[int] = []
+        offset = 0
+        logical = 0 if packed else batch.logical_tokens
+        for r, m in enumerate(batch.row_meta):
+            if m.cropped:
+                cropped.append({
+                    "question_id": m.question_id, "option": m.option, "task": m.task,
+                    "original_length": m.original_length, "batch": bi, "row": r, "padded_width": W,
+                })
+            if m.score_end <= m.score_start:
+                unscorable_qids.add(m.question_id)
+                continue
             if packed:
-                op = attn_backend.op_for_batch(
-                    segments=batch.segments, positions=batch.positions.reshape(-1),
-                    n_rows=1, row_width=T, device=device)
+                s, e, pl = (int(x) for x in seg[m.segment])
+                logical += (e - s) + pl  # only scorable packed rows contribute
+                sm = batch.score_map[r]
+                packed_maps.append(sm)
+                n = sm.shape[0]
             else:
-                op = attn_backend.op_for_batch(
-                    segments=None, positions=batch.positions.reshape(-1),
-                    n_rows=B, row_width=W, device=device)
+                target_positions.extend(range(r * W + m.score_start, r * W + m.score_end))
+                n = m.score_end - m.score_start
+            row_slice[r] = (offset, offset + n)
+            offset += n
+        if not row_slice:
+            continue  # no scorable rows: no forward or head
+
+        ids = batch.input_ids.to(device=device, dtype=torch.long).reshape(B, W)
+        pos = batch.positions.to(device=device, dtype=torch.long).reshape(B, W)
+        if packed:
+            score_map = torch.cat(packed_maps).to(device=device, dtype=torch.long)
+            keys, target_indices = score_map[:, 0], score_map[:, 1]
+        else:
+            target_indices = torch.tensor(target_positions, dtype=torch.long, device=device)
+            keys = target_indices - 1
+        targets = ids.reshape(-1)[target_indices]
+        counts.rows += batch.n_rows
+        counts.logical_tokens += logical
+        counts.unique_tokens += W if packed else logical
+        counts.max_width = max(counts.max_width, W)
+
+        # Bind once per physical batch; retain the monkeypatchable Torch oracle.
+        if attn_backend.name in ("metal", "fa4-mask", "fa4-sparse"):
+            op = attn_backend.op_for_batch(
+                segments=seg, positions=batch.positions.reshape(-1),
+                n_rows=B, row_width=W, device=device)
         else:
             op = shared_prefix_attn if attn_backend.name == "torch" else None
         out = adapter.forward_hidden(ids, positions=pos, segments=seg, attention_op=op)

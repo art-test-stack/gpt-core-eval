@@ -1455,17 +1455,31 @@ def test_real_hf_tokenizer_state_and_bos():
     assert D.tokenizer_fingerprint(tokens[0]) != D.tokenizer_fingerprint(tokens[1])
 
 
-def test_real_gptlab_native_batch_bos():
+def test_real_gptlab_native_batch_bos(artifact, tmp_path):
+    import copy
+    from types import SimpleNamespace
     module = pytest.importorskip("gpt_lab.tokenizer.tokenizer")
-    tiktoken = pytest.importorskip("tiktoken")
     from benchmarks.gptlab import GPTLabTokenizer
-    native = object.__new__(module.Tokenizer)
-    native.main = tiktoken.Encoding(name="local-byte", pat_str=r"(?s).",
-        mergeable_ranks={bytes([i]): i for i in range(256)}, special_tokens={})
-    native.bos_token_id = 1
-    tokenizer = GPTLabTokenizer(native)
-    assert D._encode_batch(tokenizer, ["Q"], 1, None) == [[1, 81]]
-    assert D._encoding_state(tokenizer) is not None
+    config = SimpleNamespace(name="local-byte", pat_str=r"(?s).", vocab_size=257,
+                             special_tokens=SimpleNamespace(bos="<BOS>"))
+    def make_native():
+        return module.Tokenizer({bytes([i]): i for i in range(256)}, ["<BOS>"], config)
+    native = make_native()
+    equivalents = [native, copy.copy(native), make_native(), GPTLabTokenizer(native)]
+    for i, tokenizer in enumerate(equivalents):
+        cache = tmp_path / f"cache-{i}"
+        cold, warm = LoadStats(), LoadStats()
+        ds = load_prepared(artifact, "cap16", tokenizer=tokenizer, cache_dir=cache, stats=cold)
+        ready = load_prepared(artifact, "cap16", tokenizer=tokenizer, cache_dir=cache, stats=warm)
+        assert not cold.cache_hit and warm.cache_hit and warm.tokenize_calls == 0
+        for index, row in enumerate(ds.rows()):
+            rendered = next(r for r in tiny_rows() if r["question_id"] == row.question_id)
+            texts = rendered["choices"] if row.kind != "lm" else [rendered["full"]]
+            expected = native.encode_batch(texts, prepend_bos=True)[row.option]
+            assert list(row.token_ids) == expected == list(ready.row(index).token_ids)
+        assert D._encoding_state(tokenizer) is not None
+    assert D.tokenizer_fingerprint(native) == D.tokenizer_fingerprint(equivalents[1])
+    assert D.tokenizer_fingerprint(native) == D.tokenizer_fingerprint(equivalents[2])
 
 
 def test_unknown_tokenizer_disables_persistent_cache(artifact, tmp_path):
@@ -1481,8 +1495,11 @@ def test_unknown_tokenizer_disables_persistent_cache(artifact, tmp_path):
 
 def test_stock_keyword_forwarding_tokenizer():
     class StockTokenizer(TinyTokenizer):
+        def encode(self, texts, prepend=None, append=None, num_threads=8):
+            return super().__call__(texts, prepend=prepend, append=append)
+
         def __call__(self, texts, **kwargs):
-            return super().__call__(texts, **kwargs)
+            return self.encode(texts, **kwargs)
 
     assert D._encode_batch(StockTokenizer(), ["Q"], 1, None) == [[1, ord("Q") + 4]]
 
@@ -1597,3 +1614,84 @@ def test_model_rank_text_digest_bound_to_manifest_and_prepared_routes(rank_artif
     metadata["embedding"].update(kind="supplied_matrix", source="matrix:test", model=None, revision=None)
     path.write_text(json.dumps(metadata))
     assert D.load_rank_sidecar(path, manifest=manifest).task_sizes == {"taskA": 4, "taskB": 2}
+
+
+def test_special_ids_resolve_without_token_strings():
+    from types import SimpleNamespace
+    tokenizer = SimpleNamespace(bos_token_id=0, eos_token_id=0, pad_token_id=0)
+    identity = D.tokenizer_identity(tokenizer)
+    assert (identity["bos_id"], identity["eos_id"], identity["pad_id"]) == (0, 0, 0)
+    assert D.get_eos_token_id(tokenizer) == 0 and D.get_pad_token_id(tokenizer) == 0
+    tokenizer.eos_token_id = tokenizer.pad_token_id = None
+    assert D.get_eos_token_id(tokenizer) is None and D.get_pad_token_id(tokenizer) == 0
+    tokenizer.get_bos_token_id = lambda: 2
+    tokenizer.get_eos_token_id = lambda: 1
+    tokenizer.get_pad_token_id = lambda: 0
+    assert (D.get_bos_token_id(tokenizer), D.get_eos_token_id(tokenizer), D.get_pad_token_id(tokenizer)) == (2, 1, 0)
+    tokenizer.get_bos_token_id = lambda: None
+    with pytest.raises(DataError, match="BOS"):
+        D.get_bos_token_id(tokenizer)
+
+
+@pytest.mark.parametrize("eos,pad", [("<sep>", "ans"), ("<bos>", "<bos>"), (None, None)])
+def test_real_hf_special_content_and_no_automatic_eos(tmp_path, eos, pad):
+    tokenizers = pytest.importorskip("tokenizers")
+    transformers = pytest.importorskip("transformers")
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(
+        {"<bos>": 0, "<unk>": 1, "ctx": 2, "ans": 3, "<": 4, ">": 5, "sep": 6, "<sep>": 7}, unk_token="<unk>"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    backend.post_processor = tokenizers.processors.TemplateProcessing(
+        single="<bos> $A <sep>", special_tokens=[("<bos>", 0), ("<sep>", 7)])
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=backend, bos_token="<bos>",
+        eos_token=eos, pad_token=pad, unk_token="<unk>")
+    row = dict(tiny_rows()[-1], prompt="<bos> ctx", full=f"<bos> ctx {eos or '<sep>'} ans")
+    artifact = make_artifact(tmp_path / "art", "full", None, [row], [TINY_TASKS[-1]])
+    ds = load_prepared(artifact, "full", tokenizer=tokenizer, cache_dir=tmp_path / "cache")
+    expected = [0] + tokenizer(row["full"], add_special_tokens=False)["input_ids"]
+    assert list(ds.row(0).token_ids) == expected
+    assert expected[:2] == [0, 0] and expected[-1] == 3
+    assert ds.row(0).score_end == len(expected)
+    if eos == "<bos>":
+        assert 0 in expected[ds.row(0).score_start:ds.row(0).score_end]
+    assert D.get_eos_token_id(tokenizer) == tokenizer.eos_token_id
+    assert D.get_pad_token_id(tokenizer) == (tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
+
+
+def test_real_hf_split_special_tokens_invalidates_cache(tmp_path):
+    tokenizers = pytest.importorskip("tokenizers")
+    transformers = pytest.importorskip("transformers")
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(
+        {"<unk>": 0, "<bos>": 1, "ctx": 2, "ans": 3, "<": 4, ">": 5, "sep": 6, "<sep>": 7}, unk_token="<unk>"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=backend,
+        bos_token="<bos>", eos_token="<sep>", unk_token="<unk>")
+    row = dict(tiny_rows()[-1], prompt="ctx <sep>", full="ctx <sep> ans")
+    artifact = make_artifact(tmp_path / "art", "full", None, [row], [TINY_TASKS[-1]])
+    fingerprints = []
+    for split, expected, span in ((False, [1, 2, 7, 3], (3, 4)), (True, [1, 2, 4, 6, 5, 3], (5, 6))):
+        tokenizer.split_special_tokens = split
+        cold, warm = LoadStats(), LoadStats()
+        ds = load_prepared(artifact, "full", tokenizer=tokenizer, cache_dir=tmp_path / "cache", stats=cold)
+        ready = load_prepared(artifact, "full", tokenizer=tokenizer, cache_dir=tmp_path / "cache", stats=warm)
+        assert not cold.cache_hit and warm.cache_hit and warm.tokenize_calls == 0
+        assert list(ds.row(0).token_ids) == list(ready.row(0).token_ids) == expected
+        assert (ds.row(0).score_start, ds.row(0).score_end) == span
+        fingerprints.append(cold.fingerprint)
+    assert fingerprints[0] != fingerprints[1]
+
+
+def test_unsupported_kwargs_tokenizer_fails_before_cache(artifact, tmp_path):
+    class Unsupported(TinyTokenizer):
+        def __call__(self, texts, **kwargs):
+            return super().__call__(texts)
+    stats = LoadStats()
+    with pytest.raises(DataError, match="explicit"):
+        load_prepared(artifact, "cap16", tokenizer=Unsupported(), cache_dir=tmp_path / "cache", stats=stats)
+    assert stats.cache_writes == 0 and stats.tokenize_calls == 0
+
+
+def test_hf_style_list_of_mapping_batch_output():
+    class Tokenizer:
+        def __call__(self, texts, add_special_tokens=False):
+            return [{"input_ids": [4, 5]} for _ in texts]
+    assert D._encode_batch(Tokenizer(), ["Q"], 0, None) == [[0, 4, 5]]

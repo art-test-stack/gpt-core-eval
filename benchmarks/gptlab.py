@@ -280,7 +280,8 @@ class GPTLabTokenizer:
         return self.tokenizer.main
 
     def get_bos_token_id(self):
-        return self.tokenizer.bos_token_id
+        from core_eval.data import get_bos_token_id
+        return get_bos_token_id(self.tokenizer)
 
     def __call__(self, texts, prepend=None):
         if prepend != self.get_bos_token_id():

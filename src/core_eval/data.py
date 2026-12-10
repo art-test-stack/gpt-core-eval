@@ -13,10 +13,11 @@ Pinned stock references (inspected, exact revisions):
 
 Stock tokenization preserved here (nanochat ``core_eval.py`` @ the pin):
 
-* every prompt is tokenized as ``tokenizer(prompts, prepend=tokenizer.get_bos_token_id())``
-  — BOS is prepended to every row and no other special tokens are added
-  (for HF-style tokenizers: ``add_special_tokens=False`` plus the same BOS
-  prepend, which is the identical sequence);
+* stock ``tokenizer(prompts, prepend=bos)`` semantics are reproduced through
+  explicitly supported raw-content encoding, followed by one local BOS prepend.
+  Native ``prepend_bos=False``, stock ``prepend=None`` and HF
+  ``add_special_tokens=False`` disable automatic specials. No EOS is appended,
+  and legitimate special-token IDs already in the content are preserved;
 * mc: one row per option (answer order preserved); the scored span starts at
   the common *prefix* length of the option token sequences
   (``find_common_length(direction='left')``);
@@ -43,8 +44,10 @@ Stock tokenization preserved here (nanochat ``core_eval.py`` @ the pin):
   score_end == 1``) with ``cropped = 1`` and is skipped/recorded by the
   evaluator — never silently scored.  This matches the layout-level crop in
   ``core_eval.layout._crop_row``.
-* padding: stock pads right with the BOS id (``stack_sequences``); collation
-  here does the same (``pad_token_id = get_bos_token_id()``).
+* stock pads right with BOS (``stack_sequences``). ``get_pad_token_id`` resolves
+  the tokenizer's declared PAD ID, falling back to BOS when PAD is unavailable.
+  Callers pass that effective ID to collation; lengths and masks identify real
+  content, including content whose IDs equal PAD, EOS or BOS.
 
 ``corebin`` v1 binary layout (little-endian, readable by Python and Rust)::
 
@@ -81,8 +84,9 @@ sidecar attributes such as mtime.
 Prepared-cache fingerprint (sha256 over canonical JSON) = dataset content
 identity (manifest ``content_sha256`` + ``fingerprint`` + source repo
 revision + config + cap) + tokenizer identity (class, name/revision, vocab
-size, BOS/EOS/pad/unk/mask ids, added/special tokens) + context/crop policy
-(``max_context``, crop mode) + format version (``corebin/1``).  The cache is
+size, resolved special IDs, serialized encoder/settings, added/special tokens)
++ context/crop policy (``max_context``, crop mode) + format/preparation versions
+(``corebin/1``, BOS-only preparation v2).  The cache is
 looked up BEFORE any parquet parsing or tokenization (only the small
 ``manifests/<config>.json`` is read); pass a :class:`LoadStats` to observe
 the actual call counts.  Rank-only selection (``rank_id``) is deliberately
@@ -367,28 +371,43 @@ def iter_rendered_rows(artifact: ArtifactRef, stats: LoadStats | None = None) ->
 # ---------------------------------------------------------------------------
 
 
+def _special_token_id(tokenizer, name: str) -> int | None:
+    getter = getattr(tokenizer, f"get_{name}_token_id", None)
+    value = getter() if callable(getter) else getattr(tokenizer, f"{name}_token_id", None)
+    return int(value) if value is not None else None
+
+
 def get_bos_token_id(tokenizer) -> int:
-    """Resolve stock and Hugging Face BOS conventions."""
-    getter = getattr(tokenizer, "get_bos_token_id", None)
-    value = getter() if callable(getter) else getattr(tokenizer, "bos_token_id", None)
+    """Resolve required BOS through a native getter or Hugging Face ID."""
+    value = _special_token_id(tokenizer, "bos")
     if value is None:
         raise DataError("tokenizer must define a BOS token ID")
-    return int(value)
+    return value
+
+
+def get_eos_token_id(tokenizer) -> int | None:
+    """Resolve optional EOS without adding it to prepared text."""
+    return _special_token_id(tokenizer, "eos")
+
+
+def get_pad_token_id(tokenizer) -> int:
+    """Physical padding uses the declared PAD ID, falling back to BOS."""
+    value = _special_token_id(tokenizer, "pad")
+    return get_bos_token_id(tokenizer) if value is None else value
 
 
 def _encoding_state(tokenizer):
     hook = getattr(tokenizer, "core_eval_tokenizer_identity", None)
     if callable(hook):
         return hook()
-    backend = getattr(tokenizer, "backend_tokenizer", None)
-    if backend is not None and callable(getattr(backend, "to_str", None)):
-        return {"backend": json.loads(backend.to_str())}
-    # nanochat's stock Rust tokenizer wraps a tiktoken Encoding as .enc.
-    enc = getattr(tokenizer, "enc", None)
-    if enc is not None and all(hasattr(enc, k) for k in ("_mergeable_ranks", "_special_tokens", "_pat_str")):
-        return {"pattern": enc._pat_str,
-                "ranks": sorted((k.hex(), v) for k, v in enc._mergeable_ranks.items()),
-                "special": enc._special_tokens}
+    for attribute in ("backend_tokenizer", "enc", "main"):
+        encoder = getattr(tokenizer, attribute, None)
+        if callable(getattr(encoder, "to_str", None)):
+            return {"backend": json.loads(encoder.to_str())}
+        if encoder is not None and all(hasattr(encoder, key) for key in ("_mergeable_ranks", "_special_tokens", "_pat_str")):
+            return {"pattern": encoder._pat_str,
+                    "ranks": sorted((key.hex(), value) for key, value in encoder._mergeable_ranks.items()),
+                    "special": encoder._special_tokens}
     return None
 
 
@@ -410,25 +429,12 @@ def tokenizer_identity(tokenizer) -> dict:
     except Exception:
         ident["vocab_size"] = int(getattr(tokenizer, "vocab_size", -1))
 
-    def _token_id(attr: str, getter: str | None = None):
-        if getter is not None and callable(getattr(tokenizer, getter, None)):
-            try:
-                return int(getattr(tokenizer, getter)())
-            except Exception:
-                return None
-        v = getattr(tokenizer, attr, None)
-        if v is None:
-            return None
-        try:
-            return int(getattr(tokenizer, attr + "_id", v))
-        except Exception:
-            return None
-
     ident["bos_id"] = get_bos_token_id(tokenizer)
-    ident["eos_id"] = _token_id("eos_token", "get_eos_token_id")
-    ident["pad_id"] = _token_id("pad_token", "get_pad_token_id")
-    ident["unk_id"] = _token_id("unk_token")
-    ident["mask_id"] = _token_id("mask_token")
+    ident["eos_id"] = get_eos_token_id(tokenizer)
+    ident["pad_id"] = _special_token_id(tokenizer, "pad")
+    ident["unk_id"] = _special_token_id(tokenizer, "unk")
+    ident["mask_id"] = _special_token_id(tokenizer, "mask")
+    ident["split_special_tokens"] = getattr(tokenizer, "split_special_tokens", None)
     added = getattr(tokenizer, "added_tokens_decoder", None)
     if added:
         try:
@@ -478,6 +484,7 @@ def _prepared_fingerprint(manifest, config, identity, max_context,
     src = manifest.get("source") or {}
     payload = {
         "format": format_id,
+        "preparation_version": 2,
         "dataset": {
             "content_sha256": manifest.get("content_sha256"),
             "fingerprint": manifest.get("fingerprint"),
@@ -507,35 +514,52 @@ def default_cache_dir() -> Path:
 # ---------------------------------------------------------------------------
 
 
-def _supports_prepend(tokenizer) -> bool:
-    try:
-        params = inspect.signature(tokenizer.__call__).parameters
-    except (TypeError, ValueError):
-        return False
-    return "prepend" in params or (
-        callable(getattr(tokenizer, "get_bos_token_id", None))
-        and any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-    )
+def _batch_encoder(tokenizer):
+    """Select only demonstrated explicit no-automatic-specials interfaces."""
+    def accepts(method, keyword):
+        if not callable(method):
+            return False
+        try:
+            parameter = inspect.signature(method).parameters.get(keyword)
+        except (TypeError, ValueError):
+            return False
+        return parameter is not None and parameter.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+
+    batch = getattr(tokenizer, "encode_batch", None)
+    if accepts(batch, "prepend_bos"):
+        return batch, "prepend_bos"
+    for method in (tokenizer, getattr(tokenizer, "encode", None)):
+        if accepts(method, "prepend"):
+            return method, "prepend"
+    if accepts(tokenizer, "add_special_tokens"):
+        return tokenizer, "add_special_tokens"
+    raise DataError("tokenizer needs an explicit prepend, encode_batch(prepend_bos), or add_special_tokens interface")
 
 
-def _encode_batch(tokenizer, prompts: Sequence[str], bos: int, stats: LoadStats | None) -> list[list[int]]:
-    """One stock tokenizer call per example: ``tokenizer(prompts, prepend=bos)``.
+def _encode_batch(tokenizer, prompts: Sequence[str], bos: int, stats: LoadStats | None, *, encoding=None) -> list[list[int]]:
+    """Encode content without automatic specials, then insert exactly one BOS.
 
-    HF-style tokenizers (no ``prepend`` parameter) are encoded with
-    ``add_special_tokens=False`` and the BOS id is prepended manually —
-    identical to stock, which only ever prepends BOS.
+    Content special IDs are preserved, including legitimate BOS/EOS repeats.
+    Stock ``prepend=None`` and native ``prepend_bos=False`` request raw content;
+    Hugging Face ``add_special_tokens=False`` disables BOS/EOS postprocessors.
     """
-    prompts = [str(p) for p in prompts]
+    encoder, keyword = encoding if encoding is not None else _batch_encoder(tokenizer)
+    prompts = [str(prompt) for prompt in prompts]
     if stats is not None:
         stats.tokenize_calls += 1
         stats.tokenized_sequences += len(prompts)
-    if _supports_prepend(tokenizer):
-        out = tokenizer(prompts, prepend=bos)
-    else:
-        enc = tokenizer(prompts, add_special_tokens=False)
-        ids = enc["input_ids"] if isinstance(enc, Mapping) else [e["input_ids"] for e in enc]
-        out = [[bos] + [int(t) for t in x] for x in ids]
-    return [[int(t) for t in seq] for seq in out]
+    encoded = encoder(prompts, **{keyword: None if keyword == "prepend" else False})
+    try:
+        sequences = encoded["input_ids"] if isinstance(encoded, Mapping) else encoded
+        out = [[bos] + [int(token) for token in
+                       (sequence["input_ids"] if isinstance(sequence, Mapping) else sequence)]
+               for sequence in sequences]
+    except (KeyError, TypeError, ValueError, OverflowError) as error:
+        raise DataError("tokenizer batch encoding must return token-ID sequences") from error
+    if len(out) != len(prompts):
+        raise DataError("tokenizer batch encoding returned a different number of sequences")
+    return out
 
 
 def _common_prefix_len(seqs: Sequence[Sequence[int]]) -> int:
@@ -625,6 +649,7 @@ def prepare_rows(
     if max_context < 1:
         raise DataError(f"max_context must be >= 1, got {max_context}")
     bos = get_bos_token_id(tokenizer)
+    encoding = _batch_encoder(tokenizer)
     data = PreparedData()
     str_index: dict[str, int] = {}
 
@@ -647,7 +672,7 @@ def prepare_rows(
                 raise DataError(
                     f"{row.question_id}: gold {row.gold} out of range for {len(row.choices)} choices"
                 )
-            toks = _encode_batch(tokenizer, list(row.choices), bos, stats)
+            toks = _encode_batch(tokenizer, list(row.choices), bos, stats, encoding=encoding)
             if kind == "mc":
                 cp = _common_prefix_len(toks)
                 spans = [(cp, len(t)) for t in toks]
@@ -656,7 +681,7 @@ def prepare_rows(
                 spans = [(len(t) - sf, len(t)) for t in toks]
             row_tokens = toks
         else:  # lm
-            wo, wi = _encode_batch(tokenizer, [row.prompt, row.full], bos, stats)
+            wo, wi = _encode_batch(tokenizer, [row.prompt, row.full], bos, stats, encoding=encoding)
             if not (len(wo) < len(wi) and wi[: len(wo)] == wo):
                 raise DataError(
                     f"{row.question_id}: stock LM prefix assertion failed: the "
@@ -1013,7 +1038,7 @@ class PreparedDataset:
         max_tokens: int = 1024,
         max_context: int = DEFAULT_MAX_CONTEXT,
     ) -> OrdinaryBatch:
-        """Collate flat records into a right-padded OrdinaryBatch (BOS pad).
+        """Collate flat records into a right-padded OrdinaryBatch.
 
         Same semantics as ``layout._make_ordinary`` but built directly from
         the flat corebin arrays (no per-row Python token lists).
@@ -1382,6 +1407,7 @@ def load_prepared(
     if "cap" not in man or man["cap"] != expected_cap:
         raise DataError(f"manifest cap {man.get('cap')!r} != config {config!r} stock cap {expected_cap}")
     task_types = {str(t["task"]): str(t["type"]) for t in man.get("tasks", []) if isinstance(t, dict) and "task" in t}
+    _batch_encoder(tokenizer)
     identity = tokenizer_identity(tokenizer)
     fp = _prepared_fingerprint(man, config, identity, max_context)
     stats.fingerprint = fp

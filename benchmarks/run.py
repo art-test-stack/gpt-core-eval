@@ -222,7 +222,7 @@ from core_eval import data as D  # noqa: E402
 from core_eval.data import CONFIG_CAPS, LoadStats  # noqa: E402
 from core_eval.attention import UnsupportedBackendError as AttentionUnavailable  # noqa: E402
 from core_eval.evaluator import evaluate  # noqa: E402
-from benchmarks.reference import native_reference  # noqa: E402
+from benchmarks.reference import native_reference, shape_matched_native_nll  # noqa: E402
 from core_eval.scoring import (  # noqa: E402
     ScoringAudit, ScoringResult, compare_results,
     UnsupportedBackendError as ScoringUnavailable,
@@ -825,7 +825,13 @@ class Runner:
             except (AttentionUnavailable, ScoringUnavailable, UnsupportedModelError) as e:
                 statuses[name] = f"unsupported: {type(e).__name__}: {e}"
                 print(f"[audit] arm {name}: {statuses[name]}", flush=True)
-        self.parity = validate_audit(results, statuses, ds, a, ctx, bos)
+        shape_matches = {}
+        if self.device.type == "cpu" and a.dtype == "bfloat16" and "reference" in results:
+            for name, result in results.items():
+                if name != "reference":
+                    shape_matches[name] = shape_matched_native_nll(
+                        self.adapter, ds, result, max_rows=a.max_rows, max_context=ctx, pad_token_id=bos)
+        self.parity = validate_audit(results, statuses, ds, a, ctx, bos, shape_matches=shape_matches)
         for f in self.parity["failures"]:
             self.failures.append(f)
         self.audit_results = results
@@ -1071,9 +1077,10 @@ def _jsonable(o):
     return str(o)
 
 
-def validate_audit(results, statuses, ds, args, ctx, bos):
+def validate_audit(results, statuses, ds, args, ctx, bos, *, shape_matches=None):
     """Validate actual token IDs, logical positions, score spans, ID
     completeness/uniqueness, and cross-arm parity vs the reference arm."""
+    shape_matches = shape_matches or {}
     failures: list[str] = []
     checks = {}
     rows = ds.rows()
@@ -1284,9 +1291,20 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         skipped_equal = base_skipped == other_skipped
         if not skipped_equal:
             failures.append(f"parity {baseline} vs {name}: skipped question IDs/tasks differ")
+        if (baseline == "reference" and getattr(args, "device", None) == "cpu"
+                and getattr(args, "dtype", None) == "bfloat16" and name not in shape_matches):
+            failures.append(f"arm {name}: required shape-matched native comparison unavailable")
+            continue
+        if name in shape_matches and set(shape_matches[name]) != set(other):
+            failures.append(f"arm {name}: shape-matched native question ID set differs")
+            continue
         n = winners_ok = lm_total = lm_match = 0
         max_token_nll = max_option_nll = 0.0
         max_token_qid = max_option_qid = None
+        canonical_token_drift = canonical_option_drift = 0.0
+        canonical_token_qid = canonical_option_qid = None
+        native_shape_token_drift = native_shape_option_drift = 0.0
+        native_shape_token_qid = native_shape_option_qid = None
         nll_questions = proxy_questions = 0
         max_margin_drift = 0.0
         near_ties, flips = [], []
@@ -1325,11 +1343,41 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
                 if len(a.event_nlls) != len(b.event_nlls):
                     failures.append(f"parity {baseline} vs {name}: event NLL length mismatch for {qid}")
                     continue
-                for x, y in zip(a.event_nlls, b.event_nlls):
+                if name in shape_matches:
+                    for x, y in zip(a.event_nlls, b.event_nlls):
+                        drift = abs(x - y)
+                        if canonical_token_qid is None or drift > canonical_token_drift:
+                            canonical_token_drift, canonical_token_qid = drift, qid
+                    for x, y in zip(a.option_scores, b.option_scores):
+                        drift = abs(x - y)
+                        if canonical_option_qid is None or drift > canonical_option_drift:
+                            canonical_option_drift, canonical_option_qid = drift, qid
+                token_target, option_target = a.event_nlls, a.option_scores
+                if name in shape_matches:
+                    matched = shape_matches[name].get(qid)
+                    if (matched is None or matched["option_ids"] != b.option_ids
+                        or matched["token_ids"] != b.token_ids
+                        or matched["score_spans"] != [tuple(span) for span in b.score_spans]
+                        or matched["positions"] != [list(range(len(tokens))) for tokens in b.token_ids]
+                        or len(matched["events"]) != len(b.event_nlls)
+                        or len(matched["scores"]) != len(b.option_scores)
+                        or not all(math.isfinite(x) for x in matched["events"] + matched["scores"])):
+                        failures.append(f"arm {name}: shape-matched native identity/length mismatch for {qid}")
+                        continue
+                    token_target, option_target = matched["events"], matched["scores"]
+                    for x, y in zip(a.event_nlls, token_target):
+                        drift = abs(x - y)
+                        if native_shape_token_qid is None or drift > native_shape_token_drift:
+                            native_shape_token_drift, native_shape_token_qid = drift, qid
+                    for x, y in zip(a.option_scores, option_target):
+                        drift = abs(x - y)
+                        if native_shape_option_qid is None or drift > native_shape_option_drift:
+                            native_shape_option_drift, native_shape_option_qid = drift, qid
+                for x, y in zip(token_target, b.event_nlls):
                     drift = abs(x - y)
                     if max_token_qid is None or drift > max_token_nll:
                         max_token_nll, max_token_qid = drift, qid
-                for x, y in zip(a.option_scores, b.option_scores):
+                for x, y in zip(option_target, b.option_scores):
                     drift = abs(x - y)
                     if max_option_qid is None or drift > max_option_nll:
                         max_option_nll, max_option_qid = drift, qid
@@ -1392,6 +1440,19 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
             "winner_agreement": agreement, "lm_decision_agreement": lm_agreement,
             "max_token_nll_drift": max_token_nll, "max_token_nll_drift_question_id": max_token_qid,
             "max_option_nll_drift": max_option_nll, "max_option_nll_drift_question_id": max_option_qid,
+            "nll_reference": "shape-matched-native" if name in shape_matches else baseline,
+            "shape_matched_max_token_nll_drift": max_token_nll if name in shape_matches else None,
+            "shape_matched_max_token_nll_drift_question_id": max_token_qid if name in shape_matches else None,
+            "shape_matched_max_option_nll_drift": max_option_nll if name in shape_matches else None,
+            "shape_matched_max_option_nll_drift_question_id": max_option_qid if name in shape_matches else None,
+            "canonical_max_token_nll_drift": canonical_token_drift if name in shape_matches else None,
+            "canonical_max_token_nll_drift_question_id": canonical_token_qid,
+            "canonical_max_option_nll_drift": canonical_option_drift if name in shape_matches else None,
+            "canonical_max_option_nll_drift_question_id": canonical_option_qid,
+            "native_shape_max_token_nll_drift": native_shape_token_drift if name in shape_matches else None,
+            "native_shape_max_token_nll_drift_question_id": native_shape_token_qid,
+            "native_shape_max_option_nll_drift": native_shape_option_drift if name in shape_matches else None,
+            "native_shape_max_option_nll_drift_question_id": native_shape_option_qid,
             "core_drift": core_drift,
             "nll_questions_compared": nll_questions, "proxy_questions_compared": proxy_questions,
             "proxy_max_margin_drift": max_margin_drift, "proxy_near_ties": near_ties, "proxy_flips": flips,
@@ -2097,6 +2158,9 @@ def parse_args(argv=None):
         for path in (args.artifact, args.checkpoint):
             if path and not Path(path).is_dir():
                 p.error(f"local input directory does not exist: {path}")
+        if (args.device == "cpu" and args.dtype == "bfloat16" and len(args.arms) > 1
+                and "reference" not in args.arms):
+            p.error("multi-arm CPU BF16 qualification requires the canonical reference arm")
         unknown = [a for a in args.arms if a not in ARM_SPECS]
         if unknown:
             p.error(f"unknown arms {unknown}; choose from {sorted(ARM_SPECS)}")

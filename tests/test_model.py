@@ -1276,11 +1276,24 @@ def test_hf_native_eager_bypass_rejected_and_restored():
 
 
 @pytest.mark.parametrize("seed", [1234, 125])
-def test_cpu_bf16_benchmark_matches_native(seed, tmp_path):
+@pytest.mark.parametrize("kv_heads", [1, 2])
+def test_cpu_bf16_benchmark_matches_native(seed, kv_heads, tmp_path):
+    import json
+
     from benchmarks.run import main
 
-    assert main(["--device", "cpu", "--dtype", "bfloat16", "--seed", str(seed),
+    assert main(["--device", "cpu", "--dtype", "bfloat16", "--seed", str(seed), "--kv-heads", str(kv_heads),
                  "--repeats", "1", "--warmups", "0", "--workdir", str(tmp_path)]) == 0
+
+    report, = (tmp_path / "results").glob("*.json")
+    qualification = json.loads(report.read_text())["parity"]["per_arm"]
+    for arm in qualification.values():
+        assert arm["nll_reference"] == "shape-matched-native"
+        assert arm["max_token_nll_drift"] <= 1e-3
+        assert arm["max_option_nll_drift"] <= 1e-3
+        assert arm["winner_agreement"] == arm["lm_decision_agreement"] == 1.0
+        assert arm["canonical_max_token_nll_drift"] is not None
+        assert arm["native_shape_max_token_nll_drift"] is not None
 
 
 def test_cpu_benchmark_rejects_empty_comparison(tmp_path, capsys):
@@ -1295,3 +1308,46 @@ def test_cpu_benchmark_rejects_empty_comparison(tmp_path, capsys):
     result = json.loads(report.read_text(), parse_constant=lambda value: pytest.fail(f"invalid JSON {value}"))
     assert result["arms"]["reference"]["core"] is None
     assert result["failures"]
+
+
+def test_shape_matched_nll_keeps_canonical_winner_check(tmp_path, monkeypatch):
+    from benchmarks.run import Runner, main
+
+    original = Runner.run_arm
+
+    def corrupt(self, name, dataset, *, audit):
+        result = original(self, name, dataset, audit=audit)
+        if name == "packed" and audit:
+            record = next(record for record in result.audit if record.kind == "mc")
+            record.winner = (record.winner + 1) % record.n_options
+        return result
+
+    monkeypatch.setattr(Runner, "run_arm", corrupt)
+    assert main(["--dtype", "bfloat16", "--arms", "reference,packed", "--repeats", "1",
+                 "--warmups", "0", "--workdir", str(tmp_path)]) == 1
+
+
+def test_cpu_bf16_multi_arm_requires_canonical_reference():
+    from benchmarks.run import parse_args
+
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["--dtype", "bfloat16", "--arms", "ordinary,packed"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("fault", ["missing", "positions"])
+def test_cpu_bf16_rejects_invalid_shape_matched_evidence(tmp_path, monkeypatch, fault):
+    import benchmarks.run as runner
+
+    original = runner.shape_matched_native_nll
+
+    def corrupt(*args, **kwargs):
+        if fault == "missing":
+            return {}
+        records = original(*args, **kwargs)
+        next(iter(records.values()))["positions"][0][0] += 1
+        return records
+
+    monkeypatch.setattr(runner, "shape_matched_native_nll", corrupt)
+    assert runner.main(["--dtype", "bfloat16", "--arms", "reference,ordinary", "--repeats", "1",
+                        "--warmups", "0", "--workdir", str(tmp_path)]) == 1

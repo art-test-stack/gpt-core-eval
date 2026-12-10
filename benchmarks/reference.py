@@ -121,3 +121,74 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
         scoring="exact", rank_id=0, world_size=1,
         load={"source": dataset.source, "reader_backend": "given", "effective_context": context},
         scoring_backend_detail={"backend": "torch", "impl": "native-full-head-ce"})
+
+
+def shape_matched_native_nll(adapter, dataset, result, *, max_rows, max_context, pad_token_id):
+    """Audit-only native full forwards at an evaluator arm's actual tensor shapes."""
+    from core_eval.layout import plan_packed
+
+    rows = dataset.rows()
+    packed = result.strategy == "packed"
+    batches = (plan_packed(rows, max_rows=max_rows, max_context=max_context, max_width=max_context)
+               if packed else plan_ordinary(rows, max_rows=max_rows, max_context=max_context,
+                                            pad_token_id=pad_token_id))
+    if packed and adapter.capabilities.sliding_window:
+        raise EvaluatorError("shape-matched native packed reference does not support sliding-window visibility")
+    evaluated = {record.question_id for record in result.audit or []}
+    records = {}
+    with adapter.eval_mode(), torch.no_grad():
+        for batch in batches:
+            if not any(meta.question_id in evaluated for meta in batch.row_meta):
+                continue
+            ids = batch.input_ids.to(device=adapter.device, dtype=torch.long)
+            positions = batch.positions.to(device=adapter.device, dtype=torch.long)
+            if packed:
+                # Independently encode each branch's own causal path and shared prefix.
+                width = int(batch.input_ids.numel())
+                visibility = torch.zeros((width, width), dtype=torch.bool)
+                for start, end, prefix in batch.segments.tolist():
+                    visibility[start:end, start:end] = torch.ones(
+                        (end - start, end - start), dtype=torch.bool).tril()
+                    visibility[start:end, :prefix] = True
+                mask = torch.zeros(visibility.shape, dtype=adapter.compute_dtype,
+                                   device=adapter.device).masked_fill(~visibility.to(adapter.device), float("-inf"))
+                mask = mask.unsqueeze(0).unsqueeze(0)
+                ids, positions = ids.unsqueeze(0), positions.unsqueeze(0)
+            else:
+                mask = batch.attention_mask.to(adapter.device)
+            logits = adapter.model(input_ids=ids, attention_mask=mask, position_ids=positions,
+                                   use_cache=False, return_dict=True).logits
+            for row, meta in enumerate(batch.row_meta):
+                if meta.question_id not in evaluated:
+                    continue
+                if packed:
+                    start, _, prefix = batch.segments[meta.segment].tolist()
+                    targets = [j if j < prefix else start + j - prefix
+                               for j in range(meta.score_start, meta.score_end)]
+                    predictors = [j if j < prefix else start + j - prefix
+                                  for j in range(meta.score_start - 1, meta.score_end - 1)]
+                    prediction = logits[0, predictors].float()
+                    target = ids[0, targets]
+                else:
+                    prediction = logits[row, meta.score_start - 1:meta.score_end - 1].float()
+                    target = ids[row, meta.score_start:meta.score_end]
+                nll = F.cross_entropy(prediction, target, reduction="none")
+                if nll.numel() == 0 or not torch.isfinite(nll).all():
+                    raise EvaluatorError("empty or nonfinite shape-matched native token NLL")
+                record = records.setdefault(meta.question_id, {"option_ids": [], "scores": [], "events": [],
+                    "token_ids": [], "positions": [], "score_spans": []})
+                if packed:
+                    start, end, prefix = batch.segments[meta.segment].tolist()
+                    path = list(range(prefix)) + list(range(start, end))
+                    record["token_ids"].append(ids[0, path].tolist())
+                    record["positions"].append(positions[0, path].tolist())
+                else:
+                    length = int(batch.attention_mask[row].sum())
+                    record["token_ids"].append(ids[row, :length].tolist())
+                    record["positions"].append(positions[row, :length].tolist())
+                record["score_spans"].append((meta.score_start, meta.score_end))
+                record["option_ids"].append(meta.option)
+                record["scores"].append(float(nll.mean()))
+                record["events"].extend(nll.tolist())
+            del logits
+    return records

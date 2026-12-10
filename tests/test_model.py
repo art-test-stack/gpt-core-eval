@@ -802,6 +802,242 @@ def test_metal_override_restored_on_exception_hf_mps_if_available(monkeypatch):
 
 
 # ---------------------------------------------------------------------- #
+# I1 follow-up — FA4 backend names in the dispatch (TODO §11 I1 + B1 arms #
+# "packed-fa4-mask" / "packed-fa4-sparse")                                 #
+#                                                                        #
+# The names resolve through get_attention_backend() — the same dispatch   #
+# evaluate() delegates to — into FA4AttentionBackend, which follows the   #
+# K5 loading contract ONLY (built artifact via CORE_EVAL_LOCAL_KERNELS +  #
+# kernels.get_local_kernel, else the in-repo fa4 glue when importable):   #
+# no runtime compile, no hand-copied .so, no fallback that claims fa4     #
+# when unavailable.  On a non-CUDA device (or without artifact/DSL) it    #
+# raises UnsupportedBackendError with the ORIGINAL error chained — strict, #
+# exactly like the metal arm off-MPS.  No CUDA execution happens here.    #
+#                                                                        #
+# PREPARED (NOT RUN) H100 / SM90 artifact path — no CUDA device and no    #
+# H100 authorization on this Mac; documentation only, never executed:    #
+#   # isolated FA4 glue GPU parity first (these skip without CUDA+FA4):   #
+#   <cuda venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k gpu                #
+#   <cuda venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k "gpu and sparse"   #
+#   # B1 runner arms through the public evaluate(), ONLY with a locally  #
+#   # BUILT noarch fa4 artifact loadable via the official kernels loader: #
+#   CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python \
+#       benchmarks/run.py --device cuda --workdir .tmp/codex/b1gpu/run-h100 \
+#       --arms ordinary,packed,packed-fa4-mask --repeats 5                  #
+#   CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python \
+#       benchmarks/run.py --device cuda --workdir .tmp/codex/b1gpu/run-h100 \
+#       --arms ordinary,packed,packed-fa4-sparse --repeats 5                #
+#   # dispatch-level wiring on the H100 venv (CPU-safe, no artifact):     #
+#   <cuda venv>/bin/python -m pytest tests/test_model.py -q -k fa4        #
+# Note: evaluate() resolves attention_backend through get_attention_backend#
+# (evaluator.py); on this base the evaluator's own name allow-list          #
+# (evaluator.py, outside this task's owned paths) still lists              #
+# {torch, native, metal}, so the runner arms stay behind their             #
+# requires_local_kernels artifact gate (prepared-not-run) until the        #
+# evaluator-owned allow-list admits the fa4 names; at the dispatch level    #
+# the names now behave exactly like the metal arm (strict, chained).       #
+# ---------------------------------------------------------------------- #
+
+import types  # noqa: E402  (scoped to the FA4 dispatch tests below)
+
+
+def test_fa4_backend_names_accepted_and_strict_on_non_cuda():
+    """CPU routing: the fa4 names are accepted by the dispatch (no longer
+    "unknown"), and on every non-CUDA device they raise the strict
+    UnsupportedBackendError with the ORIGINAL device error chained — exactly
+    like the metal arm off-MPS.  Unknown names are still rejected."""
+    from core_eval import attention as attn_mod
+
+    assert "fa4-mask" in attn_mod.ATTENTION_BACKENDS
+    assert "fa4-sparse" in attn_mod.ATTENTION_BACKENDS
+    with pytest.raises(ValueError, match="unknown attention_backend"):
+        get_attention_backend("fa4", device="cpu")
+    with pytest.raises(ValueError, match="unknown attention_backend"):
+        get_attention_backend("flash-attn-4", device="cpu")
+    # every non-CUDA device choice on this host: strict, chained, never faked
+    devices = ["cpu", "mps"] + ([] if torch.cuda.is_available() else ["cuda"])
+    for name in ("fa4-mask", "fa4-sparse"):
+        for dev in devices:
+            with pytest.raises(UnsupportedBackendError, match="CUDA SM90") as ei:
+                get_attention_backend(name, device=dev)
+            assert ei.value.__cause__ is not None
+            assert isinstance(ei.value.__cause__, RuntimeError)
+            assert "CUDA" in str(ei.value.__cause__)
+
+
+def test_fa4_loading_follows_k5_contract_only(monkeypatch):
+    """Loading paths (device gate stubbed to isolate the loader on this CPU
+    host): in-repo glue importable but pinned FA4 DSL missing -> strict chained
+    error; glue not importable -> strict chained error; CORE_EVAL_LOCAL_KERNELS
+    -> official kernels loader only, any failure strict + chained; an artifact
+    that loads but does not export the fa4 entry -> strict + chained."""
+    import sys
+
+    from core_eval import attention as attn_mod
+
+    monkeypatch.setattr(attn_mod, "_fa4_device_gate", lambda dev: None)  # isolate the loader
+    monkeypatch.delenv("CORE_EVAL_LOCAL_KERNELS", raising=False)
+
+    # (a) in-repo glue importable, pinned FA4 DSL absent in this venv -> strict
+    with pytest.raises(UnsupportedBackendError, match="pinned FA4 DSL") as ei:
+        attn_mod.FA4AttentionBackend("fa4-mask", device="cpu")
+    assert ei.value.__cause__ is not None  # original flash_attn import error chained
+
+    # (b) glue not importable -> strict, original ImportError chained
+    def _no_glue():
+        raise ImportError("no fa4 glue in this checkout")
+
+    monkeypatch.setattr(attn_mod, "_import_fa4_glue", _no_glue)
+    with pytest.raises(UnsupportedBackendError, match="not importable") as ei2:
+        attn_mod.FA4AttentionBackend("fa4-sparse", device="cpu")
+    assert isinstance(ei2.value.__cause__, ImportError)
+
+    # (c) CORE_EVAL_LOCAL_KERNELS set -> ONLY the official kernels loader is
+    # used; a bogus path fails strict + chained (kernels pkg missing the loader
+    # OR get_local_kernel failing — both surface the original error)
+    monkeypatch.setenv("CORE_EVAL_LOCAL_KERNELS", "/nonexistent/built-fa4-noarch-artifact")
+    with pytest.raises(UnsupportedBackendError, match="CORE_EVAL_LOCAL_KERNELS") as ei3:
+        attn_mod.FA4AttentionBackend("fa4-mask", device="cpu")
+    assert ei3.value.__cause__ is not None
+
+    # (d) artifact loads via a stubbed official loader but does not export the
+    # merged fa4 glue entry -> strict + chained AttributeError
+    fake_kernels = types.ModuleType("kernels")
+    fake_kernels.get_local_kernel = lambda path: types.SimpleNamespace()  # no fa4 entry exported
+    monkeypatch.setitem(sys.modules, "kernels", fake_kernels)
+    with pytest.raises(UnsupportedBackendError, match="does not export") as ei4:
+        attn_mod.FA4AttentionBackend("fa4-sparse", device="cpu")
+    assert isinstance(ei4.value.__cause__, AttributeError)
+
+    # (e) dtype gate (FA4 CuTe is bf16/fp16 only), device gate still stubbed
+    monkeypatch.delenv("CORE_EVAL_LOCAL_KERNELS", raising=False)
+    monkeypatch.setattr(
+        attn_mod, "_import_fa4_glue",
+        lambda: (
+            types.SimpleNamespace(fa4_available=lambda: True, build_metadata=lambda *a, **k: None,
+                                  shared_prefix_attn_fa4=lambda *a, **k: None),
+            types.SimpleNamespace(shared_prefix_attn_fa4_sparse=lambda *a, **k: None),
+        ),
+    )
+    with pytest.raises(UnsupportedBackendError, match="dtype"):
+        attn_mod.FA4AttentionBackend("fa4-mask", device="cpu", dtype=torch.float32)
+
+
+def test_fa4_backends_select_glue_and_wire_the_c5_op(monkeypatch):
+    """Dispatch selects the in-repo fa4 glue only when importable (+CUDA gate);
+    here the device gate/DSL check are stubbed and the ENTRY is a *capturing
+    fake* (it only records the call — NOT a kernel-execution claim; no CUDA on
+    this host).  Verifies the MetalAttentionBackend structure reused by the
+    FA4 arms: compact metadata built+transferred ONCE per batch, native
+    scale/softcap/window passed through to the entry, original contiguous Q/K/V
+    forwarded, stats() exposing the actual dispatch counts."""
+    from core_eval import attention as attn_mod
+
+    calls = []
+    sparse_builds = {"n": 0}
+
+    class FakeMaskMD:
+        def __init__(self, segments, positions, device=None):
+            self.segments, self.positions, self.device = segments, positions, device
+
+    class FakeSparseMD:
+        def __init__(self, head_dim, window):
+            self.head_dim, self.window = head_dim, window
+
+        def to(self, device):
+            self.device = device
+            return self
+
+    def fake_build_metadata(segments, positions, *, device=None):
+        return FakeMaskMD(segments, positions, device)
+
+    def fake_get_sparse(segments, positions, *, head_dim, window=None):
+        sparse_builds["n"] += 1
+        return FakeSparseMD(head_dim, window)
+
+    def make_entry(tag):
+        def entry(q, k, v, *, segments, positions, scale=None, softcap=None, window=None, **kw):
+            calls.append({
+                "tag": tag, "q": q, "k": k, "v": v, "segments": segments, "positions": positions,
+                "scale": scale, "softcap": softcap, "window": window, **kw,
+            })
+            return q.clone()  # stand-in output; shape/order contract only
+        return entry
+
+    fake_branch = types.SimpleNamespace(
+        fa4_available=lambda: True,
+        build_metadata=fake_build_metadata,
+        KERNELS_COMMUNITY_PIN="k", DAO_FLASH_ATTENTION_PIN="d",
+        FA4_VERSION="v", FA4_HUB_REV="r",
+        shared_prefix_attn_fa4=make_entry("fa4-mask"),
+    )
+    fake_sparse = types.SimpleNamespace(
+        get_sparse_metadata=fake_get_sparse,
+        shared_prefix_attn_fa4_sparse=make_entry("fa4-sparse"),
+    )
+    monkeypatch.setattr(attn_mod, "_fa4_device_gate", lambda dev: None)
+    monkeypatch.setattr(attn_mod, "_import_fa4_glue", lambda: (fake_branch, fake_sparse))
+    monkeypatch.delenv("CORE_EVAL_LOCAL_KERNELS", raising=False)
+
+    for name in ("fa4-mask", "fa4-sparse"):
+        backend = get_attention_backend(name, device="cpu", dtype=torch.bfloat16)
+        assert backend.name == name
+        assert backend.impl.startswith("in-repo-fa4-glue")
+        prefix, b1, b2, packed, segments, positions = _packed_case_c3(32)
+        T = packed.numel()
+        op = backend.op_for_batch(
+            segments=segments, positions=positions.reshape(-1), n_rows=1, row_width=T, device="cpu"
+        )
+        g = torch.Generator().manual_seed(7)
+        q = torch.randn(T, 2, 16, generator=g, dtype=torch.bfloat16)
+        k = torch.randn(T, 2, 16, generator=g, dtype=torch.bfloat16)
+        v = torch.randn(T, 2, 16, generator=g, dtype=torch.bfloat16)
+        # two "layer" calls on the SAME batch op (metadata reused, not rebuilt)
+        out1 = op(q, k, v, segments=segments, positions=positions.reshape(-1),
+                  scale=0.25, softcap=30.0, window=8)
+        out2 = op(q, k, v, segments=segments, positions=positions.reshape(-1), scale=0.25, window=8)
+        assert out1.shape == q.shape and out2.shape == q.shape
+
+        st = backend.stats()
+        assert st["backend"] == name and st["kernel_imported"] and st["kernel_executed"]
+        assert st["python_calls"] == 2 and st["kernel_calls"] == 2
+        assert st["metadata_transfers"] == 1 and st["batches"] == 1  # once per batch
+        assert st["warmup_kernel_calls"] == 0  # no load-time exec probe on the DSL path
+        ld = st["last_dispatch"]
+        assert (ld["T"], ld["Hq"], ld["Hkv"], ld["D"]) == (T, 2, 2, 16)
+        assert ld["scale"] == 0.25 and ld["window"] == 8  # last call's native params recorded
+        assert ld["variant"] == ("mask" if name == "fa4-mask" else "sparse")
+
+        c = calls[-2]  # first layer call: native params passed through untouched
+        assert c["tag"] == name
+        assert c["q"] is q and c["k"] is k and c["v"] is v  # original contiguous Q/K/V
+        assert torch.equal(c["segments"].to(torch.long), segments.to(torch.long))
+        assert torch.equal(c["positions"].reshape(-1).to(torch.long), positions.reshape(-1).to(torch.long))
+        assert c["scale"] == 0.25 and c["softcap"] == 30.0 and c["window"] == 8
+        if name == "fa4-mask":
+            assert isinstance(c["metadata"], FakeMaskMD) and "sparse_metadata" not in c
+        else:
+            assert isinstance(c["mask_metadata"], FakeMaskMD)
+            assert isinstance(c["sparse_metadata"], FakeSparseMD)
+            assert c["sparse_metadata"].head_dim == 16 and c["sparse_metadata"].window == 8
+    # sparse tile metadata built once per (head_dim, window) across layer calls:
+    # 2 layer calls for fa4-sparse -> exactly 1 build
+    assert sparse_builds["n"] == 1
+
+    # per-call metadata consistency guard (host-side), like the metal op
+    backend = get_attention_backend("fa4-mask", device="cpu", dtype=torch.bfloat16)
+    _, _, _, _, segments, positions = _packed_case_c3(32)
+    T = int(segments[-1, 1])
+    op = backend.op_for_batch(segments=segments, positions=positions.reshape(-1),
+                              n_rows=1, row_width=T, device="cpu")
+    bad_seg = segments.clone(); bad_seg[0, 1] = 4
+    with pytest.raises(ValueError, match="segments differ"):
+        op(torch.randn(T, 2, 16, dtype=torch.bfloat16), torch.randn(T, 2, 16, dtype=torch.bfloat16),
+           torch.randn(T, 2, 16, dtype=torch.bfloat16),
+           segments=bad_seg, positions=positions.reshape(-1), scale=0.25)
+
+
+# ---------------------------------------------------------------------- #
 # I2 — selected-hidden-state dedup (TODO §11 I2)                          #
 # ---------------------------------------------------------------------- #
 

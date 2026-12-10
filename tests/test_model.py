@@ -878,7 +878,13 @@ def test_fa4_loading_follows_k5_contract_only(monkeypatch):
     monkeypatch.setattr(attn_mod, "_fa4_device_gate", lambda dev: None)  # isolate the loader
     monkeypatch.delenv("CORE_EVAL_LOCAL_KERNELS", raising=False)
 
-    # (a) in-repo glue importable, pinned FA4 DSL absent in this venv -> strict
+    def missing_dsl():
+        raise ImportError("pinned DSL unavailable")
+
+    branch, sparse = attn_mod._import_fa4_glue()
+    monkeypatch.setattr(branch, "fa4_available", lambda: False)
+    monkeypatch.setattr(branch, "_load_fa4_flash_attn_func", missing_dsl)
+    # (a) explicitly unavailable DSL raises regardless of installed packages.
     with pytest.raises(UnsupportedBackendError, match="pinned FA4 DSL") as ei:
         attn_mod.FA4AttentionBackend("fa4-mask", device="cpu")
     assert ei.value.__cause__ is not None  # original flash_attn import error chained
@@ -1076,3 +1082,30 @@ def test_select_hidden_deduplicates_predictor_states_without_head():
         adapter.select_hidden(torch.zeros(4, 4), keys)
     with pytest.raises(ValueError, match="1D"):
         adapter.select_hidden(hidden, torch.zeros(2, 2, dtype=torch.long))
+
+
+def test_fa4_nested_artifact_dispatch(monkeypatch):
+    import sys
+    import core_eval.attention as attention
+
+    calls = []
+    def entry(q, k, v, **kwargs):
+        calls.append(kwargs)
+        return q
+
+    artifact = types.SimpleNamespace(shared_prefix_attn_fa4=None,
+                                     fa4=types.SimpleNamespace(shared_prefix_attn_fa4=entry))
+    monkeypatch.setattr(attention, "_fa4_device_gate", lambda device: None)
+    fake_kernels = types.ModuleType("kernels")
+    def load(path):
+        assert path == Path("/artifact")
+        return artifact
+    fake_kernels.get_local_kernel = load
+    monkeypatch.setitem(sys.modules, "kernels", fake_kernels)
+    monkeypatch.setenv("CORE_EVAL_LOCAL_KERNELS", "/artifact")
+    backend = attention.FA4AttentionBackend("fa4-mask", device="cpu", dtype=torch.bfloat16)
+    op = backend.op_for_batch(segments=None, positions=None, n_rows=1, row_width=2)
+    q = torch.zeros(2, 1, 8, dtype=torch.bfloat16)
+    assert op(q, q, q, segments=None, positions=None, scale=1.0) is q
+    assert len(calls) == 1
+    assert backend.stats()["kernel_calls"] == 1

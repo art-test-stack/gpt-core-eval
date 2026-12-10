@@ -545,7 +545,8 @@ def _fa4_resolve_on_artifact(pkg, entry_name: str):
                     cur = getattr(cur, attr)
             except AttributeError:
                 continue
-            return cur, ".".join(path)
+            if callable(cur):
+                return cur, ".".join(path)
         return None, None
 
     entry, entry_path = resolve(entry_paths)
@@ -633,7 +634,7 @@ class FA4AttentionBackend:
                 f"dtype {dtype}"
             )
         self.dtype = dtype
-        self.module, self.impl, self._helpers = self._load_module()
+        self._entry, self.impl, self._helpers = self._load_module()
         self._stats = {
             "python_calls": 0, "metadata_transfers": 0, "batches": 0,
             "kernel_calls": 0, "kernel_executed": False, "last_dispatch": None,
@@ -654,7 +655,7 @@ class FA4AttentionBackend:
                     f"is not importable: {e}"
                 ) from e
             try:
-                pkg = get_local_kernel(local)
+                pkg = get_local_kernel(Path(local))
             except Exception as e:
                 raise UnsupportedBackendError(
                     f"CORE_EVAL_LOCAL_KERNELS={local!r}: official get_local_kernel({local!r}) "
@@ -667,7 +668,7 @@ class FA4AttentionBackend:
                     f"the built artifact {local!r} loaded but does not export the merged fa4 "
                     f"glue entry for attention_backend={self.name!r}: {e}"
                 ) from e
-            return pkg, f"kernels-local-artifact({entry_path})", helpers
+            return entry, f"kernels-local-artifact({entry_path})", helpers
         try:
             branch_mask, sparse_attn = _import_fa4_glue()
         except Exception as e:
@@ -696,7 +697,7 @@ class FA4AttentionBackend:
                 "get_sparse_metadata": getattr(sparse_attn, "get_sparse_metadata", None),
             }
         helpers = {k: v for k, v in helpers.items() if callable(v)}
-        return module, impl, helpers
+        return getattr(module, self._entry_name), impl, helpers
 
     # ------------------------------------------------------------------ #
     # per-batch op factory                                               #
@@ -757,8 +758,8 @@ class FA4AttentionBackend:
                             seg_cpu, pos_cpu, head_dim=D, window=window
                         ).to(dev)
                     kwargs["sparse_metadata"] = sparse_cache[key]
-            # dynamic attribute lookup: the merged K1/K2b glue entry, actual dispatch
-            out = getattr(self.module, self._entry_name)(
+            # Invoke the callable selected during loading.
+            out = self._entry(
                 q, k, v,
                 segments=seg_cpu, positions=pos_cpu,
                 scale=scale, softcap=softcap, window=window,

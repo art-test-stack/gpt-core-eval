@@ -778,16 +778,10 @@ _MPS = torch.backends.mps.is_available()
 
 
 def _packed_case_c3(vocab, seed=5):
-    """C3-valid packed case: root prefix segment [0, 5, 0) listed first, two
-    sharing branches with branch-local positions reset after the prefix."""
-    g = torch.Generator().manual_seed(seed)
-    prefix = torch.randint(0, vocab, (5,), generator=g)
-    b1 = torch.randint(0, vocab, (4,), generator=g)
-    b2 = torch.randint(0, vocab, (3,), generator=g)
-    packed = torch.cat([prefix, b1, b2])                      # T = 12
-    segments = torch.tensor([[0, 5, 0], [5, 9, 5], [9, 12, 5]], dtype=torch.int32)
-    positions = torch.cat([torch.arange(5), torch.arange(5, 9), torch.arange(5, 8)]).unsqueeze(0)
-    return prefix, b1, b2, packed, segments, positions
+    """The C3 root is independent; keep the same branches and local positions."""
+    case = _packed_case(vocab, seed)
+    case[4][0, 2] = 0
+    return case
 
 
 def test_attention_backend_dispatch_and_rejections():
@@ -945,42 +939,7 @@ def test_metal_override_restored_on_exception_hf_mps_if_available(monkeypatch):
     assert model.training is True                                 # train state restored
 
 
-# ---------------------------------------------------------------------- #
-# I1 follow-up — FA4 backend names in the dispatch (TODO §11 I1 + B1 arms #
-# "packed-fa4-mask" / "packed-fa4-sparse")                                 #
-#                                                                        #
-# The names resolve through get_attention_backend() — the same dispatch   #
-# evaluate() delegates to — into FA4AttentionBackend, which follows the   #
-# K5 loading contract ONLY (built artifact via CORE_EVAL_LOCAL_KERNELS +  #
-# kernels.get_local_kernel, else the in-repo fa4 glue when importable):   #
-# no runtime compile, no hand-copied .so, no fallback that claims fa4     #
-# when unavailable.  On a non-CUDA device (or without artifact/DSL) it    #
-# raises UnsupportedBackendError with the ORIGINAL error chained — strict, #
-# exactly like the metal arm off-MPS.  No CUDA execution happens here.    #
-#                                                                        #
-# PREPARED (NOT RUN) H100 / SM90 artifact path — no CUDA device and no    #
-# H100 authorization on this Mac; documentation only, never executed:    #
-#   # isolated FA4 glue GPU parity first (these skip without CUDA+FA4):   #
-#   <cuda venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k gpu                #
-#   <cuda venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k "gpu and sparse"   #
-#   # B1 runner arms through the public evaluate(), ONLY with a locally  #
-#   # BUILT noarch fa4 artifact loadable via the official kernels loader: #
-#   CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python \
-#       benchmarks/run.py --device cuda --workdir .tmp/codex/b1gpu/run-h100 \
-#       --arms ordinary,packed,packed-fa4-mask --repeats 5                  #
-#   CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python \
-#       benchmarks/run.py --device cuda --workdir .tmp/codex/b1gpu/run-h100 \
-#       --arms ordinary,packed,packed-fa4-sparse --repeats 5                #
-#   # dispatch-level wiring on the H100 venv (CPU-safe, no artifact):     #
-#   <cuda venv>/bin/python -m pytest tests/test_model.py -q -k fa4        #
-# Note: evaluate() resolves attention_backend through get_attention_backend#
-# (evaluator.py); on this base the evaluator's own name allow-list          #
-# (evaluator.py, outside this task's owned paths) still lists              #
-# {torch, native, metal}, so the runner arms stay behind their             #
-# requires_local_kernels artifact gate (prepared-not-run) until the        #
-# evaluator-owned allow-list admits the fa4 names; at the dispatch level    #
-# the names now behave exactly like the metal arm (strict, chained).       #
-# ---------------------------------------------------------------------- #
+# FA4 dispatch stubs prove wiring only; GPU qualification follows benchmarks/QH100.md.
 
 import types  # noqa: E402  (scoped to the FA4 dispatch tests below)
 

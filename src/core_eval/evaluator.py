@@ -1,15 +1,15 @@
-"""E1 — the first functional ordinary CORE evaluator (contract C7; TODO §8 E1, §14).
+"""E1+E2 — the functional CORE evaluator: ordinary AND packed strategies (contract C7; TODO §8, §14).
 
 Public entry point:
 
     evaluate(model, tokenizer, dataset, *, device, cap=None, max_rows=4,
-             max_context=258, strategy="ordinary", attention_backend="torch",
-             scoring="exact", strict=True, audit=False, rank_id=0,
-             world_size=1) -> EvalResult
+             max_context=258, strategy="ordinary"|"packed",
+             attention_backend="torch", scoring="exact", strict=True,
+             audit=False, rank_id=0, world_size=1) -> EvalResult
 
-Pipeline (one evaluator, one scoring/result-assembly path for every batching
-degree — single-question and cross-question batching differ only in
-``max_rows``):
+Pipeline (one evaluator, ONE scoring/result-assembly path for every
+batching strategy and degree — single-question, cross-question ordinary and
+shared-prefix packed differ only in the L1 layout planner):
 
 1. ``dataset`` is one prepared dataset/config consumed through the D2/D3
    runtime loader (:func:`core_eval.data.load_prepared`) — a
@@ -17,23 +17,37 @@ degree — single-question and cross-question batching differ only in
    ``(source, config)`` pair or a bare source path (config ``"full"``, or
    ``cap16``/``cap500`` selected by ``cap``).
 2. The flattened prepared rows of this rank's questions are planned into
-   bounded ORDINARY batches with L1 :func:`core_eval.layout.plan_ordinary`
-   (<= ``max_rows`` rows per forward including expanded options, logical
-   context <= ``max_context`` and <= model capacity; oversize rows are
-   cropped and recorded, never silently skipped).
+   bounded batches: ``strategy="ordinary"`` uses L1
+   :func:`core_eval.layout.plan_ordinary` (right-padded cross-question
+   batches); ``strategy="packed"`` uses L1
+   :func:`core_eval.layout.plan_packed` / :func:`core_eval.layout.pack_shared_prefix`
+   (contiguous shared-prefix packing: the shared prompt tokens of one
+   question are stored exactly once, branch-local logical positions, compact
+   segments + exact score map; other questions ride along as isolated
+   independent rows in the same forward).  Both respect <= ``max_rows`` rows
+   per forward including expanded options, logical context <=
+   ``max_context`` and <= model capacity; the packed physical width is
+   bounded by ``max_width`` and recorded separately from the logical
+   context.  Oversize rows/questions are cropped and recorded, never silently
+   skipped.
 3. Each batch is executed with ONE native trunk forward per batch through the
    A1 :class:`~core_eval.model.ModelAdapter`
-   (:meth:`~core_eval.model.ModelAdapter.forward_hidden`); with
-   ``attention_backend="torch"`` the L1 C5 oracle
+   (:meth:`~core_eval.model.ModelAdapter.forward_hidden`).  Packed batches
+   run as a single row ``(1, T)`` with ``segments`` + branch-local
+   ``positions`` passed through the C4 capability; ordinary batches run as
+   ``(B, W)``.  With ``attention_backend="torch"`` the L1 C5 oracle
    (:func:`core_eval.attention.shared_prefix_attn`) is substituted for the
    native attention call (restored on normal and exceptional exit by the
-   adapter).  For ordinary right-padded batches the two are mathematically
+   adapter); for ordinary right-padded batches the two are mathematically
    equivalent (pads sit past every valid causal position), which the tests
    verify; ``"native"`` runs the model's own attention.
-4. Scoring goes through S1 only: the selected predictor hidden states are
-   deduplicated, projected once per unique state by the native head contract
-   (:class:`core_eval.scoring.NativeHead` built from the adapter capabilities)
-   and reduced by :func:`core_eval.scoring.score_questions`
+4. Scoring goes through S1 only, identically for both strategies: the
+   selected predictor positions are read from the batch (ordinary: row/col
+   pairs; packed: the exact ``score_map``), deduplicated (a shared predictor
+   — e.g. the final shared-prompt token serving every single-token option —
+   is projected once), projected once per unique state by the native head
+   contract (:class:`core_eval.scoring.NativeHead` built from the adapter
+   capabilities) and reduced by :func:`core_eval.scoring.score_questions`
    (``mode="exact"``) for mc/schema; LM questions are decided by
    :func:`core_eval.scoring.lm_match` (greedy argmax match over the scored
    span) reusing the same trunk forward — no repeat trunk.  All reductions
@@ -49,6 +63,10 @@ degree — single-question and cross-question batching differ only in
    centered score ``c_t = (a_t - b_t)/(1 - b_t)`` with ``b_t`` the manifest
    random baseline (stored as a fraction), and ``CORE = mean_t(c_t)`` —
    standard equal-task aggregation.
+
+Execution counts track actual unique vs ordinary token counts
+(:attr:`ExecutionCounts.unique_tokens` vs :attr:`ExecutionCounts.logical_tokens`),
+actual forwards/head calls/attention calls and the packed physical width.
 
 Distributed: :func:`shard_question_ids` gives each rank a disjoint, stable
 set of question IDs (stride over the prepared question order — exactly the
@@ -80,7 +98,9 @@ from .data import CONFIG_CAPS, LoadStats, PreparedDataset
 from .layout import (
     MAX_LOGICAL_CONTEXT,
     MAX_ROWS_PER_FORWARD,
+    PackedBatch,
     plan_ordinary,
+    plan_packed,
     question_row_index,
 )
 from .model import ModelAdapter
@@ -142,8 +162,10 @@ class ExecutionCounts:
     questions_evaluated: int = 0
     questions_skipped: int = 0
     cropped_rows: int = 0
-    logical_tokens: int = 0
-    max_width: int = 0         # max padded physical width (separate from logical context)
+    logical_tokens: int = 0    # sum of real row lengths (the ORDINARY token count)
+    unique_tokens: int = 0     # tokens actually fed to the trunk (packed: unique physical
+                               # width per batch, prefix shared once; ordinary: == logical)
+    max_width: int = 0         # max padded/physical width (separate from logical context)
 
 
 @dataclass
@@ -291,11 +313,23 @@ def _question_order(ds: PreparedDataset) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
-# Ordinary run                                                                #
+# Batch run — ONE execution/scoring path for ordinary AND packed batches      #
 # --------------------------------------------------------------------------- #
 
 
-def _run_ordinary(
+def _row_token_ids(batch, r: int) -> list[int]:
+    """Effective (post-crop) token ids of flattened row ``r`` in ``batch``."""
+    m = batch.row_meta[r]
+    if isinstance(batch, PackedBatch):
+        s, e, pl = (int(x) for x in batch.segments[m.segment])
+        if pl > 0:  # sharing branch: row tokens = shared prefix + own branch
+            return batch.input_ids[:pl].tolist() + batch.input_ids[s:e].tolist()
+        return batch.input_ids[s:e].tolist()
+    L = int(batch.attention_mask[r].sum().item())
+    return batch.input_ids[r, :L].tolist()
+
+
+def _run_batches(
     adapter: ModelAdapter,
     head: NativeHead,
     rows,
@@ -303,23 +337,40 @@ def _run_ordinary(
     device: torch.device,
     max_rows: int,
     max_context: int,
+    max_width: int,
     pad_token_id: int,
+    strategy: str,
     attention_backend: str,
     audit: bool,
 ):
-    """Plan, execute and score all ordinary batches of this rank.
+    """Plan, execute and score all batches of this rank (ordinary or packed).
+
+    The layout planner and the per-batch input/selection extraction are the
+    ONLY strategy-specific parts; trunk forward, predictor deduplication, S1
+    scoring and result assembly are shared by both strategies.
 
     Returns ``(option_records, lm_records, skipped, cropped, counts,
-    audit_parts, batch_logits)``.  ``option_records`` are
+    audit_parts, batch_logits, qindex, batches)``.  ``option_records`` are
     ``(question_id, option, kind, score_tensor)`` and ``lm_records`` are
     ``(question_id, match_tensor, greedy_tensor)`` — everything stays on
     device until the final aggregate sync in :func:`evaluate`.
     """
-    batches = plan_ordinary(rows, max_rows=max_rows, max_context=max_context, pad_token_id=pad_token_id)
+    if strategy == "packed":
+        batches = plan_packed(rows, max_rows=max_rows, max_context=max_context, max_width=max_width)
+    else:
+        batches = plan_ordinary(rows, max_rows=max_rows, max_context=max_context, pad_token_id=pad_token_id)
     for b in batches:  # never silently disable a limit
-        if b.n_rows > max_rows or b.width > max_context:
+        if b.n_rows > max_rows:
+            raise EvaluatorError(f"planned batch violates row bound: rows={b.n_rows}>{max_rows}")
+        if isinstance(b, PackedBatch):
+            if b.physical_width > max_width or b.logical_context > max_context:
+                raise EvaluatorError(
+                    f"planned packed batch violates bounds: physical_width={b.physical_width}>"
+                    f"{max_width} or logical_context={b.logical_context}>{max_context}"
+                )
+        elif b.width > max_context:
             raise EvaluatorError(
-                f"planned batch violates bounds: rows={b.n_rows}>{max_rows} or width={b.width}>{max_context}"
+                f"planned batch violates bounds: width={b.width}>{max_context}"
             )
     qindex = question_row_index(batches)
 
@@ -337,40 +388,83 @@ def _run_ordinary(
     attn_before = len(adapter.stats.attention_calls)
 
     for bi, batch in enumerate(batches):
-        B, W = batch.input_ids.shape
-        sel_r: list[int] = []
-        sel_c: list[int] = []
+        packed = isinstance(batch, PackedBatch)
         row_slice: dict[int, tuple[int, int]] = {}
-        for r, m in enumerate(batch.row_meta):
-            if m.cropped:
-                cropped.append({
-                    "question_id": m.question_id, "option": m.option, "task": m.task,
-                    "original_length": m.original_length, "batch": bi, "row": r, "padded_width": W,
-                })
-            if m.score_end <= m.score_start:
-                unscorable_qids.add(m.question_id)
-                continue
-            a = len(sel_r)
-            for t in range(m.score_start, m.score_end):
-                sel_r.append(r)
-                sel_c.append(t - 1)  # the predictor of token t is t-1
-            row_slice[r] = (a, len(sel_r))
-        if not sel_r:
-            continue  # nothing scorable in this batch: no forward, no head
-        counts.rows += B
-        counts.logical_tokens += batch.logical_tokens
-        counts.max_width = max(counts.max_width, batch.width)
+        if packed:
+            # contiguous shared-prefix batch: one (1, T) row, branch-local
+            # positions, compact segments, exact per-row score map
+            T = int(batch.physical_width)
+            ids_flat = batch.input_ids.to(device).long()          # (T,)
+            ids = ids_flat.unsqueeze(0)                            # (1, T)
+            pos = batch.positions.to(device).long().unsqueeze(0)   # (1, T)
+            seg = batch.segments  # compact C5 metadata; the wrapper hands it to the op on CPU
+            key_parts: list[torch.Tensor] = []
+            tgt_parts: list[torch.Tensor] = []
+            logical = 0
+            for r, m in enumerate(batch.row_meta):
+                if m.cropped:
+                    cropped.append({
+                        "question_id": m.question_id, "option": m.option, "task": m.task,
+                        "original_length": m.original_length, "batch": bi, "row": r, "padded_width": T,
+                    })
+                if m.score_end <= m.score_start:
+                    unscorable_qids.add(m.question_id)
+                    continue
+                s, e, pl = (int(x) for x in batch.segments[m.segment])
+                logical += (e - s) + (pl if pl > 0 else 0)  # effective row length
+                a = sum(p.numel() for p in key_parts)
+                sm = batch.score_map[r].to(device).long()      # (M, 2) packed (predictor, target)
+                key_parts.append(sm[:, 0])
+                tgt_parts.append(ids_flat[sm[:, 1]])
+                row_slice[r] = (a, a + sm.shape[0])
+            if not key_parts:
+                continue  # nothing scorable in this batch: no forward, no head
+            keys = torch.cat(key_parts)                        # (S,) packed predictor positions
+            targets = torch.cat(tgt_parts)                     # (S,) actual scored target tokens
+            counts.rows += batch.n_rows
+            counts.logical_tokens += logical
+            counts.unique_tokens += T                          # prefix stored exactly once
+            counts.max_width = max(counts.max_width, T)
+        else:
+            B, W = batch.input_ids.shape
+            sel_r: list[int] = []
+            sel_c: list[int] = []
+            for r, m in enumerate(batch.row_meta):
+                if m.cropped:
+                    cropped.append({
+                        "question_id": m.question_id, "option": m.option, "task": m.task,
+                        "original_length": m.original_length, "batch": bi, "row": r, "padded_width": W,
+                    })
+                if m.score_end <= m.score_start:
+                    unscorable_qids.add(m.question_id)
+                    continue
+                a = len(sel_r)
+                for t in range(m.score_start, m.score_end):
+                    sel_r.append(r)
+                    sel_c.append(t - 1)  # the predictor of token t is t-1
+                row_slice[r] = (a, len(sel_r))
+            if not sel_r:
+                continue  # nothing scorable in this batch: no forward, no head
+            counts.rows += B
+            counts.logical_tokens += batch.logical_tokens
+            counts.unique_tokens += batch.logical_tokens  # ordinary: no sharing
+            counts.max_width = max(counts.max_width, batch.width)
 
-        ids = batch.input_ids.to(device).long()
-        pos = batch.positions.to(device).long()
-        rows_t = torch.tensor(sel_r, dtype=torch.long, device=device)
-        cols_t = torch.tensor(sel_c, dtype=torch.long, device=device)
-        targets = ids[rows_t, cols_t + 1]  # (S,) actual scored target tokens
+            ids = batch.input_ids.to(device).long()
+            pos = batch.positions.to(device).long()
+            rows_t = torch.tensor(sel_r, dtype=torch.long, device=device)
+            cols_t = torch.tensor(sel_c, dtype=torch.long, device=device)
+            targets = ids[rows_t, cols_t + 1]  # (S,) actual scored target tokens
+            keys = rows_t * W + cols_t          # (S,) flat (row, col) predictor keys
+            seg = None
 
-        out = adapter.forward_hidden(ids, positions=pos, attention_op=op)
-        hidden = out.hidden  # (B, W, D): ONE native trunk forward per batch
-        sel_hidden = hidden[rows_t, cols_t]  # (S, D) selected predictor states
-        keys = rows_t * W + cols_t
+        if packed:
+            out = adapter.forward_hidden(ids, positions=pos, segments=seg, attention_op=op)
+        else:
+            out = adapter.forward_hidden(ids, positions=pos, attention_op=op)
+        hidden = out.hidden  # ordinary (B, W, D); packed (1, T, D): ONE native trunk forward per batch
+        hidden_flat = hidden.reshape(-1, hidden.shape[-1])
+        sel_hidden = hidden_flat[keys]  # (S, D) selected predictor states
         uniq, inverse = torch.unique(keys, return_inverse=True)
         # first occurrence of each unique key -> deduplicated predictor states
         # (float scatter: exact for indices < 2**24, MPS-safe)
@@ -564,20 +658,28 @@ def evaluate(
     ``tokenizer`` follows the stock protocol (``get_bos_token_id()``,
     ``__call__(texts, prepend=bos)`` or HF-style).  ``dataset`` is consumed
     through :func:`core_eval.data.load_prepared` unless it already is a
-    :class:`~core_eval.data.PreparedDataset`.
+    :class:`~core_eval.data.PreparedDataset`.  ``strategy="ordinary"`` plans
+    right-padded cross-question batches; ``strategy="packed"`` plans
+    contiguous shared-prefix batches (L1 ``plan_packed``) — both share the
+    same single scoring/result-reduction path and give the same stock CORE
+    within float rounding.
     """
-    if strategy != "ordinary":
-        raise EvaluatorError(
-            f"strategy={strategy!r} is not implemented by E1; only 'ordinary' "
-            "(the packed strategy is E2 scope)"
-        )
+    if strategy not in ("ordinary", "packed"):
+        raise EvaluatorError(f"strategy must be 'ordinary' or 'packed', got {strategy!r}")
     if attention_backend not in ("torch", "native"):
         raise EvaluatorError(f"attention_backend must be 'torch' or 'native', got {attention_backend!r}")
+    if strategy == "packed" and attention_backend == "native":
+        raise EvaluatorError(
+            "strategy='packed' requires attention_backend='torch': the model's native "
+            "attention call cannot express branch isolation over a contiguous packed "
+            "buffer (sibling branches would leak into each other); only a C5 "
+            "segments-aware op is correct for packed batches"
+        )
     if scoring != "exact":
         raise EvaluatorError(
-            f"scoring={scoring!r}: rank-only scoring needs options that share ONE predictor "
-            "state; ordinary rows keep per-option predictor states, so E1 runs scoring='exact' "
-            "(shared-state rank mode arrives with the packed strategy)"
+            f"scoring={scoring!r}: only scoring='exact' is enabled (the S1 rank-only "
+            "shared-state proxy is an opt-in for a later task; both strategies here "
+            "score every actual token exactly)"
         )
     if not isinstance(max_rows, int) or not 1 <= max_rows <= MAX_ROWS_PER_FORWARD:
         raise EvaluatorError(f"max_rows must be in [1, {MAX_ROWS_PER_FORWARD}], got {max_rows!r}")
@@ -635,6 +737,9 @@ def evaluate(
     # -- context bound: laptop limit and actual model capacity ---------------- #
     model_cap = int(adapter.capabilities.max_context)
     ctx = min(int(max_context), model_cap)  # crops are recorded, never silent
+    # packed physical width budget: must fit actual model capacity (C4 check_batch
+    # rejects T > max_context anyway); recorded separately from logical context
+    packed_width = ctx if strategy == "packed" else 0
 
     bos = int(tokenizer.get_bos_token_id())
     compute_dtype = next(adapter.model.parameters()).dtype
@@ -655,10 +760,11 @@ def evaluate(
                 batch_logits,
                 qindex,
                 batches,
-            ) = _run_ordinary(
+            ) = _run_batches(
                 adapter, head, rows,
-                device=dev, max_rows=max_rows, max_context=ctx,
-                pad_token_id=bos, attention_backend=attention_backend, audit=audit,
+                device=dev, max_rows=max_rows, max_context=ctx, max_width=packed_width or ctx,
+                pad_token_id=bos, strategy=strategy,
+                attention_backend=attention_backend, audit=audit,
             )
     finally:
         adapter.model.train(was_training)
@@ -726,8 +832,7 @@ def evaluate(
             for (bi, r) in part.get("batch_rows", []):
                 b = batches[bi]
                 mm = b.row_meta[r]
-                L = int(b.attention_mask[r].sum().item())
-                tok_ids.append(b.input_ids[r, :L].tolist())
+                tok_ids.append(_row_token_ids(b, r))
                 spans.append((mm.score_start, mm.score_end))
                 cropped_flags.append(mm.cropped)
             sel_logits = None
@@ -760,7 +865,7 @@ def evaluate(
         cropped=cropped,
         warnings=warnings,
         config=config,
-        strategy="ordinary",
+        strategy=strategy,
         attention_backend=attention_backend,
         scoring="exact",
         rank_id=rank_id,
@@ -802,7 +907,7 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
         c = r.counts
         for f in ("batches", "forwards", "head_calls", "projected_states", "attention_calls",
                   "rows", "questions_evaluated", "questions_skipped", "cropped_rows",
-                  "logical_tokens"):
+                  "logical_tokens", "unique_tokens"):
             setattr(counts, f, getattr(counts, f) + getattr(c, f))
         counts.max_width = max(counts.max_width, c.max_width)
 

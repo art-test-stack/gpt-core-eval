@@ -1700,6 +1700,8 @@ def load_rank_sidecar(
         if seed is not None:
             seed = int(seed)
         ds = meta.get("dataset") or {}
+        if ds.get("config") not in (None, config):
+            raise DataError(f"rank dataset built for config {ds.get('config')!r}, expected {config!r}")
         ds_fp = str(ds.get("fingerprint") or "")
         ds_sha = str(ds.get("content_sha256") or "")
         if meta.get("num_rows") is not None and int(meta["num_rows"]) != len(rows):

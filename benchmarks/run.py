@@ -1,95 +1,30 @@
-"""B1 — incremental experiment arms in the ONE benchmark runner (TODO §13 B1; builds on B0).
+"""B1 and R3 benchmark runner (TODO §13 B1 and §12 R3).
 
-Same single runner as B0 (configurable arms/caps/model/device/row+token
-budget/warm repeats/audit+timing mode — no file per experiment).  All
-artifacts, caches and result JSON stay under the git-ignored ``.tmp/``
-workdir; only this file (with the reproduction commands below) is committed.
+B1 defaults to a deterministic tiny CPU model and synthetic stock CORE bundle,
+staged with dataset/build.py under the ignored workdir. Laptop bounds include
+expanded options: <=2 layers, d_model/depth <=32, <=2 query heads, context <=258,
+and <=4 rows per forward. A local model/artifact may be supplied instead.
 
-What it does (tiny, deterministic, CPU-smoke by default):
+Cold loads use fresh caches; warm hits must read zero Parquet rows and make
+zero tokenizer calls. The actual Python/Rust reader is reported; --reader rust
+is strict. Setup, audit and warmups precede interleaved measured repetitions.
+Device synchronization bounds each measurement; JSON reports individuals,
+medians and actual model/head/attention/token work, crops and skips.
 
-1. Stages a tiny synthetic eval bundle under ``--workdir`` and builds a tiny
-   ``cap16`` staged artifact with the REAL merged D1 builder
-   (``dataset/build.py``) — no download of the full eval bundle.
-2. Builds a tiny HF-style causal LM in-code (bench extra ``transformers``)
-   inside the laptop limits (<=2 layers, d_model/depth <= 32, <=2 query heads,
-   logical context <= 258, <= 4 rows/forward incl. expanded options) and
-   hands the already-in-memory model (wrapped once in the C4
-   ``ModelAdapter``) to the E1/E2 evaluator.
-3. PREPARED LOADING arms (D2/D3 cache-first loader), timed COLD (fresh empty
-   cache dir: parquet parse + tokenize + cache write) vs WARM (populated
-   cache: verified hit, ``parquet_rows_read == 0`` and ``tokenize_calls == 0``)
-   with matched repetitions; READER arms python vs rust: the backend is
-   auto-detected and the ACTUAL backend is recorded — no silent fallback claim
-   (``--reader rust`` is strict and fails loudly if not importable).
-4. Arms use identical prepared inputs, cap, model, precision and crop policy.
-   ``reference`` uses independent native full-head forwards and CE, with
-   per-question ordinary microbatches; optimized arms use E1/E2 ``evaluate()``.
-   ``ordinary`` = cross-question batching at
-   ``--max-rows`` with native attention; ``torch-oracle`` = same ordinary
-   batching with the L1 torch attention backend (``attention_backend="torch"``);
-   ``packed`` = E2 ``strategy="packed"`` with the Torch oracle
-   (``attention_backend="torch"`` — the only backend the C7 contract allows
-   for packed, since native attention over a contiguous packed buffer would
-   leak across sibling branches) — reported against ``ordinary`` for UNIQUE
-   vs ORDINARY token counts, forwards, NLL drift, winner/LM agreement and
-   per-task CORE; ``rank`` uses packed Torch attention and candidate-only
-   scoring for eligible shared-state single-token choices, with exact fallback.
-   Proxy parity compares winners and additive-invariant margins.
-5. PREPARED (never executed here) GPU-only comparator arms — FA3/FA4 gathered
-   varlen, stock paged shared-prefix FA3, the original PR #63 paged prototype,
-   prefix-prefill + parallel teacher-forced suffix, direct FA4 mask-only /
-   sparse, direct FA3, direct Metal (Q-METAL), custom output-scoring kernels —
-   are listed in ``PREPARED_ARMS`` with exact reproduction commands, status
-   ``prepared-not-run`` and ``timings: None``; their statuses point at the
-   now-wired runner arms (``packed-metal`` / ``packed-fa4-mask`` /
-   ``packed-fa4-sparse`` / ``scoring-cuda``) where applicable.  No CUDA device
-   exists on this Mac and no H100 authorization is given (TODO §13 Q-H100), so
-   NO timings are fabricated for them.
-5b. WIRED GPU-CAPABLE ARMS (B1 follow-up to the Q-H100 prep finding, PR #25):
-   ``--device`` now accepts ``cuda`` (choices ``cpu|mps|cuda``), plumbed
-   straight to ``evaluate(device=...)``; on a host WITHOUT CUDA the run fails
-   CLEANLY (exit 1, no traceback, report still written under the git-ignored
-   workdir) with the ORIGINAL torch error surfaced and EVERY arm recorded
-   ``unsupported: ...`` — never faked.  New selectable arms through the SAME
-   ``evaluate()``: ``packed-metal`` (``attention_backend="metal"``, I1 merged —
-   works on MPS now via the K4a dev binding ``CORE_EVAL_METAL_DEV_JIT=1`` /
-   ``CORE_EVAL_METALLIB=<path>`` or a built ``CORE_EVAL_LOCAL_KERNELS``
-   artifact; off-MPS it is recorded unsupported with the original error),
-   ``packed-fa4-mask`` / ``packed-fa4-sparse`` (K1/K2b FA4 mask-only/sparse —
-   attempted ONLY when a locally BUILT kernel-builder artifact is loadable
-   through the official ``kernels`` loader, i.e. ``CORE_EVAL_LOCAL_KERNELS`` +
-   ``get_local_kernel``, the I1-style loader; otherwise recorded
-   ``prepared-not-run`` with the explicit command.  On this base
-   ``evaluate()`` accepts ``attention_backend`` in {torch, native, metal}
-   only, so even with an artifact the fa4 names are rejected with the
-   original error and recorded unsupported until the I1-FA4 wiring lands —
-   never faked) and ``scoring-cuda`` (``scoring_backend="cuda"``, I2 merged —
-   the reviewed S2a/S2b output-scoring kernels, CUDA devices only, same
-   ``CORE_EVAL_LOCAL_KERNELS`` artifact gate).  The default ``--arms`` list
-   is unchanged, so the CPU/MPS smoke regression is identical.
-6. AUDIT pass (``audit=True``, kept separate from all timed runs) validates
-   ACTUAL token IDs, logical positions and score spans against the re-planned
-   layout (``plan_ordinary`` for ordinary arms, ``plan_packed`` for the packed
-   arm: branch-local positions, compact segments, exact score maps, physical
-   width vs logical context bounds) and the prepared rows, checks
-   question-ID completeness/uniqueness (missing/duplicate IDs FAIL the
-   audit), and checks cross-arm parity: winner/LM-decision agreement,
-   per-option NLL drift, per-task counts, CORE drift, plus unique-vs-ordinary
-   token and forward-count accounting for the packed arm.
-7. TIMING pass (``audit=False`` — no per-token host sync in the timed path):
-   device synchronized at every measurement boundary, setup/JIT (artifact
-   build, model build, warm cache load, ``--warmups`` untimed passes over all
-   arms) separated from timed runs, then ``--repeats`` matched repetitions
-   interleaved repetition-outer/arm-inner (no cold-first-vs-warm-second arm
-   bias); reports median AND individuals per arm and per cold/warm load, plus
-   actual executed counts (forwards, head calls, attention-op calls and their
-   query-token volume, rows, unique/logical tokens, max width, crops/skips).
+The reference uses independent native full-head forwards and CE, with bounded
+per-question batches. Other arms use evaluate(): ordinary native attention,
+ordinary Torch oracle, packed Torch, and eligible candidate-only rank scoring
+with exact fallback. Packed native attention would leak across sibling branches.
+Rank parity uses winners and additive-invariant margins. CPU BF16 alone compares
+NLL with independent shape-matched native at 1e-3, retaining strict canonical
+winners, LM greedy, task and CORE agreement and all three drift relationships.
+Diagnostics remain outside timed runs.
 
-Measurement contract (TODO §13 B1): matched checkpoint/inputs/cap/precision,
-device sync at boundaries, setup separated from warm, interleaved matched
-repetitions, median+individuals, actual forward/head/token/tile counts,
-crops/skips recorded, results under ``.tmp/`` only, audit separate from
-timed.
+ARM_SPECS defines wired arms; PREPARED_ARMS describes comparators and commands.
+FA4 and CUDA scoring require built artifacts via CORE_EVAL_LOCAL_KERNELS and the
+official kernels loader. Metal supports its explicit dev or artifact workflow.
+Availability never establishes qualification. GPU execution needs authorization;
+MPS timing is a separate serialized experiment. Unsupported arms are not timed.
 
 Reproduction commands (run from the repo root; results land in the git-ignored
 workdir, nothing is checked in):
@@ -149,38 +84,19 @@ in ``failures`` — nothing is ever faked.
 R3 — sampling-estimator comparison (TODO §12 R3; opt-in research evaluation,
 ``--experiment r3``; the default ``--experiment b1`` path above is unchanged):
 
-On ONE staged tiny bundle built with the REAL merged D1 builder (no download
-of the full eval bundle) and the SAME frozen full-population prompts
-(config ``full``), R3 compares at matched per-task caps and multiple
-independent seeds:
+R3 uses the same frozen full-population prompts for both arms through
+``evaluate(ranks=..., stratified_cap=n)``. Random ranks use one stratum per task,
+reducing to SRSWOR with finite-population variance. Stratified ranks use a supplied
+hashed-BoW matrix over verified raw queries, LM contexts and sorted unlabeled
+schema contexts, excluding answers and demonstrations. Selections are nested.
+The stock cap16 protocol changes few-shot prompts and is reported separately.
 
-* arm ``random`` — ordinary seeded random sampling WITHOUT replacement per
-  task at cap n, realized as an R1 rank sidecar with a single stratum
-  (``--r3-max-strata 1`` style: ranks are a pure seeded permutation), so
-  ``stratified_cap=n`` selects a uniform random n-subset and the R2 estimator
-  reduces to the SRSWOR sample mean with the finite-population variance;
-* arm ``stratified`` — R1 nested embedding-stratified ranks (H_t strata from a
-  supplied hashed-bag-of-words embedding matrix over the ``prompt`` column
-  ONLY — never choices/gold/full — so no answer leakage), cap n selects
-  ranks ``<= min(n, N_t)`` (nested: larger caps include smaller caps).
-
-Both arms go through the SAME R2 opt-in path
-(``evaluate(..., ranks=<sidecar path>, stratified_cap=n)``) on the SAME
-prepared full dataset, so prompts/scoring/selection machinery are identical
-and only the rank ordering differs.  The stock cap-dependent few-shot
-protocol (the ``cap16`` artifact, whose prompts differ by construction) is
-evaluated and reported SEPARATELY, never mixed into the estimator comparison.
-
-Metrics per (arm, cap) across seeds: error vs the full-population truth
-(bias / variance / RMSE of the alpha=0 CORE estimate; alpha=1 population-
-weighted also recorded), mean reported SE, 95% interval coverage when
-estimable (per-task intervals too), task-level bias/RMSE, actual runtime
-(median of timed repeats, warmups separated) and execution counts
-(forwards/rows/questions/tokens) for matched-compute accounting.  NO
-adaptive allocation; no claim that stratification improves accuracy unless
-the measured numbers show it.  Results JSON lands only in the git-ignored
-``.tmp`` workdir; the committed report with actual numbers is
-``benchmarks/R3.md``.
+Bias/variance/RMSE use the first measured repetition per seed, matching complete
+finite point estimates across both arms. Interval coverage has separate
+estimability requirements. Runtime and work include every measured cell, even
+excluded seeds. Alpha0/alpha1 and per-task results are reported; there is no
+adaptive allocation or assumed improvement from stratification. The recorded
+experiment is in benchmarks/R3.md; generated results stay in the ignored workdir.
 
 Reproduction commands (run from the repo root; venv needs torch +
 transformers + numpy + pyarrow + datasets + pyyaml + jinja2, CPU only):
@@ -706,30 +622,18 @@ class Runner:
         ds = None
         for rep in range(a.repeats):
             cdir = cache_root / f"cold-{rep}"  # fresh empty dir -> guaranteed cold miss
-            s = LoadStats()
-            sync_device(self.device)
-            t0 = time.perf_counter()
-            ds = D.load_prepared(
-                self.artifact, self.config, tokenizer=self.tok, cache_dir=cdir,
-                backend=self.backend, strict=self.strict_reader, stats=s,
-                max_context=min(a.max_context, int(self.adapter.capabilities.max_context)),
-            )
-            sync_device(self.device)
-            t1 = time.perf_counter()
-            cold.append(t1 - t0)
-            cold_stats.append(asdict(s))
-            s2 = LoadStats()
-            sync_device(self.device)
-            t0 = time.perf_counter()
-            ds = D.load_prepared(
-                self.artifact, self.config, tokenizer=self.tok, cache_dir=cdir,
-                backend=self.backend, strict=self.strict_reader, stats=s2,
-                max_context=min(a.max_context, int(self.adapter.capabilities.max_context)),
-            )
-            sync_device(self.device)
-            t1 = time.perf_counter()
-            warm.append(t1 - t0)
-            warm_stats.append(asdict(s2))
+            for samples, stats in ((cold, cold_stats), (warm, warm_stats)):
+                load_stats = LoadStats()
+                sync_device(self.device)
+                t0 = time.perf_counter()
+                ds = D.load_prepared(
+                    self.artifact, self.config, tokenizer=self.tok, cache_dir=cdir,
+                    backend=self.backend, strict=self.strict_reader, stats=load_stats,
+                    max_context=min(a.max_context, int(self.adapter.capabilities.max_context)),
+                )
+                sync_device(self.device)
+                samples.append(time.perf_counter() - t0)
+                stats.append(asdict(load_stats))
         cache_run.cleanup()
         # definitions: cold = first load into an EMPTY cache dir (parquet parse +
         # tokenize + atomic cache write + read); warm = load with populated cache
@@ -915,11 +819,7 @@ class Runner:
                 entry["attention_backend_detail"] = res.attention_backend_detail
                 entry["scoring_backend"] = res.scoring_backend
                 entry["scoring_backend_detail"] = res.scoring_backend_detail
-                entry["per_task"] = {
-                    t: {k: getattr(ta, k) for k in
-                        ("task", "kind", "n_evaluated", "n_correct", "a_t", "b_t", "c_t", "N_t", "n_selected")}
-                    for t, ta in res.per_task.items()
-                }
+                entry["per_task"] = {task: asdict(value) for task, value in res.per_task.items()}
                 entry["counts"] = asdict(res.counts)
                 entry["attention"] = self.arm_attention.get(name)
                 entry["skipped"] = res.skipped
@@ -959,21 +859,11 @@ class Runner:
                     "questions_skipped_packed": pc["questions_skipped"],
                     "questions_skipped_ordinary": oc["questions_skipped"],
                 }
-        git = {}
-        try:
-            git = {
-                "branch": subprocess.run(["git", "-C", str(REPO), "branch", "--show-current"],
-                                         capture_output=True, text=True, timeout=10).stdout.strip(),
-                "head": subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
-                                       capture_output=True, text=True, timeout=10).stdout.strip(),
-            }
-        except Exception:
-            pass
         return {
             "runner": "benchmarks/run.py",
             "task": "B1 incremental experiment arms in the ONE benchmark runner",
             "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "git": git,
+            "git": _git_info(),
             "args": vars(self.args),
             "hardware": {
                 "device": self.device.type,
@@ -1090,6 +980,14 @@ def _jsonable(o):
     if isinstance(o, (list, tuple)):
         return [_jsonable(v) for v in o]
     return str(o)
+
+
+def _max_drift(left, right, qid, maximum, maximum_qid):
+    for x, y in zip(left, right):
+        drift = abs(x - y)
+        if maximum_qid is None or drift > maximum:
+            maximum, maximum_qid = drift, qid
+    return maximum, maximum_qid
 
 
 def validate_audit(results, statuses, ds, args, ctx, pad_token_id, *, shape_matches=None):
@@ -1359,14 +1257,10 @@ def validate_audit(results, statuses, ds, args, ctx, pad_token_id, *, shape_matc
                     failures.append(f"parity {baseline} vs {name}: event NLL length mismatch for {qid}")
                     continue
                 if name in shape_matches:
-                    for x, y in zip(a.event_nlls, b.event_nlls):
-                        drift = abs(x - y)
-                        if canonical_token_qid is None or drift > canonical_token_drift:
-                            canonical_token_drift, canonical_token_qid = drift, qid
-                    for x, y in zip(a.option_scores, b.option_scores):
-                        drift = abs(x - y)
-                        if canonical_option_qid is None or drift > canonical_option_drift:
-                            canonical_option_drift, canonical_option_qid = drift, qid
+                    canonical_token_drift, canonical_token_qid = _max_drift(
+                        a.event_nlls, b.event_nlls, qid, canonical_token_drift, canonical_token_qid)
+                    canonical_option_drift, canonical_option_qid = _max_drift(
+                        a.option_scores, b.option_scores, qid, canonical_option_drift, canonical_option_qid)
                 token_target, option_target = a.event_nlls, a.option_scores
                 if name in shape_matches:
                     matched = shape_matches[name].get(qid)
@@ -1380,22 +1274,14 @@ def validate_audit(results, statuses, ds, args, ctx, pad_token_id, *, shape_matc
                         failures.append(f"arm {name}: shape-matched native identity/length mismatch for {qid}")
                         continue
                     token_target, option_target = matched["events"], matched["scores"]
-                    for x, y in zip(a.event_nlls, token_target):
-                        drift = abs(x - y)
-                        if native_shape_token_qid is None or drift > native_shape_token_drift:
-                            native_shape_token_drift, native_shape_token_qid = drift, qid
-                    for x, y in zip(a.option_scores, option_target):
-                        drift = abs(x - y)
-                        if native_shape_option_qid is None or drift > native_shape_option_drift:
-                            native_shape_option_drift, native_shape_option_qid = drift, qid
-                for x, y in zip(token_target, b.event_nlls):
-                    drift = abs(x - y)
-                    if max_token_qid is None or drift > max_token_nll:
-                        max_token_nll, max_token_qid = drift, qid
-                for x, y in zip(option_target, b.option_scores):
-                    drift = abs(x - y)
-                    if max_option_qid is None or drift > max_option_nll:
-                        max_option_nll, max_option_qid = drift, qid
+                    native_shape_token_drift, native_shape_token_qid = _max_drift(
+                        a.event_nlls, token_target, qid, native_shape_token_drift, native_shape_token_qid)
+                    native_shape_option_drift, native_shape_option_qid = _max_drift(
+                        a.option_scores, option_target, qid, native_shape_option_drift, native_shape_option_qid)
+                max_token_nll, max_token_qid = _max_drift(
+                    token_target, b.event_nlls, qid, max_token_nll, max_token_qid)
+                max_option_nll, max_option_qid = _max_drift(
+                    option_target, b.option_scores, qid, max_option_nll, max_option_qid)
         agreement = winners_ok / n if n else float("nan")
         lm_agreement = lm_match / lm_total if lm_total else float("nan")
         core_drift = abs(results[baseline].core - res.core)
@@ -1656,6 +1542,16 @@ def _r3_eval(adapter, tok, ds, device, args, ctx, *, ranks_path=None, cap_arg=No
     )
 
 
+def _r3_stock_summary(result, seconds):
+    return {
+        "core": result.core, "core_alpha1": result.core_at_alpha(1.0),
+        "per_task": {task: {key: getattr(value, key) for key in
+                      ("a_t", "c_t", "b_t", "N_t", "n_evaluated", "n_correct")}
+                     for task, value in result.per_task.items()},
+        "counts": asdict(result.counts), "seconds": seconds,
+    }
+
+
 def _r3_cell_record(res, arm, cap, seed, name, seconds):
     st = res.stratified
     per_task = {}
@@ -1851,6 +1747,7 @@ def run_r3(args) -> int:
 
     # -- R1 rank sidecars per (arm, seed); validate + nesting-check each ---- #
     sidecars: dict[tuple[str, int], dict] = {}
+    selections = {}
     for s in seeds:
         for arm, ms, mss in (("random", 1, 1),
                              ("stratified", args.r3_max_strata, args.r3_min_stratum_size)):
@@ -1862,6 +1759,8 @@ def run_r3(args) -> int:
             rep = R.validate_rank_set(path, artifact, config="full")
             rows, _m = R.load_rank_sidecar(path)
             sels = {c: R.selection_for_cap(rows, c) for c in caps}
+            if s == seeds[0]:
+                selections[arm] = sels
             nesting_ok = all(
                 all(set(sels[c1][t]) <= set(sels[c2][t]) for t in sels[c1])
                 for c1 in caps for c2 in caps if c2 > c1
@@ -1894,13 +1793,7 @@ def run_r3(args) -> int:
     all_qids = sorted(set(ds_full.question_ids))
     failures.extend(_r3_audit_check(truth_res, ds_full, all_qids, "truth(full)"))
     truth = {
-        "core": truth_res.core,
-        "core_alpha1": truth_res.core_at_alpha(1.0),
-        "per_task": {t: {"a_t": ta.a_t, "c_t": ta.c_t, "b_t": ta.b_t, "N_t": ta.N_t,
-                         "n_evaluated": ta.n_evaluated, "n_correct": ta.n_correct}
-                     for t, ta in truth_res.per_task.items()},
-        "counts": asdict(truth_res.counts),
-        "seconds": truth_seconds,
+        **_r3_stock_summary(truth_res, truth_seconds),
         "protocol": "stock full population (config full, cap=None, frozen full-population prompts)",
     }
     print(f"[r3] TRUTH full population: CORE={truth['core']:.6f} CORE_alpha1={truth['core_alpha1']:.6f} "
@@ -1916,13 +1809,7 @@ def run_r3(args) -> int:
     cap16_qids = sorted(set(ds_cap16.question_ids))
     failures.extend(_r3_audit_check(stock16, ds_cap16, cap16_qids, "stock-cap16"))
     stock16_rep = {
-        "core": stock16.core,
-        "core_alpha1": stock16.core_at_alpha(1.0),
-        "per_task": {t: {"a_t": ta.a_t, "c_t": ta.c_t, "b_t": ta.b_t, "N_t": ta.N_t,
-                         "n_evaluated": ta.n_evaluated, "n_correct": ta.n_correct}
-                     for t, ta in stock16.per_task.items()},
-        "counts": asdict(stock16.counts),
-        "seconds": stock16_seconds,
+        **_r3_stock_summary(stock16, stock16_seconds),
         "error_vs_truth_core": stock16.core - truth["core"],
         "note": ("STOCK cap16 protocol: cap applied at render BEFORE few-shot draws, so "
                  "prompts/demos differ from the full config by construction — reported "
@@ -1939,8 +1826,7 @@ def run_r3(args) -> int:
         s0 = seeds[0]
         for cap in caps:
             sc = sidecars[(arm, s0)]
-            rows, _m = R.load_rank_sidecar(sc["path"])
-            expected = sorted(q for ids in R.selection_for_cap(rows, cap).values() for q in ids)
+            expected = sorted(q for ids in selections[arm][cap].values() for q in ids)
             res = _r3_eval(adapter, tok, ds_full, device, args, ctx,
                            ranks_path=sc["path"], stratified_cap=cap, audit=True)
             label = f"audit {arm} cap={cap} seed={s0}"
@@ -1956,7 +1842,7 @@ def run_r3(args) -> int:
     print(f"[r3] audit pass done over {len(audit_cells)} cells (first seed per arm)", flush=True)
 
     # -- timed grid: arms x caps x seeds, warmups separated from repeats ---- #
-    grid = []
+    grid, measured, first = [], {}, {}
     for arm in ("random", "stratified"):
         for cap in caps:
             for s in seeds:
@@ -1970,26 +1856,25 @@ def run_r3(args) -> int:
                     dt = time.perf_counter() - t0
                     if rep < args.r3_warmups:
                         continue  # untimed warmup (setup/JIT separation)
-                    grid.append(_r3_cell_record(res, arm, cap, s, sc["name"], dt))
+                    cell = _r3_cell_record(res, arm, cap, s, sc["name"], dt)
+                    grid.append(cell)
+                    measured.setdefault((arm, cap), []).append(cell)
+                    first.setdefault((arm, cap), {}).setdefault(s, cell)
             print(f"[r3] grid done arm={arm} cap={cap} "
                   f"(last estimate core0={grid[-1]['estimate_core_alpha0']:.6f})", flush=True)
 
     # -- aggregate stats per (arm, cap) -------------------------------------- #
     stats, matched = {}, {}
     for cap in caps:
-        measured, first = {}, {}
-        for arm in ("random", "stratified"):
-            measured[arm] = [c for c in grid if c["arm"] == arm and c["cap"] == cap]
-            first[arm] = {}
-            for cell in measured[arm]:
-                first[arm].setdefault(cell["seed"], cell)
-        reasons = {seed: {arm: _r3_point_reasons(first[arm][seed], truth["per_task"])
-                          for arm in first} for seed in seeds}
+        reasons = {seed: {arm: _r3_point_reasons(first[(arm, cap)][seed], truth["per_task"])
+                          for arm in ("random", "stratified")} for seed in seeds}
         eligible = [seed for seed, reason in reasons.items() if not any(reason.values())]
-        for arm in first:
+        for arm in ("random", "stratified"):
             stats[f"{arm}@cap{cap}"] = _r3_cell_stats(
-                [first[arm][seed] for seed in eligible], truth, runtime_cells=measured[arm])
-        per_arm = {arm: stats[f"{arm}@cap{cap}"]["n_selected_set"] for arm in first}
+                [first[(arm, cap)][seed] for seed in eligible], truth,
+                runtime_cells=measured[(arm, cap)])
+        per_arm = {arm: stats[f"{arm}@cap{cap}"]["n_selected_set"]
+                   for arm in ("random", "stratified")}
         matched[f"cap{cap}"] = {
             "per_arm_n_selected": per_arm,
             "equal_across_arms": per_arm["random"] == per_arm["stratified"],

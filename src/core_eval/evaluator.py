@@ -484,6 +484,15 @@ def _load_dataset(dataset, tokenizer, cap, max_context, strict, rank_id):
     if isinstance(dataset, PreparedDataset):
         ds = dataset
         config = ds.config or "full"
+        if (ds.preparation_bos_token_id is not None
+                and ds.preparation_bos_token_id != D.get_bos_token_id(tokenizer)):
+            raise EvaluatorError("prepared dataset BOS conflicts with the caller tokenizer BOS")
+        if (ds.preparation_max_context is not None
+                and max_context > ds.preparation_max_context and bool(ds.cropped.any())):
+            raise EvaluatorError(
+                f"prepared dataset was cropped at preparation context {ds.preparation_max_context}; "
+                f"cannot widen to effective context {max_context}"
+            )
         if cap is not None:
             want = CONFIG_CAPS.get(config)
             want = -1 if want is None else int(want)
@@ -1179,7 +1188,9 @@ def evaluate(
     ``tokenizer`` uses a supported stock, HF, or native batch-encoding interface
     (see :func:`core_eval.data.load_prepared`).  ``dataset`` is consumed
     through :func:`core_eval.data.load_prepared` unless it already is a
-    :class:`~core_eval.data.PreparedDataset`.  ``strategy="ordinary"`` plans
+    :class:`~core_eval.data.PreparedDataset`. Callers supplying bare corebin
+    data must match its original BOS and use a context compatible with its crop.
+    ``strategy="ordinary"`` plans
     right-padded cross-question batches; ``strategy="packed"`` plans
     contiguous shared-prefix batches (L1 ``plan_packed``) — both share the
     same single scoring/result-reduction path and give the same stock CORE

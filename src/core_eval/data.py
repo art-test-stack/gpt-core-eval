@@ -971,6 +971,9 @@ class PreparedDataset:
         # so downstream (E1) can aggregate without touching raw rendered rows
         self.config: str = ""
         self.task_table: list[dict] = []
+        # Known only for load_prepared; direct corebin readers cannot infer these.
+        self.preparation_bos_token_id: int | None = None
+        self.preparation_max_context: int | None = None
         # manifest content identity (also available on warm cache hits): lets
         # R2 validate a rank sidecar's dataset fingerprint without any parquet
         self.manifest_fingerprint: str = ""
@@ -1420,6 +1423,8 @@ def load_prepared(
         # downstream aggregation (E1) without any raw rendered-row access
         ds.config = config
         ds.task_table = [dict(t) for t in man.get("tasks", []) if isinstance(t, dict)]
+        ds.preparation_bos_token_id = identity["bos_id"]
+        ds.preparation_max_context = int(max_context)
         ds.manifest_fingerprint = str(man.get("fingerprint") or "")
         ds.manifest_content_sha256 = str(man.get("content_sha256") or "")
         ds.manifest_rank_text_sha256 = str((man.get("rank_text") or {}).get("sha256") or "")

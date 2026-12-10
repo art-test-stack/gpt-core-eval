@@ -362,6 +362,38 @@ def test_real_hf_special_content_padding_and_crop(tmp_path, monkeypatch, eos, pa
     padding = [batch.input_ids[~batch.attention_mask.bool()] for batch in batches]
     padding = torch.cat(padding)
     assert padding.numel() > 0 and torch.all(padding == D.get_pad_token_id(tokenizer))
+    if eos is None:
+        import copy
+        changed = copy.deepcopy(tokenizer)
+        changed.bos_token = "<eos>"
+        cache = tmp_path / "preloaded"
+        for hit in (False, True):
+            stats = D.LoadStats()
+            prepared = load_prepared(art, "full", tokenizer=tokenizer, max_context=6,
+                                     cache_dir=cache, stats=stats)
+            assert stats.cache_hit is hit
+            handle = model.model.register_forward_pre_hook(lambda *_: pytest.fail("conflict reached forward"))
+            try:
+                for strict in (True, False):
+                    with pytest.raises(EvaluatorError, match="BOS"):
+                        evaluate(model, changed, prepared, device="cpu", max_context=6, strict=strict)
+                    with pytest.raises(EvaluatorError, match="prepar.*context"):
+                        evaluate(model, tokenizer, prepared, device="cpu", max_context=8, strict=strict)
+            finally:
+                handle.remove()
+            # The requested context widens, but the model's effective context does not.
+            small_model = make_model(vocab=6, max_pos=6)
+            assert evaluate(small_model, tokenizer, prepared, device="cpu", max_context=8).counts.questions_evaluated == 2
+        uncropped = load_prepared(art, "full", tokenizer=tokenizer, max_context=7,
+                                  cache_dir=tmp_path / "uncropped")
+        assert not uncropped.cropped.any()
+        for context in (6, 8):
+            result = evaluate(model, tokenizer, uncropped, device="cpu", max_context=context)
+            source = evaluate(model, tokenizer, (art, "full"), device="cpu", max_context=context)
+            assert result.core == source.core and result.counts.questions_evaluated == 2
+        direct = D.read_prepared(next(cache.glob("*.corebin")), task_types={"lm": "lm"})
+        direct.config, direct.task_table = prepared.config, prepared.task_table
+        assert evaluate(model, changed, direct, device="cpu", max_context=8).counts.questions_evaluated == 2
 
 
 @pytest.mark.parametrize("strategy,max_rows,n_choices,eligible", [

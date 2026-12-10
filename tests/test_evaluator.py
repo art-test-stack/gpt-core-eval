@@ -1994,10 +1994,13 @@ def test_r2_hand_computed_strata_estimates(strat_artifact, tok, model):
         assert sr.c_alpha == pytest.approx(c0)          # equal-task default over stratified c_t
         assert sr.weights == pytest.approx(w0)
         if var0 is not None:
-            assert sr.estimable and sr.var == pytest.approx(var0)
-            assert sr.se == pytest.approx(math.sqrt(var0))
-            z = 1.959963984540054
-            assert sr.interval95 == pytest.approx((c0 - z * math.sqrt(var0), c0 + z * math.sqrt(var0)))
+            assert sr.var == pytest.approx(var0)
+            if var0 > 0:
+                assert sr.estimable and sr.se == pytest.approx(math.sqrt(var0))
+                z = 1.959963984540054
+                assert sr.interval95 == pytest.approx((c0 - z * math.sqrt(var0), c0 + z * math.sqrt(var0)))
+            else:
+                assert not sr.estimable and math.isnan(sr.se) and sr.interval95 is None
         else:
             assert not sr.estimable and math.isnan(sr.var) and math.isnan(sr.se)
             assert sr.interval95 is None
@@ -2043,18 +2046,22 @@ def test_r2_variance_se_interval_and_census_full_equivalence(strat_artifact, tok
                       attention_backend="native", audit=True)
     correct = {a.question_id: a.correct for a in r_full.audit}
 
-    # cap=4: finite-population variance aggregate is estimable; SE + labeled interval
+    # cap=4: preserve the FPC estimate, withholding a zero-width noncensus interval
     res4 = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
                     attention_backend="native", ranks="hand", stratified_cap=4)
     hand4 = _hand_stratified(correct, 4)
     c0, w0, var0 = _hand_c_alpha(hand4, 0.0)
     sr4 = res4.stratified
     assert var0 is not None and var0 >= 0
-    assert sr4.estimable and sr4.var == pytest.approx(var0)
-    assert sr4.se == pytest.approx(math.sqrt(var0))
-    z = 1.959963984540054
-    assert sr4.interval95 == pytest.approx((sr4.c_alpha - z * sr4.se, sr4.c_alpha + z * sr4.se))
-    assert any("APPROXIMATE" in w and "estimation" in w for w in sr4.warnings)
+    assert sr4.var == pytest.approx(var0)
+    if var0 > 0:
+        assert sr4.estimable and sr4.se == pytest.approx(math.sqrt(var0))
+        z = 1.959963984540054
+        assert sr4.interval95 == pytest.approx((sr4.c_alpha - z * sr4.se, sr4.c_alpha + z * sr4.se))
+        assert any("APPROXIMATE" in w and "estimation" in w for w in sr4.warnings)
+    else:
+        assert not sr4.estimable and math.isnan(sr4.se) and sr4.interval95 is None
+        assert any("zero empirical variance" in w for w in sr4.warnings)
     # per-task: census strata contribute exactly zero (schemaq, lmq at cap=4 are census)
     assert res4.stratified.per_task["schemaq"].var_a == 0.0
     assert res4.stratified.per_task["lmq"].var_a == 0.0
@@ -2380,3 +2387,60 @@ def test_combine_results_merges_scoring_backend_evidence(big_prepared, model, to
     fake = dataclasses.replace(ranks[0], scoring_backend="cuda", rank_id=9)
     with pytest.raises(EvaluatorError, match="scoring_backend"):
         combine_results([ranks[0], fake])
+
+
+def test_r2_task_membership_matches_prepared_population(strat_artifact, tok, model):
+    rows = [dict(row) for row in STRAT_RANK_ROWS]
+    mc = next(row for row in rows if row["question_id"] == "mcq/0")
+    schema = next(row for row in rows if row["question_id"] == "schemaq/0")
+    mc["question_id"], schema["question_id"] = schema["question_id"], mc["question_id"]
+    make_rank_sidecar(strat_artifact, "swapped", rows,
+                      manifest=D.load_manifest(strat_artifact, "full"))
+    with pytest.raises(EvaluatorError, match="task/question.*coverage"):
+        evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                 ranks="swapped", stratified_cap=4, strict=True)
+    result = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                      ranks="swapped", stratified_cap=4, strict=False)
+    assert any("task/question" in warning for warning in result.warnings)
+
+
+# Stratum tuples contain population, selected count, evaluated count, and correct count.
+@pytest.mark.parametrize("strata,point,variance,estimable,reason", [
+    ({"t": [(100, 2, 2, 2)]}, 1.0, 0.0, False, "zero empirical variance"),
+    ({"t": [(100, 1, 1, 1)]}, 1.0, None, False, None),
+    ({"t": [(2, 2, 2, 2)]}, 1.0, 0.0, True, None),
+    ({"t": [(100, 2, 2, 2)], "u": [(100, 2, 2, 1)]}, 0.75, 0.06125, True, None),
+    ({"t": [(50, 2, 2, 2), (50, 2, 2, 1)]}, 0.75, 0.06, True, None),
+    ({"a": [(1, 1, 0, 0)], "b": [(1, 1, 1, 1)]}, 1.0, None, False, "selected question(s) skipped"),
+])
+def test_r2_uncertainty_validity(strata, point, variance, estimable, reason):
+    from types import SimpleNamespace
+    populations, counts, task_info = {}, {}, {}
+    for task, entries in strata.items():
+        populations[task] = {h: entry[0] for h, entry in enumerate(entries)}
+        counts[task] = {h: dict(n_selected=selected, n_evaluated=evaluated,
+                                n_correct=correct, n_skipped=selected - evaluated)
+                        for h, (_, selected, evaluated, correct) in enumerate(entries)}
+        task_info[task] = dict(kind="mc", N_t=sum(populations[task].values()), b_t=0.0)
+    sidecar = SimpleNamespace(strata_sizes=populations,
+                             task_sizes={task: info["N_t"] for task, info in task_info.items()})
+    report = evaluator_mod._finalize_stratified_report(
+        sidecar, counts, task_info, alpha=0.0, warnings=[],
+        proto=dict(ranks_name="counts", ranks_path="memory", rank_content_sha256="counts", cap=2))
+    assert report.c_alpha == pytest.approx(point)
+    assert report.estimable == estimable
+    if variance is None:
+        assert math.isnan(report.var)
+    else:
+        assert report.var == pytest.approx(variance)
+    if estimable:
+        half = 1.959963984540054 * math.sqrt(variance)
+        assert report.interval95 == pytest.approx((point - half, point + half))
+    else:
+        assert math.isnan(report.se) and report.interval95 is None
+    if reason:
+        assert any(reason in warning for warning in report.warnings)
+    if "a" in strata:
+        assert report.weights == {"b": 1.0}
+    else:
+        assert all(task.complete for task in report.per_task.values())

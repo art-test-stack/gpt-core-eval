@@ -326,7 +326,7 @@ class StratifiedReport:
     per_task: dict[str, StratifiedTaskReport]
     c_alpha: float
     weights: dict[str, float]
-    var: float                         # aggregate Var(C_alpha); nan if not estimable
+    var: float                         # aggregate FPC estimate; nan when undefined
     se: float                          # sqrt(var)
     interval95: Optional[tuple[float, float]]  # approximate 95% interval, labeled
     estimable: bool
@@ -1070,7 +1070,10 @@ def _finalize_stratified_report(
     if ev:
         weights = task_weights({t: per_task[t].N_t for t in ev}, alpha, ev)
         c_alpha = float(sum(weights[t] * per_task[t].c_t for t in ev))
-    estimable = bool(ev) and all(
+    selected_skips = sum(task.n_skipped for task in per_task.values())
+    if selected_skips:
+        rep_warnings.append(f"{selected_skips} selected question(s) skipped: fixed-n uncertainty withheld")
+    estimable = bool(ev) and not selected_skips and all(
         per_task[t].complete
         and per_task[t].var_a == per_task[t].var_a
         and per_task[t].c_t == per_task[t].c_t
@@ -1082,6 +1085,14 @@ def _finalize_stratified_report(
         var = 0.0
         for t in ev:
             var += (weights[t] / (1.0 - per_task[t].b_t)) ** 2 * per_task[t].var_a
+    if estimable and var == 0.0 and any(
+        stratum.n_evaluated < stratum.N_th
+        for task in ev for stratum in per_task[task].strata
+    ):
+        estimable = False
+        rep_warnings.append(
+            "zero empirical variance with noncensus sampling does not establish certainty: interval withheld"
+        )
     se = math.sqrt(var) if (estimable and var == var and var >= 0) else float("nan")
     interval95 = (
         (c_alpha - _Z95 * se, c_alpha + _Z95 * se) if (estimable and se == se) else None
@@ -1292,15 +1303,15 @@ def evaluate(
         }
         sidecar = D.load_rank_sidecar(rank_path, manifest=manifest_view, config="full")
         sel = sidecar.select(stratified_cap)
-        rank_qids = {q for qmap in sidecar.by_task.values() for q in qmap}
-        ds_qids = set(_question_order(ds))
-        if ds_qids != rank_qids:
-            miss = sorted(rank_qids - ds_qids)
-            extra = sorted(ds_qids - rank_qids)
+        rank_pairs = {(task, q) for task, qmap in sidecar.by_task.items() for q in qmap}
+        data_pairs = set(zip(ds.tasks, ds.question_ids))
+        if data_pairs != rank_pairs:
+            miss = sorted(rank_pairs - data_pairs)
+            extra = sorted(data_pairs - rank_pairs)
             msg = (
-                f"rank sidecar ID coverage != full prepared population: "
-                f"{len(miss)} rank IDs missing from data (e.g. {miss[:3]}), "
-                f"{len(extra)} data IDs not in ranks (e.g. {extra[:3]})"
+                "rank sidecar task/question ID coverage != full prepared population: "
+                f"{len(miss)} rank pairs missing from data (e.g. {miss[:3]}), "
+                f"{len(extra)} data pairs not in ranks (e.g. {extra[:3]})"
             )
             if strict:
                 raise EvaluatorError(msg)

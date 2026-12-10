@@ -484,6 +484,15 @@ class HFBackend:
         key = self._impl(model)
         had_local = key in reg._local_mapping
         old_local = reg._local_mapping.get(key)
+        # C5 metadata is compact integer branch/position data; the op receives
+        # it on CPU.  Hoist the host copy OUT of the per-layer wrapper: one
+        # install == one batch, so the metadata is copied to host exactly once
+        # per batch, never per layer/forward (I1: no repeated per-layer
+        # transfers/probes; a device backend transfers it to its device once
+        # per batch in its own op factory).
+        seg_cpu = segments.cpu() if segments is not None else None
+        pos_cpu = positions.reshape(-1).cpu() if positions is not None else None
+        default_cache: dict = {}
 
         def wrapper(module, q, k, v, attention_mask=None, dropout=0.0, scaling=None, is_causal=None, **kwargs):
             # Native HF registry layout: q (B,Hq,T,D), k/v (B,Hkv,T,D); return (B,T,Hq,D).
@@ -493,11 +502,12 @@ class HFBackend:
             qf = q.transpose(1, 2).reshape(B * T, Hq, D)
             kf = k.transpose(1, 2).reshape(B * T, Hkv, D)
             vf = v.transpose(1, 2).reshape(B * T, Hkv, D)
-            # C5 metadata is compact integer branch/position data; pass it on CPU:
-            # the Torch oracle builds its dense mask on CPU and moves it to
-            # q.device itself, so CPU metadata keeps the op device-portable.
-            seg = segments.cpu() if segments is not None else _default_segments(B, T, "cpu")
-            pos = positions.reshape(-1).cpu() if positions is not None else _default_positions(B, T, "cpu")
+            # CPU metadata keeps the op device-portable (the Torch oracle builds
+            # its dense mask on CPU and moves it to q.device itself).
+            seg = seg_cpu if seg_cpu is not None else default_cache.setdefault(
+                ("seg", B, T), _default_segments(B, T, "cpu"))
+            pos = pos_cpu if pos_cpu is not None else default_cache.setdefault(
+                ("pos", B, T), _default_positions(B, T, "cpu"))
             # actual supplied scale; None -> native kernel default 1/sqrt(d_head). Never overridden.
             scale = scaling if scaling is not None else 1.0 / math.sqrt(D)
             window_raw = self._window_for_raw(module)          # native (left, right) for provenance

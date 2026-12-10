@@ -25,6 +25,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
+from core_eval.attention import (  # noqa: E402
+    UnsupportedBackendError,
+    get_attention_backend,
+    shared_prefix_attn as oracle_attn,
+)
 from core_eval.model import (  # noqa: E402
     ModelAdapter,
     UnsupportedModelError,
@@ -619,3 +624,178 @@ def test_non_hf_model_requires_explicit_backend():
     with pytest.raises(UnsupportedModelError, match="backend"):
         ModelAdapter(Toy(), DummyTokenizer(8))
     assert hf_backend.__name__ == "hf_backend"
+
+
+# ---------------------------------------------------------------------- #
+# I1 — attention backend dispatch (core_eval.attention) + Metal op       #
+# ---------------------------------------------------------------------- #
+
+_MPS = torch.backends.mps.is_available()
+
+
+def _packed_case_c3(vocab, seed=5):
+    """C3-valid packed case: root prefix segment [0, 5, 0) listed first, two
+    sharing branches with branch-local positions reset after the prefix."""
+    g = torch.Generator().manual_seed(seed)
+    prefix = torch.randint(0, vocab, (5,), generator=g)
+    b1 = torch.randint(0, vocab, (4,), generator=g)
+    b2 = torch.randint(0, vocab, (3,), generator=g)
+    packed = torch.cat([prefix, b1, b2])                      # T = 12
+    segments = torch.tensor([[0, 5, 0], [5, 9, 5], [9, 12, 5]], dtype=torch.int32)
+    positions = torch.cat([torch.arange(5), torch.arange(5, 9), torch.arange(5, 8)]).unsqueeze(0)
+    return prefix, b1, b2, packed, segments, positions
+
+
+def test_attention_backend_dispatch_and_rejections():
+    # known names resolve; unknown names are rejected
+    assert get_attention_backend("torch").name == "torch"
+    assert callable(get_attention_backend("torch").op_for_batch(
+        segments=None, positions=None, n_rows=2, row_width=3))
+    assert get_attention_backend("native").op_for_batch(
+        segments=None, positions=None, n_rows=2, row_width=3) is None
+    with pytest.raises(ValueError, match="unknown attention_backend"):
+        get_attention_backend("flash-attn-2")
+    # metal on non-MPS hardware is rejected (no silent fallback)
+    with pytest.raises(UnsupportedBackendError, match="MPS"):
+        get_attention_backend("metal", device="cpu")
+    if _MPS:
+        with pytest.raises(UnsupportedBackendError, match="dtype"):
+            get_attention_backend("metal", device="mps", dtype=torch.float64)
+
+
+def test_metal_load_error_surfaces_without_toolchain_env(monkeypatch):
+    if not _MPS:
+        pytest.skip("MPS not available on this host")
+    for var in ("CORE_EVAL_METAL_DEV_JIT", "CORE_EVAL_METAL_METALLIB", "CORE_EVAL_LOCAL_KERNELS"):
+        monkeypatch.delenv(var, raising=False)
+    # strict: the original binding load error is surfaced (chained), not swallowed
+    with pytest.raises(UnsupportedBackendError, match="load/exec probe") as ei:
+        get_attention_backend("metal", device="mps", allow_metal_jit=False)
+    assert ei.value.__cause__ is not None
+    assert "no Metal shader library" in str(ei.value.__cause__)
+
+
+def test_hf_metal_packed_injected_mps_if_available():
+    """I1: the K4a Metal op substituted into the HF native forward on a packed
+    batch (original contiguous unique Q/K/V) matches independent native
+    teacher-forced rows; kernel_stats proves actual dispatch; metadata is
+    transferred once per batch; registry + train state restored."""
+    if not _MPS:
+        pytest.skip("MPS not available on this host")
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    adapter, model = make_hf_adapter()
+    model.to("mps")
+    vocab = adapter.vocab_size
+    prefix, b1, b2, packed, segments, positions = _packed_case_c3(vocab)
+    T = packed.numel()
+    sel_cols = torch.arange(5, T)  # all branch tokens
+    select = torch.stack([torch.zeros_like(sel_cols), sel_cols], dim=1)
+
+    backend = get_attention_backend("metal", device="mps", allow_metal_jit=True, dtype=torch.float32)
+    op = backend.op_for_batch(
+        segments=segments, positions=positions.reshape(-1), n_rows=1, row_width=T, device="mps"
+    )
+    # native reference (eval mode): each branch as its own full row (prefix + branch)
+    ref1 = model(input_ids=torch.cat([prefix, b1]).unsqueeze(0).to("mps")).logits[0, 5:]
+    ref2 = model(input_ids=torch.cat([prefix, b2]).unsqueeze(0).to("mps")).logits[0, 5:]
+    ref = torch.cat([ref1, ref2], dim=0)
+    model.train()  # adapter must restore the train state on exit
+    out = adapter.forward_selected(
+        packed.unsqueeze(0), select=select,
+        positions=positions, segments=segments, attention_op=op,
+    )
+    max_d = (out.logits - ref).abs().max().item()
+    assert max_d < 1e-4, f"metal packed vs native rows max logit diff {max_d}"
+
+    # execution evidence: entered python op == substituted attention calls;
+    # every call dispatched the Metal kernel (kernel_stats of the K4a binding);
+    # metadata transferred exactly once for this single batch/forward
+    st = backend.stats()
+    assert out.stats.trunk_calls == 1
+    assert len(out.stats.attention_calls) == 2  # 2 layers
+    assert st["backend"] == "metal" and st["impl"].startswith("dev-binding")
+    assert st["kernel_imported"] and st["kernel_executed"]
+    assert st["python_calls"] == 2
+    assert st["kernel_calls"] == st["warmup_kernel_calls"] + 2  # 1 load probe + 2 layer dispatches
+    assert st["metadata_transfers"] == 1 and st["batches"] == 1
+    ld = st["last_dispatch"]
+    assert ld["kernel"] == "sp_attn_f32" and ld["device"].startswith("mps")
+    assert (ld["T"], ld["Hq"], ld["Hkv"], ld["D"]) == (T, 2, 2, 16)
+    assert ld["scale"] == pytest.approx(0.25)  # native supplied scale, never overridden
+    for call in out.stats.attention_calls:
+        assert call["T"] == T and call["scale"] == pytest.approx(0.25)
+    # registry + train state restored on normal exit
+    assert "sdpa" not in ALL_ATTENTION_FUNCTIONS._local_mapping
+    assert model.training is True
+    print(f"HF metal packed injected: max logit diff vs native rows {max_d:.2e}; "
+          f"kernel_calls {st['kernel_calls']} (warmup {st['warmup_kernel_calls']}), "
+          f"python_calls {st['python_calls']}, metadata_transfers {st['metadata_transfers']}")
+
+
+def test_metal_packed_sibling_isolation_mps_if_available():
+    """I1: perturbing one sibling branch must not change another branch's (or
+    the shared prefix's) selected states through the Metal packed path."""
+    if not _MPS:
+        pytest.skip("MPS not available on this host")
+    adapter, model = make_hf_adapter()
+    model.to("mps")
+    vocab = adapter.vocab_size
+    prefix, b1, b2, packed, segments, positions = _packed_case_c3(vocab)
+    T = packed.numel()
+    g = torch.Generator().manual_seed(99)
+    b2p = torch.randint(0, vocab, b2.shape, generator=g)  # perturbed sibling
+    packed_p = torch.cat([prefix, b1, b2p])
+    sel_cols = torch.arange(0, T)  # all positions: rows 0..4 prefix, 5..8 b1, 9..11 b2
+    select = torch.stack([torch.zeros_like(sel_cols), sel_cols], dim=1)
+
+    backend = get_attention_backend("metal", device="mps", allow_metal_jit=True)
+    op = backend.op_for_batch(
+        segments=segments, positions=positions.reshape(-1), n_rows=1, row_width=T, device="mps"
+    )
+    out1 = adapter.forward_selected(packed.unsqueeze(0), select=select,
+                                    positions=positions, segments=segments, attention_op=op)
+    out2 = adapter.forward_selected(packed_p.unsqueeze(0), select=select,
+                                    positions=positions, segments=segments, attention_op=op)
+    # prefix (rows 0..4) and sibling b1 (rows 5..8) states must be unchanged
+    d = (out1.logits[:9] - out2.logits[:9]).abs().max().item()
+    assert d <= 1e-7, f"sibling perturbation leaked into prefix/b1: max diff {d}"
+    d_b2 = (out1.logits[9:] - out2.logits[9:]).abs().max().item()  # b2 rows: must differ
+    assert d_b2 > 0.0, "perturbed sibling states should change"
+    print(f"metal sibling isolation: prefix+b1 states unchanged under sibling perturbation "
+          f"(max diff {d:.2e}); perturbed branch changed (max diff {d_b2:.2e})")
+
+
+def test_metal_override_restored_on_exception_hf_mps_if_available(monkeypatch):
+    """I1: an exec error inside the Metal op propagates unchanged and the
+    native attention registry + train state are restored (exceptional exit)."""
+    if not _MPS:
+        pytest.skip("MPS not available on this host")
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    adapter, model = make_hf_adapter()
+    model.to("mps")
+    vocab = adapter.vocab_size
+    prefix, b1, b2, packed, segments, positions = _packed_case_c3(vocab)
+    T = packed.numel()
+    backend = get_attention_backend("metal", device="mps", allow_metal_jit=True)
+    op = backend.op_for_batch(
+        segments=segments, positions=positions.reshape(-1), n_rows=1, row_width=T, device="mps"
+    )
+    calls = {"n": 0}
+    real = backend.module.shared_prefix_attn
+
+    def boom(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("injected metal exec failure")
+        return real(*a, **k)
+
+    monkeypatch.setattr(backend.module, "shared_prefix_attn", boom)
+    model.train()
+    with pytest.raises(RuntimeError, match="injected metal exec failure"):
+        adapter.forward_hidden(packed.unsqueeze(0), positions=positions, segments=segments,
+                               attention_op=op)
+    assert calls["n"] == 2  # the error surfaced from the 2nd layer call, unaltered
+    assert "sdpa" not in ALL_ATTENTION_FUNCTIONS._local_mapping  # registry restored
+    assert model.training is True                                 # train state restored

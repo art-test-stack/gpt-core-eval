@@ -40,7 +40,17 @@ shared-prefix packed differ only in the L1 layout planner):
    native attention call (restored on normal and exceptional exit by the
    adapter); for ordinary right-padded batches the two are mathematically
    equivalent (pads sit past every valid causal position), which the tests
-   verify; ``"native"`` runs the model's own attention.
+   verify; ``"native"`` runs the model's own attention.  I1 (TODO §11):
+   ``attention_backend="metal"`` substitutes the reviewed K4a native Metal op
+   (``kernels/shared_prefix_attn/metal/``, MPS only) through
+   :func:`core_eval.attention.get_attention_backend`; it consumes the original
+   contiguous unique Q/K/V of the C5 contract with the batch's compact
+   segments/positions transferred to the device once per batch, and the
+   actual used backend plus kernel-execution counts are recorded in
+   :attr:`EvalResult.attention_backend_detail`.  Unknown backend names are
+   rejected; unsupported hardware/config raises
+   :class:`~core_eval.attention.UnsupportedBackendError` with the original
+   error chained (no silent fallback).
 4. Scoring goes through S1 only, identically for both strategies: the
    selected predictor positions are read from the batch (ordinary: row/col
    pairs; packed: the exact ``score_map``), deduplicated (a shared predictor
@@ -129,7 +139,7 @@ from typing import Mapping, Optional, Sequence
 import torch
 
 from . import data as D
-from .attention import shared_prefix_attn
+from .attention import UnsupportedBackendError, get_attention_backend, shared_prefix_attn  # noqa: F401
 from .data import CONFIG_CAPS, LoadStats, PreparedDataset
 from .layout import (
     MAX_LOGICAL_CONTEXT,
@@ -377,6 +387,9 @@ class EvalResult:
     rank_id: int
     world_size: int
     load: dict            # loader provenance (fingerprint, cache hit, backend)
+    attention_backend_detail: Optional[dict] = None  # I1: actual used backend +
+    # execution evidence (impl, kernel_imported/kernel_executed/kernel_calls from the
+    # K4a binding's kernel_stats, python_calls, metadata_transfers, batches)
     selection: str = "stock"                        # "stock" | "stratified" (R2 opt-in)
     stratified: Optional[StratifiedReport] = None   # R2 opt-in report
     weighted: Optional[dict] = None                 # {"alpha", "C_alpha", "weights", "label"}
@@ -529,7 +542,7 @@ def _run_batches(
     max_width: int,
     pad_token_id: int,
     strategy: str,
-    attention_backend: str,
+    attn_backend,          # resolved by get_attention_backend (I1): .name + .op_for_batch
     audit: bool,
 ):
     """Plan, execute and score all batches of this rank (ordinary or packed).
@@ -563,7 +576,6 @@ def _run_batches(
             )
     qindex = question_row_index(batches)
 
-    op = shared_prefix_attn if attention_backend == "torch" else None
     scoring_audit = ScoringAudit()
     option_records: list[tuple[str, int, str, torch.Tensor]] = []
     lm_records: list[tuple[str, torch.Tensor, torch.Tensor]] = []
@@ -647,10 +659,23 @@ def _run_batches(
             keys = rows_t * W + cols_t          # (S,) flat (row, col) predictor keys
             seg = None
 
-        if packed:
-            out = adapter.forward_hidden(ids, positions=pos, segments=seg, attention_op=op)
+        # I1: resolve the attention op for THIS batch.  The torch oracle is the
+        # module-level function (monkeypatchable in tests); the metal backend
+        # builds its op once per batch here — its op factory validates and
+        # transfers the compact segments/positions to the device exactly once
+        # per batch and reuses them for every layer of this forward.
+        if attn_backend.name == "metal":
+            if packed:
+                op = attn_backend.op_for_batch(
+                    segments=batch.segments, positions=batch.positions.reshape(-1),
+                    n_rows=1, row_width=T, device=device)
+            else:
+                op = attn_backend.op_for_batch(
+                    segments=None, positions=batch.positions.reshape(-1),
+                    n_rows=B, row_width=W, device=device)
         else:
-            out = adapter.forward_hidden(ids, positions=pos, attention_op=op)
+            op = shared_prefix_attn if attn_backend.name == "torch" else None
+        out = adapter.forward_hidden(ids, positions=pos, segments=seg, attention_op=op)
         hidden = out.hidden  # ordinary (B, W, D); packed (1, T, D): ONE native trunk forward per batch
         hidden_flat = hidden.reshape(-1, hidden.shape[-1])
         sel_hidden = hidden_flat[keys]  # (S, D) selected predictor states
@@ -1039,6 +1064,7 @@ def evaluate(
     ranks: str | None = None,
     stratified_cap: int | None = None,
     alpha: float | None = None,
+    allow_metal_jit: bool | None = None,
 ) -> EvalResult:
     """Evaluate an in-memory causal LM on one prepared CORE dataset/config.
 
@@ -1052,7 +1078,15 @@ def evaluate(
     right-padded cross-question batches; ``strategy="packed"`` plans
     contiguous shared-prefix batches (L1 ``plan_packed``) — both share the
     same single scoring/result-reduction path and give the same stock CORE
-    within float rounding.
+    within float rounding.  ``attention_backend`` selects the substituted C5
+    attention op: ``"torch"`` (L1 oracle), ``"native"`` (the model's own
+    attention; rejected for ``strategy="packed"``) or ``"metal"`` (I1: the
+    reviewed K4a native Metal op, MPS only; ``allow_metal_jit=True`` or env
+    ``CORE_EVAL_METAL_DEV_JIT=1`` enables the dev shader compile, env
+    ``CORE_EVAL_LOCAL_KERNELS`` points at a locally built kernel-builder
+    artifact).  Unknown names and unsupported hardware/config are rejected
+    with the original error; the actual used backend and its kernel execution
+    counts land in ``result.attention_backend_detail``.
 
     R2 opt-in (stock protocol unchanged when omitted): ``ranks`` is an R1 rank
     sidecar name (``<artifact_root>/ranks/<name>.json``) or explicit path; with
@@ -1066,12 +1100,14 @@ def evaluate(
     """
     if strategy not in ("ordinary", "packed"):
         raise EvaluatorError(f"strategy must be 'ordinary' or 'packed', got {strategy!r}")
-    if attention_backend not in ("torch", "native"):
-        raise EvaluatorError(f"attention_backend must be 'torch' or 'native', got {attention_backend!r}")
+    if attention_backend not in ("torch", "native", "metal"):
+        raise EvaluatorError(
+            f"attention_backend must be 'torch', 'native' or 'metal', got {attention_backend!r}"
+        )
     if strategy == "packed" and attention_backend == "native":
         raise EvaluatorError(
-            "strategy='packed' requires attention_backend='torch': the model's native "
-            "attention call cannot express branch isolation over a contiguous packed "
+            "strategy='packed' requires attention_backend='torch' or 'metal': the model's "
+            "native attention call cannot express branch isolation over a contiguous packed "
             "buffer (sibling branches would leak into each other); only a C5 "
             "segments-aware op is correct for packed batches"
         )
@@ -1207,6 +1243,15 @@ def evaluate(
 
     bos = int(tokenizer.get_bos_token_id())
     compute_dtype = next(adapter.model.parameters()).dtype
+
+    # -- I1: resolve the attention backend ONCE per evaluate() call ---------- #
+    # "torch" -> L1 oracle op, "native" -> no override, "metal" -> the K4a
+    # native Metal op (MPS only).  Unknown names were rejected above;
+    # unsupported hardware/config raises UnsupportedBackendError here with the
+    # original load error chained (strict: surfaced, never silently replaced).
+    attn_backend = get_attention_backend(
+        attention_backend, device=dev, allow_metal_jit=allow_metal_jit, dtype=compute_dtype
+    )
     head = _native_head(adapter, compute_dtype)
 
     # -- run with eval mode set and state restored on normal/exceptional exit - #
@@ -1228,10 +1273,11 @@ def evaluate(
                 adapter, head, rows,
                 device=dev, max_rows=max_rows, max_context=ctx, max_width=packed_width or ctx,
                 pad_token_id=bos, strategy=strategy,
-                attention_backend=attention_backend, audit=audit,
+                attn_backend=attn_backend, audit=audit,
             )
     finally:
         adapter.model.train(was_training)
+    backend_detail = attn_backend.stats()
 
     # -- device-side result assembly (single aggregate sync at the end) ------ #
     q_meta = {m.question_id: m for b in batches for m in b.row_meta}
@@ -1374,6 +1420,7 @@ def evaluate(
         rank_id=rank_id,
         world_size=world_size,
         load=load,
+        attention_backend_detail=backend_detail,
         selection=selection,
         stratified=stratified_report,
         weighted=weighted,
@@ -1508,6 +1555,26 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
             "weights": w,
             "label": base.weighted["label"],
         }
+    # I1: merge the actual-backend execution evidence across ranks (summed
+    # counts; the backend name/impl must agree)
+    backend_detail: Optional[dict] = None
+    details = [r.attention_backend_detail for r in results]
+    if any(d is not None for d in details):
+        if strict and any(d is None for d in details):
+            raise EvaluatorError(
+                "cannot combine: some ranks have attention_backend_detail and some do not"
+            )
+        ds = [d for d in details if d is not None]
+        if len({d.get("backend") for d in ds}) != 1 or len({d.get("impl") for d in ds}) != 1:
+            raise EvaluatorError(
+                f"cannot combine results with differing attention backend detail: "
+                f"{[(d.get('backend'), d.get('impl')) for d in ds]}"
+            )
+        backend_detail = dict(ds[0])
+        for k in ("kernel_calls", "python_calls", "metadata_transfers", "batches",
+                  "warmup_kernel_calls"):
+            if all(k in d for d in ds):
+                backend_detail[k] = sum(int(d[k]) for d in ds)
     return EvalResult(
         core=_core(per_task),
         per_task=per_task,
@@ -1523,6 +1590,7 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
         rank_id=-1,
         world_size=base.world_size,
         load=base.load,
+        attention_backend_detail=backend_detail,
         selection=base.selection,
         stratified=stratified,
         weighted=weighted,

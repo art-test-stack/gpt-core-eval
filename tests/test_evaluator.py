@@ -38,6 +38,16 @@ equality incl. distributed shards; unique vs ordinary token counts; actual
 forward/head/attention-call instrumentation; MPS packed correctness if
 available.
 
+Covered (I1, TODO §11): ``attention_backend="metal"`` integrates the reviewed
+K4a native Metal op into the packed evaluator path — unknown backend names and
+non-MPS hardware/unsupported dtypes rejected before any forward (original load
+error chained, no silent fallback); tiny end-to-end MPS parity packed-metal vs
+torch-oracle vs native independent rows (winners/LM decisions identical, CORE
+unchanged, NLL drift within tolerance); actual kernel execution counted via
+the K4a binding's ``kernel_stats`` (python_calls == substituted calls,
+kernel_calls == warmup + layer dispatches, metadata device transfer once per
+batch); distributed combine merges the backend evidence.
+
 Run: PYTHONPATH=src <venv-with-torch+transformers+pyarrow+pytest>/bin/python -m pytest tests/test_evaluator.py -q
 """
 
@@ -61,7 +71,11 @@ _gptlab_src = os.environ.get("CORE_EVAL_GPTLAB_SRC")
 if _gptlab_src:
     sys.path.insert(0, _gptlab_src)
 
-from core_eval.attention import shared_prefix_attn  # noqa: E402
+from core_eval.attention import (  # noqa: E402
+    UnsupportedBackendError,
+    get_attention_backend,
+    shared_prefix_attn,
+)
 from core_eval import data as D  # noqa: E402
 from core_eval.data import load_prepared  # noqa: E402
 from core_eval.evaluator import (  # noqa: E402
@@ -1162,6 +1176,129 @@ def test_packed_mps_tiny_model_if_available(prepared, tok):
     assert r_mps.core == pytest.approx(r_cpu_p.core, abs=1e-4)
     assert r_cpu_p.core == r_cpu_o.core  # CPU packed == CPU ordinary
     print(f"MPS packed: max NLL diff vs CPU packed {max_diff:.3e}, core {r_mps.core:.6f} vs {r_cpu_p.core:.6f}")
+
+
+# --------------------------------------------------------------------------- #
+# I1 — Metal attention backend integration (TODO §11 I1)                     #
+# --------------------------------------------------------------------------- #
+
+
+def test_attention_backend_name_and_hardware_rejection(prepared, tok):
+    """Unknown attention_backend names are rejected; packed+native rejected;
+    metal on non-MPS hardware is rejected BEFORE any forward with no silent
+    fallback (the actual used backend is never faked)."""
+    model = make_model()
+    adapter = ModelAdapter(model, tok)
+    with pytest.raises(EvaluatorError, match="attention_backend"):
+        evaluate(adapter, tok, prepared, device="cpu", attention_backend="fa4")
+    with pytest.raises(EvaluatorError, match="packed"):
+        evaluate(adapter, tok, prepared, device="cpu", strategy="packed", attention_backend="native")
+    with pytest.raises(UnsupportedBackendError, match="MPS"):
+        evaluate(adapter, tok, prepared, device="cpu", strategy="packed", attention_backend="metal")
+    assert adapter.stats.trunk_calls == 0  # rejected before any forward ran
+
+
+def test_metal_packed_end_to_end_mps_if_available(prepared, tok, monkeypatch):
+    """I1 acceptance: tiny end-to-end parity on MPS, strategy="packed",
+    attention_backend="metal" vs "torch" (oracle) vs "native" independent rows
+    on a tiny in-memory HF model + tiny staged artifact: identical winners/LM
+    decisions, NLL drift within tolerance, CORE unchanged, and actual Metal
+    kernel execution counted via the K4a binding's kernel_stats."""
+    if not torch.backends.mps.is_available():
+        pytest.skip("MPS not available on this host")
+    monkeypatch.setenv("CORE_EVAL_METAL_DEV_JIT", "1")  # dev shader compile (qualification loop)
+
+    model_cpu = make_model()
+    r_torch_cpu = evaluate(model_cpu, tok, prepared, device="cpu", strategy="packed",
+                           attention_backend="torch", audit=True)
+    model_mps = make_model()
+    model_mps.load_state_dict(model_cpu.state_dict())
+    model_mps.to("mps")
+    r_metal = evaluate(model_mps, tok, prepared, device="mps", strategy="packed",
+                       attention_backend="metal", audit=True)
+    r_torch_mps = evaluate(model_mps, tok, prepared, device="mps", strategy="packed",
+                           attention_backend="torch", audit=True)
+    r_native = evaluate(model_cpu, tok, prepared, device="cpu", strategy="ordinary",
+                        attention_backend="native", max_rows=1, audit=True)  # independent rows
+
+    # identical winners / LM decisions / input identities; CORE unchanged
+    assert r_metal.core == r_torch_cpu.core == r_torch_mps.core == r_native.core
+    a_m = {a.question_id: a for a in r_metal.audit}
+    a_t = {a.question_id: a for a in r_torch_mps.audit}
+    a_n = {a.question_id: a for a in r_native.audit}
+    assert set(a_m) == set(a_t) == set(a_n)
+    max_d_t = max_d_n = max_logit = 0.0
+    for q in a_m:
+        assert a_m[q].winner == a_t[q].winner == a_n[q].winner, q
+        assert a_m[q].correct == a_n[q].correct, q
+        assert a_m[q].token_ids == a_n[q].token_ids and a_m[q].score_spans == a_n[q].score_spans, q
+        if a_m[q].kind == "lm":
+            assert a_m[q].greedy_tokens == a_n[q].greedy_tokens, q
+        for x, y in zip(a_m[q].option_scores, a_t[q].option_scores):
+            max_d_t = max(max_d_t, abs(x - y))
+        for x, y in zip(a_m[q].option_scores, a_n[q].option_scores):
+            max_d_n = max(max_d_n, abs(x - y))
+        for lm_, lt in zip(a_m[q].selected_logits, a_t[q].selected_logits):
+            max_logit = max(max_logit, max(abs(x - y) for x, y in zip(lm_, lt)))
+    assert max_d_t < 1e-4, f"metal vs torch oracle max NLL diff {max_d_t}"
+    assert max_d_n < 5e-3, f"metal vs native rows max NLL diff {max_d_n}"
+    assert max_logit < 1e-4, f"metal vs torch max selected-logit diff {max_logit}"
+
+    # dispatch evidence: entered python function vs kernel imported vs executed
+    # vs numerically qualified (the parity above is the numerical qualification)
+    d = r_metal.attention_backend_detail
+    assert r_metal.attention_backend == "metal"
+    assert d["backend"] == "metal" and d["impl"].startswith("dev-binding")
+    assert d["kernel_imported"] is True and d["kernel_executed"] is True
+    assert d["python_calls"] == r_metal.counts.attention_calls  # every substituted call entered the op
+    assert d["kernel_calls"] == d["warmup_kernel_calls"] + r_metal.counts.attention_calls  # real dispatches
+    assert d["metadata_transfers"] == r_metal.counts.batches    # device transfer once per batch
+    assert d["batches"] == r_metal.counts.batches
+    ld = d["last_dispatch"]
+    assert ld["kernel"] == "sp_attn_f32" and ld["device"].startswith("mps")
+    assert ld["dtype"] == "torch.float32" and ld["Hq"] == 2 and ld["Hkv"] == 2 and ld["D"] == 16
+    assert r_metal.counts.forwards == r_metal.counts.batches              # one trunk forward per batch
+    assert r_metal.counts.attention_calls == r_metal.counts.forwards * 2  # 2 layers
+    assert r_metal.counts.unique_tokens < r_metal.counts.logical_tokens   # prefix shared once
+    print(f"I1 metal e2e: core {r_metal.core:.6f} == torch == native; max NLL diff vs oracle "
+          f"{max_d_t:.2e}, vs native rows {max_d_n:.2e}; max selected-logit diff {max_logit:.2e}; "
+          f"kernel_calls {d['kernel_calls']} (warmup {d['warmup_kernel_calls']} + "
+          f"{r_metal.counts.attention_calls} layer dispatches), python_calls {d['python_calls']}, "
+          f"metadata_transfers {d['metadata_transfers']} == batches {r_metal.counts.batches}, "
+          f"forwards {r_metal.counts.forwards}, unique {r_metal.counts.unique_tokens} < "
+          f"logical {r_metal.counts.logical_tokens}")
+
+    # distributed: per-rank metal results combine with merged backend evidence
+    ranks = [evaluate(model_mps, tok, prepared, device="mps", strategy="packed",
+                      attention_backend="metal", rank_id=r, world_size=2) for r in (0, 1)]
+    comb = combine_results(ranks)
+    assert comb.core == r_metal.core
+    assert comb.attention_backend == "metal"
+    assert comb.attention_backend_detail["kernel_calls"] == sum(
+        x.attention_backend_detail["kernel_calls"] for x in ranks)
+    assert comb.attention_backend_detail["metadata_transfers"] == sum(
+        x.attention_backend_detail["metadata_transfers"] for x in ranks)
+
+    # unsupported compute dtype is rejected at backend resolution (no forward,
+    # no fallback); MPS itself cannot hold a float64 model, so this is checked
+    # at the dispatch boundary used by evaluate()
+    with pytest.raises(UnsupportedBackendError, match="dtype"):
+        get_attention_backend("metal", device="mps", dtype=torch.float64)
+
+
+def test_metal_strict_load_error_surfaces_mps_if_available(prepared, tok, monkeypatch):
+    """Strict metal backend surfaces the ORIGINAL load error (chained) when no
+    shader toolchain is configured — no silent fallback to torch."""
+    if not torch.backends.mps.is_available():
+        pytest.skip("MPS not available on this host")
+    for var in ("CORE_EVAL_METAL_DEV_JIT", "CORE_EVAL_METAL_METALLIB", "CORE_EVAL_LOCAL_KERNELS"):
+        monkeypatch.delenv(var, raising=False)
+    model_mps = make_model().to("mps")
+    with pytest.raises(UnsupportedBackendError, match="load/exec probe") as ei:
+        evaluate(model_mps, tok, prepared, device="mps", strategy="packed",
+                 attention_backend="metal", allow_metal_jit=False)
+    assert ei.value.__cause__ is not None
+    assert "no Metal shader library" in str(ei.value.__cause__)
 
 
 # --------------------------------------------------------------------------- #

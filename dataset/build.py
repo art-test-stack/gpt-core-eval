@@ -65,6 +65,7 @@ import json
 import os
 import platform
 import random
+import re
 import shutil
 import sys
 import tempfile
@@ -546,6 +547,11 @@ def build_config(bundle, out_dir, config, cap, shard_rows=DEFAULT_SHARD_ROWS):
     manifests_dir.mkdir(parents=True, exist_ok=True)
     mpath = manifests_dir / f"{config}.json"
     mpath.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    produced = {entry["path"] for entry in files}
+    for path in (out_dir / "data" / config).glob("train-*.parquet"):
+        generated = re.fullmatch(r"train-[0-9]{5,}-of-[0-9]{5,}\.parquet", path.name)
+        if generated and str(path.relative_to(out_dir)) not in produced:
+            path.unlink()
     return manifest
 
 
@@ -615,6 +621,15 @@ def verify_output(out_dir, bundle=None, configs=None):
             report["configs"][cfg] = rep
             report["ok"] = False
             continue
+        listed = [entry["path"] for entry in manifest["files"]]
+        actual = {str(path.relative_to(out_dir))
+                  for path in (out_dir / "data" / cfg).glob("train-*.parquet")}
+        paths_ok = len(listed) == len(set(listed)) and set(listed) == actual
+        rep["checks"]["shard_paths"] = "ok" if paths_ok else "MISMATCH"
+        tasks_ok = True
+        if bundle is not None:
+            tasks_ok = manifest.get("tasks") == config_task_table(bundle, manifest["cap"])
+            rep["checks"]["tasks"] = "ok" if tasks_ok else "MISMATCH"
         # per-file sha256 (tamper detection)
         file_ok = True
         for entry in manifest["files"]:
@@ -689,7 +704,7 @@ def verify_output(out_dir, bundle=None, configs=None):
             rep["parity_rows_compared"] = count
             rep["mismatches"] = mismatches
             rep["checks"]["parity_vs_pinned_stock"] = "ok" if not mismatches else f"{len(mismatches)} mismatches"
-        rep["ok"] = file_ok and content_ok and fp_ok and rep["checks"]["num_rows"] == "ok" and not rep["mismatches"]
+        rep["ok"] = paths_ok and tasks_ok and file_ok and content_ok and fp_ok and rep["checks"]["num_rows"] == "ok" and not rep["mismatches"]
         report["configs"][cfg] = rep
         report["ok"] = report["ok"] and rep["ok"]
     return report

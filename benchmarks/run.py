@@ -492,11 +492,9 @@ ARM_SPECS = {
     # FA4 mask-only (K1) / sparse (K2b): attempted ONLY when a locally BUILT
     # kernel-builder artifact is loadable through the official kernels loader
     # (CORE_EVAL_LOCAL_KERNELS + get_local_kernel — the I1-style loader);
-    # otherwise recorded prepared-not-run with prepared_command.  On this base
-    # evaluate() accepts attention_backend in {torch, native, metal} only, so
-    # even with an artifact the fa4 names are rejected with the original
-    # EvaluatorError and recorded unsupported until the I1-FA4 wiring lands —
-    # never faked.
+    # otherwise recorded prepared-not-run with prepared_command.  Both backend
+    # names are wired into evaluate(); unavailable targets remain unsupported
+    # with their original errors.
     "packed-fa4-mask": {"kind": "packed", "strategy": "packed", "attention_backend": "fa4-mask",
                         "scoring": "exact", "scoring_backend": "torch",
                         "requires_local_kernels": True,
@@ -547,9 +545,9 @@ PREPARED_ARMS = [
      "status": "prepared-not-run", "blocker": "no CUDA device on this Mac; no H100 authorization", "timings": None},
     {"name": "gathered-varlen-fa4",
      "hypothesis": "Prompt computed once, branch K/V gathered via varlen FA4 (DSL JIT — JIT time disclosed separately from warm).",
-     "requires": "CUDA SM90 + pinned flash-attn4 @ kernels/shared_prefix_attn/fa4 + I1 wiring",
-     "command": "<cuda venv>/bin/python -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q  # GPU parity tests are prepared-skipped without CUDA; run on authorized H100",
-     "status": "prepared-not-run", "blocker": "no CUDA device on this Mac; no H100 authorization", "timings": None},
+     "requires": "CUDA SM90 + pinned flash-attn4 + a gathered-varlen comparator implementation and runner wiring",
+     "command": "",
+     "status": "prepared-not-run", "blocker": "gathered-varlen comparator not implemented; no CUDA device on this Mac; no H100 authorization", "timings": None},
     {"name": "stock-paged-fa3",
      "hypothesis": "Stock paged shared-prefix FA3 via the PUBLIC flash_attn_with_kvcache API (page_table + cache_seqlens, complete prompt-page sharing, partial-boundary copies) — comparator, not a private launcher.",
      "requires": "CUDA SM90 + flash-attn>=3.0; public API only (K0-FA3 verified cu_seqlens_k+page_table is rejected by the stable API)",
@@ -567,16 +565,16 @@ PREPARED_ARMS = [
      "status": "prepared-not-run", "blocker": "comparator not implemented; no CUDA authorization", "timings": None},
     {"name": "direct-fa4-mask",
      "hypothesis": "Direct FA4 mask-only over original contiguous Q/K/V + branch metadata (may still execute masked tiles).",
-     "requires": "CUDA SM90 + K1 merged source + K5 local build + built artifact loadable via CORE_EVAL_LOCAL_KERNELS + I1-FA4 wiring of the 'fa4-mask' name in evaluate()",
+     "requires": "CUDA SM90 + K1 merged source + built FA4 artifact loadable via CORE_EVAL_LOCAL_KERNELS + target parity qualification",
      "command": "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --dtype bfloat16 --arms ordinary,packed,packed-fa4-mask  # NOW a runner arm (packed-fa4-mask); attempted only with a built artifact; isolated parity first: -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k gpu",
-     "status": "prepared-not-run — wired as runner arm 'packed-fa4-mask' (attempted only when CORE_EVAL_LOCAL_KERNELS loads a built artifact via the official kernels loader; on this base evaluate() accepts attention_backend {torch,native,metal} only, so the name is recorded unsupported with the original error until I1-FA4 wiring — never faked)",
-     "blocker": "no CUDA device on this Mac; no built fa4 artifact (K5 build pending); no H100 authorization", "timings": None},
+     "status": "prepared-not-run — wired as runner arm 'packed-fa4-mask' (attempted only when CORE_EVAL_LOCAL_KERNELS loads a built artifact via the official kernels loader; unavailable targets are recorded unsupported with the original error)",
+     "blocker": "no CUDA device on this Mac; FA4 artifact packaging/build pending; target parity pending; no H100 authorization", "timings": None},
     {"name": "direct-fa4-sparse",
      "hypothesis": "Direct FA4 block-sparse: same unique tensors, wholly masked tiles skipped (K2b); executed tile counts vs theoretical allowed pairs reported.",
-     "requires": "CUDA SM90 + K2b merged source + K5 build + built artifact loadable via CORE_EVAL_LOCAL_KERNELS + I1-FA4 wiring of the 'fa4-sparse' name in evaluate()",
+     "requires": "CUDA SM90 + K2b merged source + built FA4 artifact loadable via CORE_EVAL_LOCAL_KERNELS + target parity qualification",
      "command": "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --dtype bfloat16 --arms packed,packed-fa4-sparse  # NOW a runner arm (packed-fa4-sparse); isolated parity first: -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k 'gpu and sparse'",
-     "status": "prepared-not-run — wired as runner arm 'packed-fa4-sparse' (same artifact gate; recorded unsupported with the original error until I1-FA4 wiring — never faked)",
-     "blocker": "no CUDA device on this Mac; GPU parity pending; no built artifact; no H100 authorization", "timings": None},
+     "status": "prepared-not-run — wired as runner arm 'packed-fa4-sparse' (same artifact gate; unavailable targets are recorded unsupported with the original error)",
+     "blocker": "no CUDA device on this Mac; FA4 artifact packaging/build pending; target parity pending; no H100 authorization", "timings": None},
     {"name": "direct-fa3",
      "hypothesis": "Direct FA3 two-range branch tile traversal over original contiguous K/V (K3a option A, pending user approval for K3b).",
      "requires": "user approval of K3a option A + SM90a + K3b implementation",

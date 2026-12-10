@@ -451,6 +451,29 @@ def tokenizer_identity(tokenizer) -> dict:
     return ident
 
 
+def tokenizer_encoding_fingerprint(tokenizer, identity: dict | None = None) -> str:
+    """Immutable preparation semantics, independent of cosmetic wrapper metadata.
+
+    Opaque encoders retain only their known special IDs/settings; this cannot
+    establish compatibility of encoding behavior they do not expose.
+    """
+    if identity is None:
+        identity = tokenizer_identity(tokenizer)
+    semantic = {key: identity[key] for key in (
+        "encoding_state", "bos_id", "eos_id", "pad_id", "unk_id", "mask_id", "split_special_tokens"
+    )}
+    if (not callable(getattr(tokenizer, "core_eval_tokenizer_identity", None))
+            and callable(getattr(getattr(tokenizer, "backend_tokenizer", None), "to_str", None))):
+        encoder = _batch_encoder(tokenizer, required=False)
+        if encoder is None or encoder[1] == "add_special_tokens":
+            # HF resets these options, and a preloaded-only wrapper need not expose encoding.
+            semantic["encoding_state"] = {"backend": {
+                key: value for key, value in identity["encoding_state"]["backend"].items()
+                if key not in ("padding", "truncation")
+            }}
+    return _json_hash(semantic)
+
+
 def tokenizer_fingerprint(tokenizer) -> str:
     """sha256 hex of the canonical tokenizer identity."""
     return _json_hash(tokenizer_identity(tokenizer))
@@ -514,7 +537,7 @@ def default_cache_dir() -> Path:
 # ---------------------------------------------------------------------------
 
 
-def _batch_encoder(tokenizer):
+def _batch_encoder(tokenizer, *, required=True):
     """Select only demonstrated explicit no-automatic-specials interfaces."""
     def accepts(method, keyword):
         if not callable(method):
@@ -534,7 +557,9 @@ def _batch_encoder(tokenizer):
             return method, "prepend"
     if accepts(tokenizer, "add_special_tokens"):
         return tokenizer, "add_special_tokens"
-    raise DataError("tokenizer needs an explicit prepend, encode_batch(prepend_bos), or add_special_tokens interface")
+    if required:
+        raise DataError("tokenizer needs an explicit prepend, encode_batch(prepend_bos), or add_special_tokens interface")
+    return None
 
 
 def _encode_batch(tokenizer, prompts: Sequence[str], bos: int, stats: LoadStats | None, *, encoding=None) -> list[list[int]]:
@@ -972,6 +997,7 @@ class PreparedDataset:
         self.config: str = ""
         self.task_table: list[dict] = []
         # Known only for load_prepared; direct corebin readers cannot infer these.
+        self.preparation_encoding_fingerprint: str | None = None
         self.preparation_bos_token_id: int | None = None
         self.preparation_max_context: int | None = None
         # manifest content identity (also available on warm cache hits): lets
@@ -1412,6 +1438,7 @@ def load_prepared(
     task_types = {str(t["task"]): str(t["type"]) for t in man.get("tasks", []) if isinstance(t, dict) and "task" in t}
     _batch_encoder(tokenizer)
     identity = tokenizer_identity(tokenizer)
+    encoding_fingerprint = tokenizer_encoding_fingerprint(tokenizer, identity)
     fp = _prepared_fingerprint(man, config, identity, max_context)
     stats.fingerprint = fp
     cache = Path(cache_dir) if cache_dir is not None else default_cache_dir()
@@ -1423,6 +1450,7 @@ def load_prepared(
         # downstream aggregation (E1) without any raw rendered-row access
         ds.config = config
         ds.task_table = [dict(t) for t in man.get("tasks", []) if isinstance(t, dict)]
+        ds.preparation_encoding_fingerprint = encoding_fingerprint
         ds.preparation_bos_token_id = identity["bos_id"]
         ds.preparation_max_context = int(max_context)
         ds.manifest_fingerprint = str(man.get("fingerprint") or "")

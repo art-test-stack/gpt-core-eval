@@ -487,6 +487,9 @@ def _load_dataset(dataset, tokenizer, cap, max_context, strict, rank_id):
         if (ds.preparation_bos_token_id is not None
                 and ds.preparation_bos_token_id != D.get_bos_token_id(tokenizer)):
             raise EvaluatorError("prepared dataset BOS conflicts with the caller tokenizer BOS")
+        if (ds.preparation_encoding_fingerprint is not None
+                and ds.preparation_encoding_fingerprint != D.tokenizer_encoding_fingerprint(tokenizer)):
+            raise EvaluatorError("prepared dataset encoding conflicts with the caller tokenizer encoding")
         if (ds.preparation_max_context is not None
                 and max_context > ds.preparation_max_context and bool(ds.cropped.any())):
             raise EvaluatorError(

@@ -1460,6 +1460,7 @@ def test_real_gptlab_native_batch_bos(artifact, tmp_path):
     from types import SimpleNamespace
     module = pytest.importorskip("gpt_lab.tokenizer.tokenizer")
     from benchmarks.gptlab import GPTLabTokenizer
+    from core_eval.evaluator import _load_dataset
     config = SimpleNamespace(name="local-byte", pat_str=r"(?s).", vocab_size=257,
                              special_tokens=SimpleNamespace(bos="<BOS>"))
     def make_native():
@@ -1478,6 +1479,9 @@ def test_real_gptlab_native_batch_bos(artifact, tmp_path):
             expected = native.encode_batch(texts, prepend_bos=True)[row.option]
             assert list(row.token_ids) == expected == list(ready.row(index).token_ids)
         assert D._encoding_state(tokenizer) is not None
+        for prepared in (ds, ready):
+            for equivalent in equivalents:
+                assert _load_dataset(prepared, equivalent, None, 258, True, 0)[0] is prepared
     assert D.tokenizer_fingerprint(native) == D.tokenizer_fingerprint(equivalents[1])
     assert D.tokenizer_fingerprint(native) == D.tokenizer_fingerprint(equivalents[2])
 
@@ -1664,9 +1668,21 @@ def test_real_hf_split_special_tokens_invalidates_cache(tmp_path):
         {"<unk>": 0, "<bos>": 1, "ctx": 2, "ans": 3, "<": 4, ">": 5, "sep": 6, "<sep>": 7}, unk_token="<unk>"))
     backend.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
     tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=backend,
-        bos_token="<bos>", eos_token="<sep>", unk_token="<unk>")
+        bos_token="<bos>", eos_token="<sep>", pad_token="<sep>", unk_token="<unk>")
     row = dict(tiny_rows()[-1], prompt="ctx <sep>", full="ctx <sep> ans")
     artifact = make_artifact(tmp_path / "art", "full", None, [row], [TINY_TASKS[-1]])
+    import copy
+    from benchmarks.run import make_tiny_model
+    from core_eval.evaluator import evaluate, EvaluatorError
+
+    class WrappedTokenizer:
+        def __init__(self, tokenizer):
+            self.tokenizer = tokenizer
+
+        def __getattr__(self, name):
+            return getattr(self.tokenizer, name)
+
+    model = make_tiny_model(1234, 8, 32, 1, 2, 2, 16, 32)
     fingerprints = []
     for split, expected, span in ((False, [1, 2, 7, 3], (3, 4)), (True, [1, 2, 4, 6, 5, 3], (5, 6))):
         tokenizer.split_special_tokens = split
@@ -1677,6 +1693,32 @@ def test_real_hf_split_special_tokens_invalidates_cache(tmp_path):
         assert list(ds.row(0).token_ids) == list(ready.row(0).token_ids) == expected
         assert (ds.row(0).score_start, ds.row(0).score_end) == span
         fingerprints.append(cold.fingerprint)
+        for prepared in (ds, ready):
+            equivalent = copy.deepcopy(tokenizer)
+            equivalent.name_or_path = "cosmetic-copy"
+            equivalent("ctx", padding="max_length", truncation=True, max_length=10)
+            assert evaluate(model, WrappedTokenizer(equivalent), prepared, device="cpu").counts.questions_evaluated == 1
+            for change in ("split", "backend", "eos", "pad"):
+                changed = copy.deepcopy(tokenizer)
+                if change == "split":
+                    changed.split_special_tokens = not split
+                elif change == "backend":
+                    changed.backend_tokenizer.normalizer = tokenizers.normalizers.Lowercase()
+                else:
+                    setattr(changed, change + "_token", "<unk>")
+                handle = model.model.register_forward_pre_hook(lambda *_: pytest.fail("encoding conflict reached forward"))
+                try:
+                    with pytest.raises(EvaluatorError, match="encoding"):
+                        evaluate(model, changed, prepared, device="cpu")
+                finally:
+                    handle.remove()
+            # The preparation tokenizer itself can be mutated after loading.
+            tokenizer.split_special_tokens = not split
+            try:
+                with pytest.raises(EvaluatorError, match="encoding"):
+                    evaluate(model, tokenizer, prepared, device="cpu")
+            finally:
+                tokenizer.split_special_tokens = split
     assert fingerprints[0] != fingerprints[1]
 
 

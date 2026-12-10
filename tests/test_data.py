@@ -74,7 +74,10 @@ from core_eval.layout import plan_ordinary
 REPO = Path(__file__).resolve().parents[1]
 RUST_BIN = Path(os.environ.get("CORE_EVAL_RUST_BIN", REPO / ".tmp/codex/d2/cargo-target/release/corebin-dump"))
 RUST_MODULE_DIR = os.environ.get("CORE_EVAL_RUST_MODULE_DIR", str(REPO / ".tmp/codex/d2"))
-RUST_MODULE_SO = Path(RUST_MODULE_DIR) / "corebin_py.so"
+RUST_EXTENSION = ".pyd" if sys.platform == "win32" else ".so"
+RUST_LIBRARY = {"darwin": "libcorebin_py.dylib", "win32": "corebin_py.dll"}.get(
+    sys.platform, "libcorebin_py.so")
+RUST_MODULE_SO = Path(RUST_MODULE_DIR) / ("corebin_py" + RUST_EXTENSION)
 
 
 # ---------------------------------------------------------------------------
@@ -97,6 +100,9 @@ class TinyTokenizer:
         self.bos_token = "<bos>"
         self.eos_token = "<eos>"
         self.pad_token = "<pad>"
+
+    def core_eval_tokenizer_identity(self):
+        return {"algorithm": "ord-plus-four-v1", "bos": self.bos_token_id}
 
     def __len__(self):
         return 128
@@ -633,15 +639,16 @@ def rust_module():
         env = dict(os.environ)
         env["CARGO_TARGET_DIR"] = str(REPO / ".tmp/codex/d2/cargo-target-py")
         env["PYO3_PYTHON"] = sys.executable
-        env["RUSTFLAGS"] = ("-C link-args=-undefined -C link-args=dynamic_lookup "
-                            "-C link-args=-Wl,-platform_version,macos,14.0,14.0")
+        if sys.platform == "darwin":
+            env["RUSTFLAGS"] = ("-C link-args=-undefined -C link-args=dynamic_lookup "
+                                "-C link-args=-Wl,-platform_version,macos,14.0,14.0")
         try:
             subprocess.run(
                 ["cargo", "build", "--release", "--offline", "--manifest-path",
                  str(REPO / "rust/corebin_py/Cargo.toml")],
                 env=env, check=True, capture_output=True, timeout=900,
             )
-            dylib = REPO / ".tmp/codex/d2/cargo-target-py/release/libcorebin_py.dylib"
+            dylib = REPO / ".tmp/codex/d2/cargo-target-py/release" / RUST_LIBRARY
             if dylib.is_file():
                 shutil.copy(dylib, RUST_MODULE_SO)
                 return Path(RUST_MODULE_DIR)
@@ -884,22 +891,23 @@ def d3_rust_bin():
 @pytest.fixture(scope="session")
 def d3_rust_module():
     """Importable corebin_py extension built into .tmp/codex/d3."""
-    so = D3_TMP / "corebin_py.so"
+    so = D3_TMP / ("corebin_py" + RUST_EXTENSION)
     if so.is_file():
         return D3_TMP
     if shutil.which("cargo"):
         env = dict(os.environ)
         env["CARGO_TARGET_DIR"] = str(D3_TMP / "cargo-target-py")
         env["PYO3_PYTHON"] = sys.executable
-        env["RUSTFLAGS"] = ("-C link-args=-undefined -C link-args=dynamic_lookup "
-                            "-C link-args=-Wl,-platform_version,macos,14.0,14.0")
+        if sys.platform == "darwin":
+            env["RUSTFLAGS"] = ("-C link-args=-undefined -C link-args=dynamic_lookup "
+                                "-C link-args=-Wl,-platform_version,macos,14.0,14.0")
         try:
             subprocess.run(
                 ["cargo", "build", "--release", "--offline", "--manifest-path",
                  str(REPO / "rust/corebin_py/Cargo.toml")],
                 env=env, check=True, capture_output=True, timeout=900,
             )
-            dylib = D3_TMP / "cargo-target-py" / "release" / "libcorebin_py.dylib"
+            dylib = D3_TMP / "cargo-target-py" / "release" / RUST_LIBRARY
             if dylib.is_file():
                 shutil.copy(dylib, so)
                 return D3_TMP
@@ -1430,3 +1438,302 @@ def test_r2_prepared_fingerprint_independent_of_sidecar(rank_artifact, tmp_path)
     sc_alt = D.load_rank_sidecar(rank_artifact / "ranks" / "alt.json", manifest=man)
     assert sc_hand.content_sha256 != sc_alt.content_sha256
     assert sc_hand.select(1) != sc_alt.select(1)
+
+
+def test_real_hf_tokenizer_state_and_bos():
+    tokenizers = pytest.importorskip("tokenizers")
+    transformers = pytest.importorskip("transformers")
+    tokens = []
+    for q, a in ((2, 3), (3, 2)):
+        backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(
+            {"[UNK]": 0, "[BOS]": 1, "Q": q, "A": a}, unk_token="[UNK]"))
+        tokenizer = transformers.PreTrainedTokenizerFast(
+            tokenizer_object=backend, bos_token="[BOS]", unk_token="[UNK]")
+        assert D.get_bos_token_id(tokenizer) == 1
+        assert D._encode_batch(tokenizer, ["Q"], 1, None) == [[1, q]]
+        tokens.append(tokenizer)
+    assert D.tokenizer_fingerprint(tokens[0]) != D.tokenizer_fingerprint(tokens[1])
+
+
+def test_real_gptlab_native_batch_bos(artifact, tmp_path):
+    import copy
+    from types import SimpleNamespace
+    module = pytest.importorskip("gpt_lab.tokenizer.tokenizer")
+    from benchmarks.gptlab import GPTLabTokenizer
+    from core_eval.evaluator import _load_dataset
+    config = SimpleNamespace(name="local-byte", pat_str=r"(?s).", vocab_size=257,
+                             special_tokens=SimpleNamespace(bos="<BOS>"))
+    def make_native():
+        return module.Tokenizer({bytes([i]): i for i in range(256)}, ["<BOS>"], config)
+    native = make_native()
+    equivalents = [native, copy.copy(native), make_native(), GPTLabTokenizer(native)]
+    for i, tokenizer in enumerate(equivalents):
+        cache = tmp_path / f"cache-{i}"
+        cold, warm = LoadStats(), LoadStats()
+        ds = load_prepared(artifact, "cap16", tokenizer=tokenizer, cache_dir=cache, stats=cold)
+        ready = load_prepared(artifact, "cap16", tokenizer=tokenizer, cache_dir=cache, stats=warm)
+        assert not cold.cache_hit and warm.cache_hit and warm.tokenize_calls == 0
+        for index, row in enumerate(ds.rows()):
+            rendered = next(r for r in tiny_rows() if r["question_id"] == row.question_id)
+            texts = rendered["choices"] if row.kind != "lm" else [rendered["full"]]
+            expected = native.encode_batch(texts, prepend_bos=True)[row.option]
+            assert list(row.token_ids) == expected == list(ready.row(index).token_ids)
+        assert D._encoding_state(tokenizer) is not None
+        for prepared in (ds, ready):
+            for equivalent in equivalents:
+                assert _load_dataset(prepared, equivalent, None, 258, True, 0)[0] is prepared
+    assert D.tokenizer_fingerprint(native) == D.tokenizer_fingerprint(equivalents[1])
+    assert D.tokenizer_fingerprint(native) == D.tokenizer_fingerprint(equivalents[2])
+
+
+def test_unknown_tokenizer_disables_persistent_cache(artifact, tmp_path):
+    tokenizer = TinyTokenizer()
+    tokenizer.core_eval_tokenizer_identity = lambda: None
+    for _ in range(2):
+        stats = LoadStats()
+        load_prepared(artifact, "cap16", tokenizer=tokenizer, cache_dir=tmp_path / "cache", stats=stats)
+        assert not stats.cache_hit
+        assert stats.cache_writes == 0
+    assert not list((tmp_path / "cache").iterdir())
+
+
+def test_stock_keyword_forwarding_tokenizer():
+    class StockTokenizer(TinyTokenizer):
+        def encode(self, texts, prepend=None, append=None, num_threads=8):
+            return super().__call__(texts, prepend=prepend, append=append)
+
+        def __call__(self, texts, **kwargs):
+            return self.encode(texts, **kwargs)
+
+    assert D._encode_batch(StockTokenizer(), ["Q"], 1, None) == [[1, ord("Q") + 4]]
+
+
+@pytest.mark.parametrize("config,valid_cap,tampered_cap", [("full", None, 16), ("cap16", 16, None)])
+def test_manifest_cap_must_match_config_before_cache(tmp_path, tok, config, valid_cap, tampered_cap):
+    artifact = make_artifact(tmp_path / "artifact", config, valid_cap, tiny_rows(), TINY_TASKS)
+    cache = tmp_path / "cache"
+    load_prepared(artifact, config, tokenizer=tok, cache_dir=cache)
+    path = artifact / "manifests" / f"{config}.json"
+    manifest = json.loads(path.read_text())
+    manifest["cap"] = tampered_cap
+    path.write_text(json.dumps(manifest))
+    stats = LoadStats()
+    with pytest.raises(DataError, match="manifest cap"):
+        load_prepared(artifact, config, tokenizer=tok, cache_dir=cache, stats=stats)
+    assert stats.fingerprint == ""
+    assert stats.tokenize_calls == 0
+
+
+def test_strict_rust_rebuilds_corrupt_cache(rust_module, artifact, tok, tmp_path, monkeypatch):
+    monkeypatch.setenv("CORE_EVAL_RUST_MODULE_DIR", str(rust_module))
+    cache = tmp_path / "cache"
+    expected = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache)
+    next(cache.glob("*.corebin")).write_bytes(b"corrupt")
+    stats = LoadStats()
+    recovered = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache,
+                              backend="rust", strict=True, stats=stats)
+    assert recovered.content_digest() == expected.content_digest()
+    assert stats.invalid_cache_entries == 1
+    assert stats.cache_writes == 1
+    assert stats.backend == "rust"
+    assert not stats.cache_hit
+    assert not stats.fallback_reason
+
+
+def test_explicit_hf_style_bos_id_changes_prepared_cache(artifact, tmp_path):
+    tokenizers = pytest.importorskip("tokenizers")
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(
+        {"[UNK]": 0, "[BOS1]": 1, "[BOS2]": 2, "ctx": 3, "ans": 4}, unk_token="[UNK]"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+
+    class HFStyleTokenizer:
+        def __init__(self, bos):
+            self.backend_tokenizer = backend
+            self.bos_token_id = bos
+
+        def __len__(self):
+            return self.backend_tokenizer.get_vocab_size()
+
+        def __call__(self, texts, add_special_tokens=False):
+            return {"input_ids": [encoding.ids for encoding in self.backend_tokenizer.encode_batch(
+                texts, add_special_tokens=add_special_tokens)]}
+
+    first, second = HFStyleTokenizer(1), HFStyleTokenizer(2)
+    assert first.backend_tokenizer.to_str() == second.backend_tokenizer.to_str()
+    assert not hasattr(first, "bos_token") and not hasattr(second, "bos_token")
+    cache = tmp_path / "cache"
+    cold = LoadStats()
+    ds1 = load_prepared(artifact, "cap16", tokenizer=first, cache_dir=cache, stats=cold)
+    changed = LoadStats()
+    ds2 = load_prepared(artifact, "cap16", tokenizer=second, cache_dir=cache, stats=changed)
+    assert ds1.row(0).token_ids[0] == 1
+    assert ds2.row(0).token_ids[0] == 2
+    assert ds1.row(0).token_ids[1:] == ds2.row(0).token_ids[1:]
+    assert cold.fingerprint != changed.fingerprint
+    assert not changed.cache_hit and changed.tokenize_calls > 0
+    warm = LoadStats()
+    ds3 = load_prepared(artifact, "cap16", tokenizer=second, cache_dir=cache, stats=warm)
+    assert warm.cache_hit and warm.tokenize_calls == 0
+    assert ds3.row(0).token_ids[0] == 2
+
+
+def test_model_rank_text_digest_bound_to_manifest_and_prepared_routes(rank_artifact, tok, tmp_path, monkeypatch):
+    manifest_path = rank_artifact / "manifests" / "full.json"
+    manifest = json.loads(manifest_path.read_text())
+    text_path = rank_artifact / "rank_text.json"
+    text_path.write_text(json.dumps({row["question_id"]: row["prompt"] for row in rank_rows_artifact()}))
+    digest = D._sha256_file(text_path)
+    manifest["rank_text"] = {"path": text_path.name, "sha256": digest}
+    manifest_path.write_text(json.dumps(manifest))
+    path = make_rank_sidecar(rank_artifact, "model", RANK_ROWS, manifest=manifest,
+        meta_overrides={"embedding.kind": "pinned_model", "embedding.source": "model:local@" + "a" * 40,
+                        "embedding.model": "local", "embedding.revision": "a" * 40,
+                        "embedding.rank_text_sha256": digest})
+    assert D.load_rank_sidecar(path, manifest=manifest).task_sizes == {"taskA": 4, "taskB": 2}
+    metadata = json.loads(path.read_text())
+    metadata["embedding"]["rank_text_sha256"] = "0" * 64
+    path.write_text(json.dumps(metadata))
+    with pytest.raises(DataError, match="rank.text"):
+        D.load_rank_sidecar(path, manifest=manifest)
+    metadata["embedding"]["rank_text_sha256"] = digest
+    path.write_text(json.dumps(metadata))
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("CORE_EVAL_CACHE_DIR", str(cache))
+    cold, warm = LoadStats(), LoadStats()
+    ds = load_prepared(rank_artifact, "full", tokenizer=tok, cache_dir=cache, stats=cold)
+    ready = load_prepared(rank_artifact, "full", tokenizer=tok, cache_dir=cache, stats=warm)
+    assert not cold.cache_hit and warm.cache_hit
+    assert ds.manifest_rank_text_sha256 == ready.manifest_rank_text_sha256 == digest
+    from benchmarks.run import make_tiny_model
+    from core_eval.evaluator import evaluate
+    model = make_tiny_model(1234, 128, 32, 2, 2, 2, 16, 64)
+    for source in ((rank_artifact, "full"), ready):
+        result = evaluate(model, tok, source, device="cpu", ranks=path, stratified_cap=2)
+        assert result.selection == "stratified"
+    metadata["embedding"]["rank_text_sha256"] = "0" * 64
+    path.write_text(json.dumps(metadata))
+    for source in ((rank_artifact, "full"), ready):
+        with pytest.raises(DataError, match="rank.text"):
+            evaluate(model, tok, source, device="cpu", ranks=path, stratified_cap=2)
+    metadata["embedding"].update(kind="supplied_matrix", source="matrix:test", model=None, revision=None)
+    path.write_text(json.dumps(metadata))
+    assert D.load_rank_sidecar(path, manifest=manifest).task_sizes == {"taskA": 4, "taskB": 2}
+
+
+def test_special_ids_resolve_without_token_strings():
+    from types import SimpleNamespace
+    tokenizer = SimpleNamespace(bos_token_id=0, eos_token_id=0, pad_token_id=0)
+    identity = D.tokenizer_identity(tokenizer)
+    assert (identity["bos_id"], identity["eos_id"], identity["pad_id"]) == (0, 0, 0)
+    assert D.get_eos_token_id(tokenizer) == 0 and D.get_pad_token_id(tokenizer) == 0
+    tokenizer.eos_token_id = tokenizer.pad_token_id = None
+    assert D.get_eos_token_id(tokenizer) is None and D.get_pad_token_id(tokenizer) == 0
+    tokenizer.get_bos_token_id = lambda: 2
+    tokenizer.get_eos_token_id = lambda: 1
+    tokenizer.get_pad_token_id = lambda: 0
+    assert (D.get_bos_token_id(tokenizer), D.get_eos_token_id(tokenizer), D.get_pad_token_id(tokenizer)) == (2, 1, 0)
+    tokenizer.get_bos_token_id = lambda: None
+    with pytest.raises(DataError, match="BOS"):
+        D.get_bos_token_id(tokenizer)
+
+
+@pytest.mark.parametrize("eos,pad", [("<sep>", "ans"), ("<bos>", "<bos>"), (None, None)])
+def test_real_hf_special_content_and_no_automatic_eos(tmp_path, eos, pad):
+    tokenizers = pytest.importorskip("tokenizers")
+    transformers = pytest.importorskip("transformers")
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(
+        {"<bos>": 0, "<unk>": 1, "ctx": 2, "ans": 3, "<": 4, ">": 5, "sep": 6, "<sep>": 7}, unk_token="<unk>"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    backend.post_processor = tokenizers.processors.TemplateProcessing(
+        single="<bos> $A <sep>", special_tokens=[("<bos>", 0), ("<sep>", 7)])
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=backend, bos_token="<bos>",
+        eos_token=eos, pad_token=pad, unk_token="<unk>")
+    row = dict(tiny_rows()[-1], prompt="<bos> ctx", full=f"<bos> ctx {eos or '<sep>'} ans")
+    artifact = make_artifact(tmp_path / "art", "full", None, [row], [TINY_TASKS[-1]])
+    ds = load_prepared(artifact, "full", tokenizer=tokenizer, cache_dir=tmp_path / "cache")
+    expected = [0] + tokenizer(row["full"], add_special_tokens=False)["input_ids"]
+    assert list(ds.row(0).token_ids) == expected
+    assert expected[:2] == [0, 0] and expected[-1] == 3
+    assert ds.row(0).score_end == len(expected)
+    if eos == "<bos>":
+        assert 0 in expected[ds.row(0).score_start:ds.row(0).score_end]
+    assert D.get_eos_token_id(tokenizer) == tokenizer.eos_token_id
+    assert D.get_pad_token_id(tokenizer) == (tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0)
+
+
+def test_real_hf_split_special_tokens_invalidates_cache(tmp_path):
+    tokenizers = pytest.importorskip("tokenizers")
+    transformers = pytest.importorskip("transformers")
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(
+        {"<unk>": 0, "<bos>": 1, "ctx": 2, "ans": 3, "<": 4, ">": 5, "sep": 6, "<sep>": 7}, unk_token="<unk>"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=backend,
+        bos_token="<bos>", eos_token="<sep>", pad_token="<sep>", unk_token="<unk>")
+    row = dict(tiny_rows()[-1], prompt="ctx <sep>", full="ctx <sep> ans")
+    artifact = make_artifact(tmp_path / "art", "full", None, [row], [TINY_TASKS[-1]])
+    import copy
+    from benchmarks.run import make_tiny_model
+    from core_eval.evaluator import evaluate, EvaluatorError
+
+    class WrappedTokenizer:
+        def __init__(self, tokenizer):
+            self.tokenizer = tokenizer
+
+        def __getattr__(self, name):
+            return getattr(self.tokenizer, name)
+
+    model = make_tiny_model(1234, 8, 32, 1, 2, 2, 16, 32)
+    fingerprints = []
+    for split, expected, span in ((False, [1, 2, 7, 3], (3, 4)), (True, [1, 2, 4, 6, 5, 3], (5, 6))):
+        tokenizer.split_special_tokens = split
+        cold, warm = LoadStats(), LoadStats()
+        ds = load_prepared(artifact, "full", tokenizer=tokenizer, cache_dir=tmp_path / "cache", stats=cold)
+        ready = load_prepared(artifact, "full", tokenizer=tokenizer, cache_dir=tmp_path / "cache", stats=warm)
+        assert not cold.cache_hit and warm.cache_hit and warm.tokenize_calls == 0
+        assert list(ds.row(0).token_ids) == list(ready.row(0).token_ids) == expected
+        assert (ds.row(0).score_start, ds.row(0).score_end) == span
+        fingerprints.append(cold.fingerprint)
+        for prepared in (ds, ready):
+            equivalent = copy.deepcopy(tokenizer)
+            equivalent.name_or_path = "cosmetic-copy"
+            equivalent("ctx", padding="max_length", truncation=True, max_length=10)
+            assert evaluate(model, WrappedTokenizer(equivalent), prepared, device="cpu").counts.questions_evaluated == 1
+            for change in ("split", "backend", "eos", "pad"):
+                changed = copy.deepcopy(tokenizer)
+                if change == "split":
+                    changed.split_special_tokens = not split
+                elif change == "backend":
+                    changed.backend_tokenizer.normalizer = tokenizers.normalizers.Lowercase()
+                else:
+                    setattr(changed, change + "_token", "<unk>")
+                handle = model.model.register_forward_pre_hook(lambda *_: pytest.fail("encoding conflict reached forward"))
+                try:
+                    with pytest.raises(EvaluatorError, match="encoding"):
+                        evaluate(model, changed, prepared, device="cpu")
+                finally:
+                    handle.remove()
+            # The preparation tokenizer itself can be mutated after loading.
+            tokenizer.split_special_tokens = not split
+            try:
+                with pytest.raises(EvaluatorError, match="encoding"):
+                    evaluate(model, tokenizer, prepared, device="cpu")
+            finally:
+                tokenizer.split_special_tokens = split
+    assert fingerprints[0] != fingerprints[1]
+
+
+def test_unsupported_kwargs_tokenizer_fails_before_cache(artifact, tmp_path):
+    class Unsupported(TinyTokenizer):
+        def __call__(self, texts, **kwargs):
+            return super().__call__(texts)
+    stats = LoadStats()
+    with pytest.raises(DataError, match="explicit"):
+        load_prepared(artifact, "cap16", tokenizer=Unsupported(), cache_dir=tmp_path / "cache", stats=stats)
+    assert stats.cache_writes == 0 and stats.tokenize_calls == 0
+
+
+def test_hf_style_list_of_mapping_batch_output():
+    class Tokenizer:
+        def __call__(self, texts, add_special_tokens=False):
+            return [{"input_ids": [4, 5]} for _ in texts]
+    assert D._encode_batch(Tokenizer(), ["Q"], 0, None) == [[0, 4, 5]]

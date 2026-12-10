@@ -554,3 +554,26 @@ def test_reviewed_s2_module_integrated_matches_s1_on_identical_states():
     # elsewhere, never a silent dispatch)
     with pytest.raises(mod.UnsupportedBackendError, match="CUDA"):
         mod.candidate_scores(hidden, head.weight, states, targets, **kw)
+
+
+def test_exact_projection_returns_requested_greedy_ids_without_second_head(monkeypatch):
+    hidden = torch.tensor([[1., 0.], [0., 1.], [1., 1.]])
+    head = NativeHead(weight=torch.tensor([[2., 0.], [0., 3.], [1., 1.]]), bias=None, valid_vocab=3)
+    expected = head.project(hidden).argmax(dim=-1)
+    project = NativeHead.project
+    calls = []
+
+    def counted(self, states, **kwargs):
+        calls.append(states.shape[0])
+        return project(self, states, **kwargs)
+
+    monkeypatch.setattr(NativeHead, "project", counted)
+    audit = ScoringAudit(greedy_states=torch.tensor([2, 0, 2]))
+    scores = token_nll(hidden, head, torch.tensor([[0, 0], [1, 1], [2, 1]]), audit=audit)
+    assert torch.isfinite(scores).all()
+    assert torch.equal(audit.greedy_tokens, expected[torch.tensor([2, 0, 2])])
+    assert calls == [3]
+    assert audit.n_full_projections == 1 and audit.n_states_projected == 3
+    audit.greedy_states = None
+    token_nll(hidden, head, torch.tensor([[0, 0]]), audit=audit)
+    assert audit.greedy_tokens is None

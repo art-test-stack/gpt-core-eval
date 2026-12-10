@@ -7,26 +7,20 @@ unchanged: demos for any stratified cap come from the FULL-population
 stock-rendered prompts (R2 concern), so no per-cap prompts are produced here.
 
 Pipeline (all deterministic given the recorded seed + configs):
-  1. Read the staged ``full`` config (Parquet shards + ``manifests/full.json``)
-     and load ONLY ``task`` / ``question_id`` / ``prompt``. The ``choices``,
-     ``gold`` and ``full`` (answer) columns are never read: embeddings are
-     computed from question/context text only, with no gold-label/answer
-     leakage. The per-file sha256 and row counts of the source manifest are
-     verified first (tamper detection), so the sidecar can be rebuilt from the
-     staged artifact alone, without rendering or tokenization.
-  2. Embed the prompts through a pluggable embedding source:
-       * ``matrix:<path.npz|path.json>``  -- a supplied embedding matrix aligned
-         by stable question IDs (exact ID coverage and rectangular finite dims
-         are validated; provenance recorded in the sidecar). Used for tests and
-         offline runs; no encoder download.
-       * ``model:<name>[@<revision>]``    -- a pinned embedding model encoded
-         through the optional ``sentence-transformers`` package (lazy import;
-         NOT a runtime dependency -- request it via the coordinator). L2
-         normalization is applied. No large encoder is downloaded by the tests.
-     OPEN DECISION (coordinator/user, recorded here as a documented parameter):
-     ``DEFAULT_EMBEDDING_MODEL`` / ``DEFAULT_EMBEDDING_REVISION`` below are the
-     default pinned model and revision. They are intentionally not yet settled;
-     pin a concrete model + commit revision before any production rank build.
+  1. Read the staged ``full`` config's task/question IDs and verify its shard
+     hashes and row counts. Model embeddings use the separately hashed
+     ``rank_text/full.json`` mapping of raw MC queries, LM contexts, and sorted
+     unlabeled schema contexts. Scored prompts remain available only through
+     an explicit rendering-inspection request.
+  2. Embed question/context text through an explicit embedding source:
+       * ``matrix:<path.npz|path.json>`` supplies a matrix aligned by stable
+         question IDs. Exact ID coverage, finite dimensions and its content
+         digest are verified without requiring a text sidecar.
+       * ``model:<name>@<40-hex-revision>`` uses an immutable model commit via
+         optional ``sentence-transformers`` (lazy import). Its revision and
+         text digest are recorded. Tests use a deterministic encoder stub.
+     The default embedding model and revision remain an open decision. Every
+     generation request must provide an explicit embedding source.
   3. Within each task, form a small number of semantic strata with a minimal,
      pinned clustering strategy: deterministic Lloyd k-means over L2-normalized
      embeddings (cosine distance), seeded initial centroids (numpy
@@ -97,6 +91,7 @@ import hashlib
 import json
 import platform
 import random
+import re
 import sys
 from fractions import Fraction
 from pathlib import Path
@@ -115,11 +110,8 @@ DEFAULT_MAX_STRATA = 8
 DEFAULT_MIN_STRATUM_SIZE = 32
 DEFAULT_KMEANS_MAX_ITER = 100
 DEFAULT_EMBED_BATCH_SIZE = 256
-# OPEN DECISION (coordinator/user): default embedding model + revision pin.
-# Not settled yet -- pin a concrete model name and immutable commit revision
-# before any production rank build; tests always use supplied synthetic matrices.
-DEFAULT_EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
-DEFAULT_EMBEDDING_REVISION = None  # None = unpinned (OPEN); pin a commit SHA
+# The default embedding model/revision remains a coordinator/user decision.
+# Generation requires an explicit supplied matrix or immutable model pin.
 
 
 # ---------------------------------------------------------------------------
@@ -183,16 +175,36 @@ def verify_dataset_files(dataset_dir, manifest):
     return paths, n
 
 
-def load_population(dataset_dir, config=DEFAULT_CONFIG, columns=("task", "question_id", "prompt")):
-    """Read the staged config's question IDs (and optionally prompt text).
+def load_rank_text(dataset_dir, manifest, question_ids=None):
+    """Load verified question/context text keyed by the full population's IDs."""
+    entry = manifest.get("rank_text")
+    if entry is None:
+        raise ValueError("full artifact needs a rank_text sidecar for model embeddings")
+    relative = Path(entry["path"])
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("rank_text path must be relative to the dataset")
+    path = Path(dataset_dir) / relative
+    if sha256_file(path) != entry["sha256"]:
+        raise ValueError("rank_text digest mismatch")
+    text = json.loads(path.read_text(encoding="utf-8"))
+    if question_ids is None:
+        _, tasks = load_population(dataset_dir, manifest["config"], columns=("task", "question_id"))
+        question_ids = [qid for entries in tasks.values() for qid, _ in entries]
+    ids = set(question_ids)
+    if not isinstance(text, dict) or set(text) != ids or not all(isinstance(value, str) for value in text.values()):
+        raise ValueError("rank_text must contain exactly the population IDs with string text")
+    return text
 
-    Returns (manifest, {task: [(question_id, ...)] in file order}). Only the
-    requested columns are read -- by default task/question_id/prompt, never
-    choices/gold/full, so no answer text can leak into embeddings.
+
+def load_population(dataset_dir, config=DEFAULT_CONFIG, columns=None):
+    """Read IDs with verified ranking text, or explicitly selected scored columns.
+
+    Explicit ``columns`` keeps the rendering-inspection API available. Model
+    embeddings always read the separate question/context sidecar.
     """
     manifest = read_manifest(dataset_dir, config)
     paths, _n = verify_dataset_files(dataset_dir, manifest)
-    cols = list(columns)
+    cols = list(columns) if columns is not None else ["task", "question_id"]
     tasks = {}
     seen = set()
     for p in paths:
@@ -213,6 +225,9 @@ def load_population(dataset_dir, config=DEFAULT_CONFIG, columns=("task", "questi
     manifest_tasks = {t["task"] for t in manifest["tasks"]}
     if set(tasks) != manifest_tasks:
         raise ValueError(f"task set mismatch: parquet {sorted(tasks)} vs manifest {sorted(manifest_tasks)}")
+    if columns is None:
+        text = load_rank_text(dataset_dir, manifest, seen)
+        tasks = {task: [(qid, text[qid]) for qid, _ in entries] for task, entries in tasks.items()}
     return manifest, tasks
 
 
@@ -274,7 +289,7 @@ def embed_with_model(texts, model, revision, batch_size):
 def resolve_embeddings(source, question_ids, texts, batch_size=DEFAULT_EMBED_BATCH_SIZE):
     """Resolve an embedding source to a matrix aligned with ``question_ids``.
 
-    ``source``: ``matrix:<path>`` or ``model:<name>[@<revision>]``.
+    ``source``: ``matrix:<path>`` or ``model:<name>@<40-hex-revision>``.
     Returns (matrix float32 aligned to question_ids, embedding config dict).
     For supplied matrices the ID sets must match EXACTLY (full coverage, no extras).
     """
@@ -289,24 +304,26 @@ def resolve_embeddings(source, question_ids, texts, batch_size=DEFAULT_EMBED_BAT
         index = {qid: i for i, qid in enumerate(ids)}
         mat = mat[[index[q] for q in question_ids]]
         cfg = {"kind": "supplied_matrix", "source": source, "model": None, "revision": None,
-               "dim": int(mat.shape[1])}
+               "dim": int(mat.shape[1]), "sha256": sha256_file(source[len("matrix:"):])}
     elif source.startswith("model:"):
         spec = source[len("model:"):]
         if "@" in spec:
             model, revision = spec.rsplit("@", 1)
         else:
             model, revision = spec, None
+        if revision is None or re.fullmatch(r"[0-9a-fA-F]{40}", revision) is None:
+            raise ValueError("model embeddings require an immutable 40-hex revision")
         mat = embed_with_model(texts, model, revision, batch_size)
         if mat.shape[0] != len(question_ids):
             raise ValueError("encoder returned wrong number of rows")
         cfg = {"kind": "pinned_model", "source": source, "model": model, "revision": revision,
                "dim": int(mat.shape[1])}
     else:
-        raise ValueError(f"unknown embedding source {source!r}; expected 'matrix:<path>' or 'model:<name>[@<rev>]'")
+        raise ValueError(f"unknown embedding source {source!r}; expected 'matrix:<path>' or 'model:<name>@<40-hex-revision>'")
     cfg["preprocessing"] = {
         "l2_normalize": True,
         "compute_dtype": "float64 (matrix stored float32)",
-        "text": "prompt column of the full config only; choices/gold/full never read",
+        "text": "separate raw question/context rank_text sidecar" if source.startswith("model:") else "supplied matrix",
     }
     return mat.astype(np.float32), cfg
 
@@ -442,7 +459,7 @@ def default_rank_name(embeddings_source, seed):
     return f"stratified-s{seed}-{tag}"
 
 
-def generate_ranks(dataset_dir, *, config=DEFAULT_CONFIG, embeddings=None, name=None,
+def generate_ranks(dataset_dir, *, embeddings, config=DEFAULT_CONFIG, name=None,
                    seed=DEFAULT_SEED, max_strata=DEFAULT_MAX_STRATA,
                    min_stratum_size=DEFAULT_MIN_STRATUM_SIZE,
                    kmeans_max_iter=DEFAULT_KMEANS_MAX_ITER,
@@ -453,20 +470,20 @@ def generate_ranks(dataset_dir, *, config=DEFAULT_CONFIG, embeddings=None, name=
     Writes ``<out_dir>/ranks/<name>.parquet`` and ``<out_dir>/ranks/<name>.json``
     (out_dir defaults to dataset_dir).
     """
-    manifest, tasks = load_population(dataset_dir, config)
+    manifest, tasks = load_population(dataset_dir, config, columns=("task", "question_id"))
     order = [t["task"] for t in manifest["tasks"]]
-    qids, texts, slices = [], [], {}
+    qids, slices = [], {}
     for t in order:
         entries = tasks[t]
         slices[t] = (len(qids), len(qids) + len(entries))
-        for qid, prompt in entries:
-            qids.append(qid)
-            texts.append(prompt if prompt is not None else "")
-    if embeddings is None:
-        embeddings = f"model:{DEFAULT_EMBEDDING_MODEL}"
-        if DEFAULT_EMBEDDING_REVISION:
-            embeddings += f"@{DEFAULT_EMBEDDING_REVISION}"
+        qids.extend(qid for qid, _ in entries)
+    texts = []
+    if embeddings.startswith("model:"):
+        rank_text = load_rank_text(dataset_dir, manifest, qids)
+        texts = [rank_text[qid] for qid in qids]
     mat, emb_cfg = resolve_embeddings(embeddings, qids, texts, embed_batch_size)
+    if embeddings.startswith("model:"):
+        emb_cfg["rank_text_sha256"] = manifest["rank_text"]["sha256"]
 
     all_rows, cluster_meta = [], []
     for t in order:
@@ -531,7 +548,7 @@ def generate_ranks(dataset_dir, *, config=DEFAULT_CONFIG, embeddings=None, name=
 
 
 def load_rank_sidecar(ranks_path):
-    """Load a rank sidecar: .json metadata (sibling .parquet) or a bare .parquet.
+    """Load rank Parquet and its same-stem JSON metadata when present.
     Returns (rows, metadata-or-None)."""
     p = Path(ranks_path)
     if p.suffix == ".json":
@@ -539,7 +556,8 @@ def load_rank_sidecar(ranks_path):
         pq_path = p.with_suffix(".parquet")
     else:
         pq_path = p
-        meta = None
+        meta_path = p.with_suffix(".json")
+        meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else None
     if not pq_path.is_file():
         raise FileNotFoundError(f"rank parquet not found: {pq_path}")
     rows = pq.read_table(pq_path).to_pylist()
@@ -632,6 +650,13 @@ def validate_rank_set(ranks_path, dataset_dir, config=DEFAULT_CONFIG):
             fail("dataset_content_sha256", "rank dataset content_sha256 != manifest content_sha256")
         else:
             ok("dataset_content_sha256")
+        embedding = meta.get("embedding") or {}
+        if embedding.get("kind") == "pinned_model":
+            digest = (manifest.get("rank_text") or {}).get("sha256")
+            if not digest or embedding.get("rank_text_sha256") != digest:
+                fail("rank_text_sha256", "model-derived rank-text digest != full manifest rank_text.sha256")
+            else:
+                ok("rank_text_sha256")
         if meta.get("num_rows") is not None and meta["num_rows"] != len(rows):
             fail("num_rows", f"metadata num_rows {meta['num_rows']} != {len(rows)} rank rows")
         else:
@@ -705,10 +730,9 @@ def main(argv=None):
     p_gen = sub.add_parser("generate", help="generate a rank sidecar (offline, CPU, no rendering/tokenization)")
     p_gen.add_argument("--dataset", required=True, help="staged D1 dataset dir (with data/<config>/ + manifests/)")
     p_gen.add_argument("--config", default=DEFAULT_CONFIG)
-    p_gen.add_argument("--embeddings", default=None,
+    p_gen.add_argument("--embeddings", required=True,
                        help="'matrix:<path.npz|json>' (supplied, aligned by question_id) or "
-                            "'model:<name>[@<rev>]'; default: model:%s (OPEN decision, downloads an encoder)"
-                            % DEFAULT_EMBEDDING_MODEL)
+                            "'model:<name>@<40-hex-revision>' (downloads the pinned encoder)")
     p_gen.add_argument("--name", default=None, help="sidecar name; default stratified-s<seed>-<tag>")
     p_gen.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p_gen.add_argument("--max-strata", type=int, default=DEFAULT_MAX_STRATA)

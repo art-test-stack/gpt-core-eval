@@ -188,19 +188,17 @@ class PackedBatch:
 def _crop_row(row: Row, max_context: int) -> Row:
     """Left-crop a row to ``max_context`` tokens, keeping the scored tail.
 
-    The effective span keeps only tokens whose predictor survives the crop
-    (``score_start >= 1`` in the cropped row); the crop is recorded, never
-    silent.
+    If the first scored token loses its predictor, empty the whole span,
+    matching preparation. The crop is recorded, never silent.
     """
     if row.length <= max_context:
         return row
     shift = row.length - max_context
     ids = row.token_ids[shift:]
-    n = len(ids)
-    s = max(row.score_start - shift, 1)
+    s = row.score_start - shift
     e = row.score_end - shift
-    if e < s:
-        e = s  # empty span
+    if s < 1 or e < s:
+        s = e = 1
     return Row(
         question_id=row.question_id,
         option=row.option,
@@ -291,16 +289,12 @@ def _make_ordinary(
     n = len(prepped)
     width = max(r.length for _, r in prepped)
     input_ids = torch.full((n, width), int(pad_token_id), dtype=torch.int32)
-    positions = torch.zeros((n, width), dtype=torch.int32)
+    positions = torch.arange(width, dtype=torch.int32).repeat(n, 1)
     mask = torch.zeros((n, width), dtype=torch.bool)
     spans = torch.zeros((n, 2), dtype=torch.int32)
     meta: list[RowMeta] = []
     for i, (orig_len, r) in enumerate(prepped):
         input_ids[i, : r.length] = torch.tensor(r.token_ids, dtype=torch.int32)
-        positions[i, : r.length] = torch.arange(r.length, dtype=torch.int32)
-        # Right padding cannot alter valid causal positions: real tokens keep
-        # positions 0..len-1, pads sit past the last valid position.
-        positions[i, r.length :] = r.length
         mask[i, : r.length] = True
         spans[i, 0] = r.score_start
         spans[i, 1] = r.score_end
@@ -540,11 +534,13 @@ def _pack_chunk(
     max_width: int,
     max_tokens: int | None,
 ) -> list[PackedBatch]:
-    """Pack one question chunk, splitting further only if physically too wide."""
+    """Pack one question chunk, splitting further to respect both budgets."""
     if len(chunk) == 1 and max_tokens is not None and chunk[0][1].length > max_tokens:
         orig_len, r = chunk[0]
         chunk = [(orig_len, _crop_row(r, max_tokens))]
     try:
+        if max_tokens is not None and sum(r.length for _, r in chunk) > max_tokens:
+            raise PackedTooWide(f"logical tokens exceed max_tokens={max_tokens}")
         return [
             pack_shared_prefix(
                 [r for _, r in chunk],

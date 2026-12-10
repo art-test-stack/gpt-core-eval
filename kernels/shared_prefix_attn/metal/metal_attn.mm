@@ -140,7 +140,7 @@ void checkQKVTensor(const torch::Tensor &t, const char *name,
 
 // Native Metal shared-prefix attention (contract C5).  See file header for the
 // ABI and semantics; mirrors kernels/shared_prefix_attn/metal/metal_attn.py.
-torch::Tensor shared_prefix_attn_metal(
+torch::Tensor shared_prefix_attn(
     torch::Tensor q,        // (T, Hq, D)
     torch::Tensor k,        // (T, Hkv, D)
     torch::Tensor v,        // (T, Hkv, D)
@@ -240,8 +240,9 @@ torch::Tensor shared_prefix_attn_metal(
 // Standard torch-extension module binding (the kernel-builder registration
 // layer in K5 loads this extension; a TORCH_LIBRARY schema can be added there
 // without changing the host code above).
+#ifndef METAL_KERNEL
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("shared_prefix_attn", &shared_prefix_attn_metal,
+  m.def("shared_prefix_attn", &shared_prefix_attn,
         "Native Metal shared-prefix attention (contract C5): q (T,Hq,D), "
         "k/v (T,Hkv,D) on the single contiguous T axis, segments (S,3) int32, "
         "positions (T,) int32, scale, optional softcap/window -> (T,Hq,D)",
@@ -249,3 +250,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("positions"), py::arg("scale"), py::arg("softcap") = py::none(),
         py::arg("window") = py::none());
 }
+
+#endif

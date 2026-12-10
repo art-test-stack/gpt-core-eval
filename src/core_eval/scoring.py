@@ -311,6 +311,8 @@ class ScoringAudit:
     n_events: int = 0
     vocab_per_projection: int = 0
     event_scores: Optional[torch.Tensor] = None  # (E,) device tensor, audit detail only
+    greedy_states: Optional[torch.Tensor] = None  # requested Torch LM predictor rows
+    greedy_tokens: Optional[torch.Tensor] = None  # argmax IDs in requested row order
 
     def snapshot(self) -> dict[str, int]:
         return {
@@ -369,6 +371,9 @@ def token_nll(
             audit.n_events += 0
         return torch.empty(0, dtype=head.output_dtype, device=hidden.device)
     logits = head.project(hidden)  # (U, valid_vocab), one projection
+    if audit is not None:
+        audit.greedy_tokens = (logits.argmax(dim=-1)[audit.greedy_states]
+                               if audit.greedy_states is not None else None)
     lse = torch.logsumexp(logits, dim=-1)  # one LSE per unique state
     target_logits = logits[p[:, 0], p[:, 1]]
     nll = lse[p[:, 0]] - target_logits
@@ -688,12 +693,6 @@ def score_questions(
 
 SCORING_BACKENDS = ("torch", "cuda")
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_OUTPUT_SCORING_CUDA_BINDING = _REPO_ROOT / "kernels" / "output_scoring" / "cuda" / "output_scoring.py"
-
-#: cache of the imported reviewed S2a/S2b host module, per (path, mtime)
-_OS_DEV_MODULE_CACHE: dict = {}
-
 
 class TorchScoringBackend:
     """S1 Torch/native scoring backend (C6) — the explicit reference path.
@@ -717,6 +716,9 @@ class TorchScoringBackend:
     def lm_matches(self, hidden, head, pairs):
         return lm_match(hidden, head, pairs)
 
+    def lm_argmax(self, hidden, head):
+        return lm_argmax(hidden, head)
+
     def stats(self) -> dict:
         return {
             "backend": self.name,
@@ -732,26 +734,9 @@ class TorchScoringBackend:
 
 
 def _load_reviewed_output_scoring_module():
-    """Import (and cache) the reviewed S2a/S2b host module
-    ``kernels/output_scoring/cuda/output_scoring.py`` (read-only input)."""
-    if not _OUTPUT_SCORING_CUDA_BINDING.is_file():
-        raise UnsupportedBackendError(
-            f"the reviewed S2a/S2b host binding {_OUTPUT_SCORING_CUDA_BINDING} is not "
-            "present in this checkout"
-        )
-    key = (str(_OUTPUT_SCORING_CUDA_BINDING), _OUTPUT_SCORING_CUDA_BINDING.stat().st_mtime_ns)
-    if key not in _OS_DEV_MODULE_CACHE:
-        import importlib.util
-        import sys
+    from . import _output_scoring
 
-        spec = importlib.util.spec_from_file_location(
-            "core_eval_output_scoring_cuda_binding", _OUTPUT_SCORING_CUDA_BINDING
-        )
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[spec.name] = mod  # dataclass decorators need sys.modules[__module__]
-        spec.loader.exec_module(mod)
-        _OS_DEV_MODULE_CACHE[key] = mod
-    return _OS_DEV_MODULE_CACHE[key]
+    return _output_scoring
 
 
 def _artifact_ops(pkg):
@@ -821,8 +806,8 @@ class CudaScoringBackend:
     candidate op for the per-pair target logits; rank mode = the candidate op
     only (``n_lse == 0``); LM decisions via :func:`exact_lm_argmax` on the
     selected states.  The kernel extension is the K5-built local artifact
-    (``CORE_EVAL_LOCAL_KERNELS`` + ``get_local_kernel``) injected into the
-    reviewed host module, whose plans/routing/stats then drive the artifact
+    (``CORE_EVAL_LOCAL_KERNELS`` + ``get_local_kernel``) supplied to the
+    installed host module, whose plans/routing/stats then drive the artifact
     kernels; a tiny warmup dispatch at load separates load errors from
     per-batch exec errors and surfaces the original error chained.
     """
@@ -847,10 +832,9 @@ class CudaScoringBackend:
         self.module = _load_reviewed_output_scoring_module()
         ops, self.artifact = _load_k5_artifact_ops()
         self.impl = f"k5-local-artifact({self.artifact})"
-        # the K5 artifact provides the extension ops; inject it into the reviewed
-        # host module so its plans/routing/stats drive the artifact kernels
-        self.module._ext = ops
-        self.module._get_extension = lambda: ops
+        self._ops_provider = lambda: ops
+        self._counts = {key: 0 for key in ("kernel_calls", "candidate_calls", "lse_calls", "argmax_calls")}
+        self._counts["last_dispatch"] = None
         self._warmup()
 
     def _warmup(self) -> None:
@@ -862,13 +846,13 @@ class CudaScoringBackend:
             w = torch.zeros(4, d, device=self.device)
             s = torch.tensor([0, 1], dtype=torch.long, device=self.device)
             t = torch.tensor([0, 1], dtype=torch.long, device=self.device)
-            self.module.candidate_scores(
+            self._dispatch("candidate_scores",
                 h, w, s, t, valid_vocab=4, compute_dtype=torch.float32, output_dtype=torch.float32
             )
-            self.module.exact_state_lse(
+            self._dispatch("exact_state_lse",
                 h, w, valid_vocab=4, compute_dtype=torch.float32, output_dtype=torch.float32
             )
-            self.module.exact_lm_argmax(
+            self._dispatch("exact_lm_argmax",
                 h, w, valid_vocab=4, compute_dtype=torch.float32, output_dtype=torch.float32
             )
         except Exception as e:
@@ -876,7 +860,13 @@ class CudaScoringBackend:
                 f"cuda scoring backend load/exec probe failed (artifact={self.artifact}): "
                 f"{type(e).__name__}: {e}"
             ) from e
-        self._warmup_calls = int(self.module.kernel_stats()["kernel_calls"])
+        self._warmup_calls = self._counts["kernel_calls"]
+        self._warmup_counts = dict(self._counts)
+
+    def _dispatch(self, name, *args, **kwargs):
+        return getattr(self.module, name)(
+            *args, ops_provider=self._ops_provider, stats=self._counts, **kwargs
+        )
 
     def _head_kwargs(self, head: NativeHead) -> dict:
         return dict(
@@ -892,14 +882,13 @@ class CudaScoringBackend:
         lse[state] - logit[state, target]`` (one LSE per unique state) or the
         negated candidate logit in rank mode (zero LSE)."""
         head.validate()
-        mod = self.module
         s = torch.as_tensor(pairs[:, 0], dtype=torch.long, device=hidden.device)
         t = torch.as_tensor(pairs[:, 1], dtype=torch.long, device=hidden.device)
         kw = self._head_kwargs(head)
         if mode == "exact":
             if pairs.shape[0] == 0:
                 return torch.empty(0, dtype=head.output_dtype, device=hidden.device)
-            res = mod.exact_token_nll(hidden, head.weight, s, t, **kw)
+            res = self._dispatch("exact_token_nll", hidden, head.weight, s, t, **kw)
             audit.n_lse += int(res.plan.n_lse)  # == n_unique_states: one per unique state
             audit.n_full_projections += 1
             audit.n_states_projected += int(res.plan.n_unique_states)
@@ -907,7 +896,7 @@ class CudaScoringBackend:
             audit.n_events += int(res.plan.n_pairs)
             audit.event_scores = res.nll
             return res.nll
-        res = mod.candidate_scores(hidden, head.weight, s, t, **kw)
+        res = self._dispatch("candidate_scores", hidden, head.weight, s, t, **kw)
         n_uniq_cands = int(torch.unique(t).numel()) if t.numel() else 0
         audit.n_candidate_projections += 1
         audit.n_states_projected += int(res.plan.n_states)
@@ -917,19 +906,25 @@ class CudaScoringBackend:
         audit.event_scores = event_scores
         return event_scores
 
+    def lm_argmax(self, hidden, head):
+        head.validate()
+        if hidden.shape[0] == 0:
+            return torch.empty(0, dtype=torch.long, device=hidden.device)
+        return self._dispatch("exact_lm_argmax", hidden, head.weight, **self._head_kwargs(head)).argmax
+
     def lm_matches(self, hidden, head, pairs):
         """Native LM greedy argmax per unique state (streamed, first index wins
         ties), matched against the actual targets — no repeated trunk pass."""
         head.validate()
         if pairs.shape[0] == 0:
             return torch.empty(0, dtype=torch.bool, device=hidden.device)
-        am = self.module.exact_lm_argmax(hidden, head.weight, **self._head_kwargs(head)).argmax
+        am = self.lm_argmax(hidden, head)
         s = torch.as_tensor(pairs[:, 0], dtype=torch.long, device=hidden.device)
         t = torch.as_tensor(pairs[:, 1], dtype=torch.long, device=hidden.device)
         return am[s] == t
 
     def stats(self) -> dict:
-        ks = self.module.kernel_stats()
+        ks = self._counts
         return {
             "backend": self.name,
             "impl": self.impl,
@@ -937,9 +932,9 @@ class CudaScoringBackend:
             "fallback_reason": None,
             "artifact": self.artifact,
             "kernel_calls": int(ks["kernel_calls"]),
-            "candidate_calls": int(ks["candidate_calls"]),
-            "lse_calls": int(ks["lse_calls"]),
-            "argmax_calls": int(ks["argmax_calls"]),
+            "candidate_calls": int(ks["candidate_calls"]) - self._warmup_counts["candidate_calls"],
+            "lse_calls": int(ks["lse_calls"]) - self._warmup_counts["lse_calls"],
+            "argmax_calls": int(ks["argmax_calls"]) - self._warmup_counts["argmax_calls"],
             "last_dispatch": ks["last_dispatch"],
             "warmup_kernel_calls": int(getattr(self, "_warmup_calls", 0)),
         }

@@ -1,0 +1,238 @@
+"""Independent native HF Llama reference over already prepared CORE rows."""
+
+import torch
+import torch.nn.functional as F
+
+from core_eval.data import get_pad_token_id
+from core_eval.evaluator import (
+    EvalResult, EvaluatorError, ExecutionCounts, QuestionAudit, _aggregate, _core,
+)
+from core_eval.layout import MAX_LOGICAL_CONTEXT, MAX_ROWS_PER_FORWARD, plan_ordinary
+
+
+def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=False):
+    """Use native full forwards and CE, retaining vocabulary logits for one batch.
+
+    Questions retain prepared order. Options may span ordinary microbatches, and
+    one unscorable option excludes its whole question from the denominator.
+    """
+    model, device = adapter.model, adapter.device
+    if getattr(model.config, "model_type", None) != "llama":
+        raise EvaluatorError("native benchmark reference requires an HF Llama model")
+    if not 1 <= max_rows <= MAX_ROWS_PER_FORWARD or not 1 <= max_context <= MAX_LOGICAL_CONTEXT:
+        raise EvaluatorError("native reference row/context budget exceeds supported bounds")
+    context = min(max_context, int(adapter.capabilities.max_context))
+    max_rows = min(max_rows, adapter.max_rows or max_rows)
+    pad_token_id = get_pad_token_id(adapter.tokenizer)
+    groups = {}
+    for row in dataset.rows():
+        groups.setdefault(row.question_id, []).append(row)
+    counts = ExecutionCounts()
+    outcomes, skipped, cropped = {}, [], []
+    records = [] if audit else None
+    warnings = []
+
+    def count_head(_module, inputs, _output):
+        counts.head_calls += 1
+        hidden = inputs[0]
+        counts.projected_states += hidden.numel() // hidden.shape[-1]
+
+    hook = model.lm_head.register_forward_hook(count_head)
+    try:
+        with adapter.eval_mode(), torch.no_grad():
+            for question_id, rows in groups.items():
+                batches = plan_ordinary(rows, max_rows=max_rows, max_context=context,
+                                        pad_token_id=pad_token_id)
+                offset = counts.batches
+                counts.batches += len(batches)
+                unscorable = False
+                for bi, batch in enumerate(batches, offset):
+                    for r, meta in enumerate(batch.row_meta):
+                        unscorable |= meta.score_start == meta.score_end
+                        if meta.cropped:
+                            cropped.append(dict(question_id=question_id, option=meta.option,
+                                task=meta.task, original_length=meta.original_length,
+                                batch=bi, row=r, padded_width=batch.width))
+                first = rows[0]
+                if unscorable:
+                    skipped.append(dict(question_id=question_id, task=first.task,
+                                        reason="unscorable: empty scored span after crop"))
+                    continue
+                scores, spans, tokens, flags, traces, options = [], [], [], [], [], []
+                event_nlls, greedy_tokens = [], []
+                lm_correct = True
+                for bi, batch in enumerate(batches, offset):
+                    ids = batch.input_ids.to(device=device, dtype=torch.long)
+                    logits = model(input_ids=ids,
+                        attention_mask=batch.attention_mask.to(device),
+                        position_ids=batch.positions.to(device=device, dtype=torch.long),
+                        use_cache=False, return_dict=True).logits
+                    counts.forwards += 1
+                    counts.rows += batch.n_rows
+                    counts.logical_tokens += batch.logical_tokens
+                    counts.unique_tokens += batch.logical_tokens
+                    counts.max_width = max(counts.max_width, batch.width)
+                    for r, meta in enumerate(batch.row_meta):
+                        start, end = meta.score_start, meta.score_end
+                        prediction_logits = logits[r, start - 1:end - 1].float()
+                        targets = ids[r, start:end]
+                        nll = F.cross_entropy(prediction_logits, targets, reduction="none")
+                        if not torch.isfinite(nll).all():
+                            raise EvaluatorError("nonfinite native reference token NLL")
+                        scores.append(float(nll.mean()))
+                        options.append(meta.option)
+                        counts.scoring_lse += end - start
+                        counts.scoring_events += end - start
+                        counts.scoring_states += end - start
+                        if meta.kind == "lm":
+                            greedy = prediction_logits.argmax(dim=-1)
+                            lm_correct &= bool((greedy == targets).all())
+                            if audit:
+                                greedy_tokens.extend(greedy.tolist())
+                        if audit:
+                            length = int(batch.attention_mask[r].sum())
+                            tokens.append(batch.input_ids[r, :length].tolist())
+                            spans.append((start, end))
+                            flags.append(meta.cropped)
+                            traces.append((bi, r))
+                            event_nlls.extend(nll.tolist())
+                        del prediction_logits, nll
+                    del logits
+                winner = -1 if first.kind == "lm" else min(zip(scores, options))[1]
+                correct = lm_correct if first.kind == "lm" else winner == first.gold
+                outcomes[question_id] = (first.task, first.kind, first.gold, correct, winner)
+                if audit:
+                    records.append(QuestionAudit(
+                        question_id=question_id, task=first.task, kind=first.kind,
+                        gold=first.gold, n_options=len(options), winner=winner, correct=correct,
+                        option_scores=scores,
+                        score_spans=spans, token_ids=tokens, cropped=flags,
+                        batch_rows=traces, event_nlls=event_nlls, greedy_tokens=greedy_tokens,
+                        option_ids=options))
+    finally:
+        hook.remove()
+    counts.questions_evaluated = len(outcomes)
+    counts.questions_skipped = len(skipped)
+    counts.cropped_rows = len(cropped)
+    per_task = _aggregate(outcomes, dataset, warnings, strict=True)
+    return EvalResult(core=_core(per_task), per_task=per_task, counts=counts,
+        audit=records, skipped=skipped, cropped=cropped, warnings=warnings,
+        config=dataset.config or "full", strategy="ordinary", attention_backend="native",
+        scoring="exact", rank_id=0, world_size=1,
+        load={"source": dataset.source, "reader_backend": "given", "effective_context": context},
+        scoring_backend_detail={"backend": "torch", "impl": "native-full-head-ce"})
+
+
+def shape_matched_native_nll(adapter, dataset, result, *, max_rows, max_context, pad_token_id):
+    """Audit-only native full forwards at an evaluator arm's actual tensor shapes."""
+    from core_eval.layout import plan_packed
+
+    rows = dataset.rows()
+    packed = result.strategy == "packed"
+    flattened_oracle = not packed and result.attention_backend == "torch"
+    batches = (plan_packed(rows, max_rows=max_rows, max_context=max_context, max_width=max_context)
+               if packed else plan_ordinary(rows, max_rows=max_rows, max_context=max_context,
+                                            pad_token_id=pad_token_id))
+    if packed and adapter.capabilities.sliding_window:
+        raise EvaluatorError("shape-matched native packed reference does not support sliding-window visibility")
+    evaluated = {record.question_id for record in result.audit or []}
+    records = {}
+    with adapter.eval_mode(), torch.no_grad():
+        for batch in batches:
+            if not any(meta.question_id in evaluated for meta in batch.row_meta):
+                continue
+            ids = batch.input_ids.to(device=adapter.device, dtype=torch.long)
+            positions = batch.positions.to(device=adapter.device, dtype=torch.long)
+            if packed:
+                # Independently encode each branch's own causal path and shared prefix.
+                width = int(batch.input_ids.numel())
+                visibility = torch.zeros((width, width), dtype=torch.bool)
+                for start, end, prefix in batch.segments.tolist():
+                    visibility[start:end, start:end] = torch.ones(
+                        (end - start, end - start), dtype=torch.bool).tril()
+                    visibility[start:end, :prefix] = True
+                mask = torch.zeros(visibility.shape, dtype=adapter.compute_dtype,
+                                   device=adapter.device).masked_fill(~visibility.to(adapter.device), float("-inf"))
+                mask = mask.unsqueeze(0).unsqueeze(0)
+                ids, positions = ids.unsqueeze(0), positions.unsqueeze(0)
+            else:
+                mask = batch.attention_mask.to(adapter.device)
+            if flattened_oracle:
+                from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+                if adapter.capabilities.attn_impl != "sdpa":
+                    raise EvaluatorError("flattened oracle native reference requires SDPA")
+                row_count, row_width = ids.shape
+                block = torch.ones((row_width, row_width), dtype=torch.bool, device=ids.device).tril()
+                visibility = torch.block_diag(*([block] * row_count))
+                calls = []
+
+                def native_row_attention(module, query, key, value, attention_mask=None,
+                                         dropout=0.0, scaling=None, **kwargs):
+                    # Only attention is flattened. Native trunk/head retain bounded B x W.
+                    B, heads, W, dim = query.shape
+                    if (B, W) != (row_count, row_width):
+                        raise EvaluatorError("native oracle attention geometry differs from planned rows")
+                    q = query.transpose(1, 2).reshape(B * W, heads, dim).transpose(0, 1).unsqueeze(0)
+                    k = key.transpose(1, 2).reshape(B * W, key.shape[1], dim).transpose(0, 1).unsqueeze(0)
+                    v = value.transpose(1, 2).reshape(B * W, value.shape[1], dim).transpose(0, 1).unsqueeze(0)
+                    layer_mask = visibility
+                    window = adapter.backend._window_for(module)
+                    if window is not None:
+                        local_positions = positions.flatten()
+                        layer_mask = visibility & (local_positions[:, None] - local_positions[None, :] < window)
+                    out = F.scaled_dot_product_attention(q, k, v, attn_mask=layer_mask,
+                        dropout_p=dropout, scale=scaling, enable_gqa=heads != key.shape[1])
+                    calls.append(module)
+                    return out.squeeze(0).transpose(0, 1).reshape(B, W, heads, dim), None
+
+                registry = ALL_ATTENTION_FUNCTIONS._local_mapping
+                had_local, previous = "sdpa" in registry, registry.get("sdpa")
+                try:
+                    registry["sdpa"] = native_row_attention
+                    logits = adapter.model(input_ids=ids, attention_mask=mask, position_ids=positions,
+                                           use_cache=False, return_dict=True).logits
+                    if calls != [layer.self_attn for layer in adapter.model.model.layers]:
+                        raise EvaluatorError("native oracle reference did not intercept every attention layer")
+                finally:
+                    if had_local:
+                        registry["sdpa"] = previous
+                    else:
+                        registry.pop("sdpa", None)
+            else:
+                logits = adapter.model(input_ids=ids, attention_mask=mask, position_ids=positions,
+                                       use_cache=False, return_dict=True).logits
+            for row, meta in enumerate(batch.row_meta):
+                if meta.question_id not in evaluated:
+                    continue
+                if packed:
+                    start, _, prefix = batch.segments[meta.segment].tolist()
+                    targets = [j if j < prefix else start + j - prefix
+                               for j in range(meta.score_start, meta.score_end)]
+                    predictors = [j if j < prefix else start + j - prefix
+                                  for j in range(meta.score_start - 1, meta.score_end - 1)]
+                    prediction = logits[0, predictors].float()
+                    target = ids[0, targets]
+                else:
+                    prediction = logits[row, meta.score_start - 1:meta.score_end - 1].float()
+                    target = ids[row, meta.score_start:meta.score_end]
+                nll = F.cross_entropy(prediction, target, reduction="none")
+                if nll.numel() == 0 or not torch.isfinite(nll).all():
+                    raise EvaluatorError("empty or nonfinite shape-matched native token NLL")
+                record = records.setdefault(meta.question_id, {"option_ids": [], "scores": [], "events": [],
+                    "token_ids": [], "positions": [], "score_spans": []})
+                if packed:
+                    start, end, prefix = batch.segments[meta.segment].tolist()
+                    path = list(range(prefix)) + list(range(start, end))
+                    record["token_ids"].append(ids[0, path].tolist())
+                    record["positions"].append(positions[0, path].tolist())
+                else:
+                    length = int(batch.attention_mask[row].sum())
+                    record["token_ids"].append(ids[row, :length].tolist())
+                    record["positions"].append(positions[row, :length].tolist())
+                record["score_spans"].append((meta.score_start, meta.score_end))
+                record["option_ids"].append(meta.option)
+                record["scores"].append(float(nll.mean()))
+                record["events"].extend(nll.tolist())
+            del logits
+    return records

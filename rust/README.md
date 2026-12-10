@@ -28,18 +28,24 @@ CARGO_TARGET_DIR=.tmp/codex/d2/cargo-target \
   cargo build --release --offline --manifest-path rust/corebin/Cargo.toml
 # binary lands in .tmp/codex/d2/cargo-target/release/corebin-dump
 
-# optional Python extension (Rust-importable path); pyo3 0.23.5 is expected
-# in the local cargo registry cache for offline builds.  On this host
-# (macOS 27.2.1, Apple ld-27106.1) cdylibs with an indirect symbol table
-# come out with a mis-aligned LINKEDIT string pool that dyld rejects
-# ("mis-aligned LINKEDIT string pool"); pinning the platform version to
-# 14.0 plus `-undefined dynamic_lookup` works around it (verified):
-PYO3_PYTHON=$(command -v python3.10) \
-RUSTFLAGS="-C link-args=-undefined -C link-args=dynamic_lookup -C link-args=-Wl,-platform_version,macos,14.0,14.0" \
+# optional Python extension, using Python 3.12 (PyO3 0.23.5 supports <=3.13).
+# The pinned dependencies must be in the local cargo cache for offline builds.
+# macOS linker flags work around the host's mis-aligned LINKEDIT string pool.
+corebin_rustflags=${RUSTFLAGS-}
+case "$(uname -s)" in
+  Darwin)
+    corebin_rustflags="-C link-args=-undefined -C link-args=dynamic_lookup -C link-args=-Wl,-platform_version,macos,14.0,14.0"
+    library=libcorebin_py.dylib
+    ;;
+  Linux) library=libcorebin_py.so ;;
+esac
+PYO3_PYTHON=$(command -v python3.12) \
+RUSTFLAGS="$corebin_rustflags" \
 CARGO_TARGET_DIR=.tmp/codex/d2/cargo-target-py \
   cargo build --release --offline --manifest-path rust/corebin_py/Cargo.toml
-cp .tmp/codex/d2/cargo-target-py/release/libcorebin_py.dylib .tmp/codex/d2/corebin_py.so
-CORE_EVAL_RUST_MODULE_DIR=.tmp/codex/d2 PYTHONPATH=src python3.10 -c \
+mkdir -p .tmp/codex/d2
+cp ".tmp/codex/d2/cargo-target-py/release/$library" .tmp/codex/d2/corebin_py.so
+PYTHONPATH=.tmp/codex/d2:src python3.12 -c \
   "import corebin_py; print(corebin_py.digest('<file.corebin>'))"
 ```
 

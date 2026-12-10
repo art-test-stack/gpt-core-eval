@@ -247,6 +247,425 @@ def stock_reference(model, tok, ds):
 # --------------------------------------------------------------------------- #
 
 
+def test_gptlab_explicit_native_tokenizer_preserves_wrapped_bos(tmp_path, monkeypatch):
+    Tokenizer = pytest.importorskip("gpt_lab.tokenizer.tokenizer").Tokenizer
+    from types import SimpleNamespace
+    from test_model import make_gptlab_model
+
+    config = SimpleNamespace(name="local-byte", pat_str=r"(?s).", vocab_size=257,
+                             special_tokens=SimpleNamespace(bos="<BOS>"))
+    tokenizer = Tokenizer({bytes([i]): i for i in range(256)}, ["<BOS>"], config)
+    model, _ = make_gptlab_model(vocab_size=257)
+    with torch.no_grad():
+        model.lm_head.weight.normal_(0, 0.06)
+        for block in model.blocks:
+            block.attention.o_proj.weight.normal_(0, 0.10)
+    adapter = gptlab_glue.gptlab_adapter(model, tokenizer)
+    rows = tiny_rows()
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, TINY_TASKS)
+    equivalent = Tokenizer({bytes([i]): i for i in range(256)}, ["<BOS>"], config)
+    import copy
+    results = []
+    fingerprints = []
+    for i, supplied in enumerate((None, tokenizer, copy.copy(tokenizer), equivalent, adapter.tokenizer)):
+        monkeypatch.setenv("CORE_EVAL_CACHE_DIR", str(tmp_path / f"cache-{i}"))
+        actual = adapter.tokenizer if supplied is None else supplied
+        cold, warm = D.LoadStats(), D.LoadStats()
+        ds = load_prepared(art, "cap16", tokenizer=actual, max_context=32, stats=cold)
+        ready = load_prepared(art, "cap16", tokenizer=actual, max_context=32, stats=warm)
+        assert not cold.cache_hit and warm.cache_hit and warm.tokenize_calls == 0
+        fingerprints.append(cold.fingerprint)
+        result = evaluate(adapter, supplied, (art, "cap16"), device="cpu", audit=True)
+        assert result.load["cache_hit"] is True
+        if i == 0:
+            native_nlls = {}
+            for row in ds.rows():
+                ids = torch.tensor([row.token_ids])
+                with torch.no_grad():
+                    logits = model(input_ids=ids, labels=ids).logits[0]
+                start, end = row.score_start, row.score_end
+                native_nlls.setdefault(row.question_id, []).extend(F.cross_entropy(
+                    logits[start-1:end-1].float(), ids[0, start:end], reduction="none").tolist())
+        for record in result.audit:
+            assert record.event_nlls == pytest.approx(native_nlls[record.question_id], abs=2e-6)
+        for prepared in (ds, ready):
+            from_prepared = evaluate(adapter, supplied, prepared, device="cpu", audit=True)
+            assert from_prepared.audit == result.audit and from_prepared.core == result.core
+        for record in result.audit:
+            raw = next(row for row in rows if row["question_id"] == record.question_id)
+            texts = raw["choices"] if raw["type"] != "lm" else [raw["full"]]
+            assert record.token_ids == tokenizer.encode_batch(texts, prepend_bos=True)
+            assert all(tokens[0] == 256 and tokens.count(256) == 1 for tokens in record.token_ids)
+        results.append(result)
+    assert fingerprints[1] == fingerprints[2] == fingerprints[3]
+    for result in results[1:]:
+        assert [(a.token_ids, a.score_spans) for a in result.audit] == [
+            (a.token_ids, a.score_spans) for a in results[0].audit]
+        assert result.core == results[0].core
+        assert [(a.winner, a.correct, a.option_scores, a.event_nlls) for a in result.audit] == [
+            (a.winner, a.correct, a.option_scores, a.event_nlls) for a in results[0].audit
+        ]
+
+
+@pytest.mark.parametrize("eos,pad", [(None, None), ("<eos>", "<pad>"), ("<eos>", "<eos>")])
+def test_real_hf_special_content_padding_and_crop(tmp_path, monkeypatch, eos, pad):
+    tokenizers = pytest.importorskip("tokenizers")
+    vocab = {"<bos>": 0, "<eos>": 1, "<pad>": 2, "ctx": 3, "ans": 4, "[UNK]": 5}
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token="[UNK]"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_object=backend,
+        bos_token="<bos>", eos_token=eos, pad_token=pad, unk_token="[UNK]")
+    rows = [dict(task="lm", question_id=f"lm/{i}", source_index=i, type="lm",
+        prompt=prompt, full=prompt + "<eos> <pad>", choices=[], gold=-1,
+        demo_ids=[], delimiter=" ") for i, prompt in enumerate(("ctx ctx ctx ctx ", "ctx "))]
+    art = make_artifact(tmp_path / "art", "full", None, rows,
+                        [dict(task="lm", type="lm", dataset_uri="lm.jsonl", random_baseline=0.0, N_t=2, n_selected=2)])
+    ds = load_prepared(art, "full", tokenizer=tokenizer, max_context=6, cache_dir=tmp_path / "cache")
+    model = make_model(vocab=6, max_pos=8)
+    expected = {}
+    native_greedy = {}
+    for row in ds.rows():
+        ids = torch.tensor([row.token_ids])
+        with torch.no_grad():
+            logits = model(input_ids=ids).logits[0]
+        start, end = row.score_start, row.score_end
+        assert list(row.token_ids[start:end]) == [1, 2]
+        native_greedy[row.question_id] = logits[start-1:end-1].argmax(-1).tolist()
+        expected[row.question_id] = F.cross_entropy(logits[start-1:end-1], ids[0, start:end], reduction="none").tolist()
+    batches = []
+    original = evaluator_mod.plan_ordinary
+    def capture(*args, **kwargs):
+        planned = original(*args, **kwargs)
+        batches.extend(planned)
+        return planned
+    monkeypatch.setattr(evaluator_mod, "plan_ordinary", capture)
+    results = []
+    for strategy in ("ordinary", "packed"):
+        result = evaluate(model, tokenizer, (art, "full"), device="cpu", strategy=strategy,
+                          max_context=6, audit=True)
+        for record in result.audit:
+            assert record.greedy_tokens == native_greedy[record.question_id]
+            assert record.correct == (record.greedy_tokens == [1, 2])
+            assert record.cropped == [record.question_id == "lm/0"]
+            assert record.event_nlls == pytest.approx(expected[record.question_id], abs=2e-6)
+            assert record.token_ids[0][record.score_spans[0][0]:record.score_spans[0][1]] == [1, 2]
+        shards = [evaluate(model, tokenizer, (art, "full"), device="cpu", strategy=strategy,
+                    max_context=6, audit=True, rank_id=i, world_size=3) for i in range(3)]
+        combined = combine_results(shards[::-1])
+        assert combined.core == result.core and combined.counts.questions_evaluated == 2
+        by_id = {a.question_id: a for a in result.audit}
+        for record in combined.audit:
+            assert record.event_nlls == pytest.approx(by_id[record.question_id].event_nlls, abs=2e-6)
+            assert record.correct == by_id[record.question_id].correct
+        results.append(result)
+    assert results[0].core == results[1].core
+    padding = [batch.input_ids[~batch.attention_mask.bool()] for batch in batches]
+    padding = torch.cat(padding)
+    assert padding.numel() > 0 and torch.all(padding == D.get_pad_token_id(tokenizer))
+    if eos is None:
+        import copy
+        changed = copy.deepcopy(tokenizer)
+        changed.bos_token = "<eos>"
+        cache = tmp_path / "preloaded"
+        for hit in (False, True):
+            stats = D.LoadStats()
+            prepared = load_prepared(art, "full", tokenizer=tokenizer, max_context=6,
+                                     cache_dir=cache, stats=stats)
+            assert stats.cache_hit is hit
+            handle = model.model.register_forward_pre_hook(lambda *_: pytest.fail("conflict reached forward"))
+            try:
+                for strict in (True, False):
+                    with pytest.raises(EvaluatorError, match="BOS"):
+                        evaluate(model, changed, prepared, device="cpu", max_context=6, strict=strict)
+                    with pytest.raises(EvaluatorError, match="prepar.*context"):
+                        evaluate(model, tokenizer, prepared, device="cpu", max_context=8, strict=strict)
+            finally:
+                handle.remove()
+            # The requested context widens, but the model's effective context does not.
+            small_model = make_model(vocab=6, max_pos=6)
+            assert evaluate(small_model, tokenizer, prepared, device="cpu", max_context=8).counts.questions_evaluated == 2
+        uncropped = load_prepared(art, "full", tokenizer=tokenizer, max_context=7,
+                                  cache_dir=tmp_path / "uncropped")
+        assert not uncropped.cropped.any()
+        for context in (6, 8):
+            result = evaluate(model, tokenizer, uncropped, device="cpu", max_context=context)
+            source = evaluate(model, tokenizer, (art, "full"), device="cpu", max_context=context)
+            assert result.core == source.core and result.counts.questions_evaluated == 2
+        direct = D.read_prepared(next(cache.glob("*.corebin")), task_types={"lm": "lm"})
+        direct.config, direct.task_table = prepared.config, prepared.task_table
+        assert evaluate(model, changed, direct, device="cpu", max_context=8).counts.questions_evaluated == 2
+
+
+@pytest.mark.parametrize("strategy,max_rows,n_choices,eligible", [
+    ("packed", 4, 2, True), ("ordinary", 4, 2, False),
+    ("packed", 1, 2, False), ("packed", 4, 1, False),
+])
+def test_rank_only_for_complete_shared_single_token_choices(tmp_path, model, tok, strategy, max_rows, n_choices, eligible):
+    rows = tiny_rows()
+    rows[0]["choices"] = rows[0]["choices"][:n_choices]
+    rows[0]["gold"] = min(rows[0]["gold"], n_choices - 1)
+    rows[2]["choices"] = ["ax", "bx"]  # single token, distinct predictor states
+    rows.insert(1, rows.pop())  # keep LM beside the rank-eligible question
+    tasks = [dict(t) for t in TINY_TASKS]
+    tasks[0]["random_baseline"] = 0.5
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
+    if n_choices == 1:
+        # A supplied one-choice prepared row can still declare a scored token.
+        length = ds.row(0).length
+        ds.score_start[0], ds.score_end[0] = length - 1, length
+    reference, _, core, _ = stock_reference(model, tok, ds)
+    exact = evaluate(model, tok, ds, device="cpu", strategy=strategy,
+                     max_rows=max_rows, attention_backend="torch", audit=True)
+    rank = evaluate(model, tok, ds, device="cpu", strategy=strategy,
+                    max_rows=max_rows, attention_backend="torch", scoring="rank", audit=True)
+    assert rank.scoring == "rank" and rank.core == exact.core == core
+    assert rank.counts.scoring_lse == exact.counts.scoring_lse - int(eligible)
+    assert rank.counts.scoring_candidate_rows == (2 if eligible else 0)
+    exact_audit = {r.question_id: r for r in exact.audit}
+    for rec in rank.audit:
+        native = reference[rec.question_id]
+        assert rec.winner == native[4] and rec.correct == native[3]
+        if eligible and rec.question_id == "mcq/0":
+            assert rec.score_kind == "ranking_proxy" and rec.event_nlls == []
+            assert [x - rec.option_scores[0] for x in rec.option_scores] == pytest.approx(
+                [x - native[5][0] for x in native[5]], abs=1e-5)
+        else:
+            assert rec.score_kind == "nll"
+            assert rec.option_scores == pytest.approx(exact_audit[rec.question_id].option_scores, abs=1e-5)
+            assert rec.event_nlls == pytest.approx(exact_audit[rec.question_id].event_nlls, abs=1e-5)
+    if eligible:
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from benchmarks.run import validate_audit
+
+        lm = next(rec for rec in rank.audit if rec.kind == "lm")
+        proxy = next(rec for rec in rank.audit if rec.score_kind == "ranking_proxy")
+        assert lm.batch_rows[0][0] == proxy.batch_rows[0][0]
+        assert lm.greedy_tokens == exact_audit[lm.question_id].greedy_tokens
+        shifted = replace(rank, audit=[replace(rec, option_scores=[x + 100 for x in rec.option_scores])
+                                       if rec.score_kind == "ranking_proxy" else rec for rec in rank.audit])
+        args = SimpleNamespace(arms=["rank", "packed"], max_rows=max_rows)
+        report = validate_audit({"rank": shifted, "packed": exact}, {}, ds, args, 64, tok.get_bos_token_id())
+        assert report["reference_arm"] == "packed" and report["failures"] == []
+        assert report["per_arm"]["rank"]["proxy_questions_compared"] == 1
+        inconsistent = replace(shifted, counts=replace(shifted.counts, scoring_candidate_rows=0))
+        rejected = validate_audit({"rank": inconsistent, "packed": exact}, {}, ds, args, 64, tok.get_bos_token_id())
+        assert any("proxy execution" in failure for failure in rejected["failures"])
+
+
+def test_mixed_batch_reuses_exact_projection_for_greedy(prepared, model, tok, monkeypatch):
+    from core_eval.scoring import NativeHead
+
+    lm_row = next(r for r in prepared.rows() if r.kind == "lm")
+    with torch.no_grad():
+        logits = model(torch.tensor([lm_row.token_ids])).logits
+    expected = logits.argmax(-1)[0, lm_row.score_start - 1:lm_row.score_end - 1].tolist()
+    calls = []
+    project = NativeHead.project
+
+    def recording_project(self, hidden, rows=None):
+        calls.append(hidden.shape[0])
+        return project(self, hidden, rows)
+
+    monkeypatch.setattr(NativeHead, "project", recording_project)
+    result = evaluate(model, tok, prepared, device="cpu", max_rows=4, audit=True)
+    events = sum(r.score_end - r.score_start for r in prepared.rows())
+    assert sum(calls) == events
+    assert result.counts.projected_states == events * 2
+    record = next(a for a in result.audit if a.kind == "lm")
+    assert record.greedy_tokens == expected
+    assert record.correct == (expected == list(lm_row.token_ids[lm_row.score_start:lm_row.score_end]))
+
+
+@pytest.mark.parametrize("vocab, capture", [(4096, True), (4097, False)])
+def test_full_logit_audit_is_bounded(tmp_path, tok, vocab, capture):
+    rows = [dict(task="lmq", question_id="lmq/0", source_index=0, type="lm", prompt="ctx",
+                 choices=[], gold=-1, full="ctx" + "a" * 16, demo_ids=[], delimiter=" ")]
+    tasks = [dict(task="lmq", type="lm", dataset_uri="lm.jsonl", N_t=1,
+                  n_selected=1, random_baseline=0.0)]
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
+    model = make_model(vocab=vocab)
+    result = evaluate(model, tok, ds, device="cpu", audit=True)
+    record = result.audit[0]
+    assert (record.selected_logits is not None) == capture
+    assert len(record.greedy_tokens) == len(record.event_nlls) == 16
+    assert record.token_ids == [list(ds.row(0).token_ids)]
+    assert record.score_spans == [(4, 20)]
+    assert result.counts.head_calls == 1 + int(capture)
+
+
+@pytest.mark.parametrize("strategy", ["ordinary", "packed"])
+def test_gptlab_bf16_native_tie_uses_activation_precision(tmp_path, tok, monkeypatch, strategy):
+    from test_model import make_gptlab_model
+
+    model, _ = make_gptlab_model(n_kv_heads=1, softcap=12.0)
+    model._enforce_precision(torch.bfloat16)
+    prompt = "Q0? "
+    targets = [tok._id("-"), tok._id("X")]
+    ids = torch.tensor([tok_ids(prompt)])
+    hidden = []
+    hook = model.lm_head.register_forward_pre_hook(lambda module, args: hidden.append(args[0].detach()))
+    with torch.no_grad():
+        model(ids)
+    hook.remove()
+    state = hidden[0][0, -1]
+    coord = int(state.abs().argmax())
+    sign = float(state[coord].sign())
+    with torch.no_grad():
+        model.lm_head.weight[targets, :] = 0
+        model.lm_head.weight[targets[0], coord] = sign
+        model.lm_head.weight[targets[1], coord] = 1.003 * sign
+        native_logits = model(ids).logits[0, -1]
+    assert next(model.parameters()).dtype == model.lm_head.weight.dtype == torch.float32
+    assert state.dtype == torch.bfloat16
+    assert native_logits[targets[0]] == native_logits[targets[1]]
+    rows = [dict(task="mcq", question_id="mcq/0", source_index=0, type="mc", prompt=prompt,
+                 choices=[prompt + "-", prompt + "X"], gold=0, full="", demo_ids=[], delimiter=" ")]
+    tasks = [dict(task="mcq", type="mc", dataset_uri="mcq.jsonl", N_t=1,
+                  n_selected=1, random_baseline=0.5)]
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
+    dtypes = []
+    native_backend = evaluator_mod.get_attention_backend
+
+    def recording_backend(*args, **kwargs):
+        dtypes.append(kwargs["dtype"])
+        return native_backend(*args, **kwargs)
+
+    monkeypatch.setattr(evaluator_mod, "get_attention_backend", recording_backend)
+    result = evaluate(gptlab_glue.gptlab_adapter(model, tok), None, ds, device="cpu",
+                      strategy=strategy, attention_backend="torch", audit=True)
+    record = result.audit[0]
+    assert record.winner == 0 and record.correct
+    assert record.option_scores[0] == record.option_scores[1]
+    assert dtypes == [torch.bfloat16]
+    expected_nlls = torch.logsumexp(native_logits.float(), dim=-1) - native_logits[targets].float()
+    assert record.option_scores == pytest.approx(expected_nlls.tolist(), abs=1e-5)
+
+
+@pytest.mark.parametrize("strategy", ["ordinary", "packed"])
+def test_source_preparation_respects_model_capacity(tmp_path, tok, strategy):
+    model = make_model(max_pos=3)
+    rows = [
+        dict(task="lmq", question_id=f"lmq/{i}", source_index=i, type="lm",
+             prompt=p, choices=[], gold=-1, full=p + a, demo_ids=[], delimiter=" ")
+        for i, (p, a) in enumerate((("ctx", "abcd"), ("a", "b")))
+    ]
+    tasks = [dict(task="lmq", type="lm", dataset_uri="lm.jsonl", N_t=2,
+                  n_selected=2, random_baseline=0.0)]
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
+    stats = D.LoadStats()
+    narrow = load_prepared(art, "cap16", tokenizer=tok, max_context=3,
+                           cache_dir=tmp_path / "narrow", stats=stats)
+    wide = load_prepared(art, "cap16", tokenizer=tok, max_context=64,
+                         cache_dir=tmp_path / "wide")
+    results = [evaluate(model, tok, source, device="cpu", strategy=strategy,
+                        max_context=64, audit=True)
+               for source in ((art, "cap16"), narrow, wide)]
+    direct = results[0]
+    assert direct.load["fingerprint"] == stats.fingerprint
+    row = narrow.row(1)
+    ids = torch.tensor([row.token_ids])
+    with torch.no_grad():
+        predictions = model(ids).logits.argmax(-1)
+    correct = bool((predictions[0, row.score_start - 1:row.score_end - 1]
+                    == ids[0, row.score_start:row.score_end]).all())
+    for result in results:
+        assert result.load["effective_context"] == 3
+        assert result.counts.questions_evaluated == result.counts.questions_skipped == 1
+        assert [s["question_id"] for s in result.skipped] == ["lmq/0"]
+        assert result.audit[0].token_ids == [list(row.token_ids)]
+        assert result.audit[0].correct == correct
+        assert result.core == float(correct)
+
+
+@pytest.mark.parametrize("strategy", ["ordinary", "packed"])
+def test_real_hf_tokenizer_source_evaluation(tmp_path, strategy):
+    import tokenizers
+
+    backend = tokenizers.Tokenizer(tokenizers.models.WordLevel(
+        {"[UNK]": 0, "[BOS]": 1, "A": 2, "B": 3}, unk_token="[UNK]"))
+    backend.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
+    tok = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=backend, bos_token="[BOS]", unk_token="[UNK]")
+    rows = [dict(task="lmq", question_id="lmq/0", source_index=0, type="lm",
+                 prompt="A", choices=[], gold=-1, full="A B", demo_ids=[], delimiter=" ")]
+    tasks = [dict(task="lmq", type="lm", dataset_uri="lm.jsonl", N_t=1,
+                  n_selected=1, random_baseline=0.0)]
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
+    model = make_model(vocab=4)
+    with torch.no_grad():
+        logits = model(torch.tensor([[1, 2, 3]])).logits
+    result = evaluate(model, tok, (art, "cap16"), device="cpu", strategy=strategy, audit=True)
+    assert result.audit[0].token_ids == [[1, 2, 3]]
+    assert result.audit[0].score_spans == [(2, 3)]
+    assert result.audit[0].correct == bool(logits[0, 1].argmax() == 3)
+    assert result.audit[0].event_nlls == pytest.approx(
+        [float(F.cross_entropy(logits[0, 1:2], torch.tensor([3])))], abs=1e-6)
+
+
+@pytest.mark.parametrize("reference", [False, True])
+def test_audit_option_ids_follow_token_and_span_order(prepared, model, tok, reference):
+    prepared.options[:3] = [2, 0, 1]
+    if reference:
+        from benchmarks.reference import native_reference
+        result = native_reference(ModelAdapter(model, tok), prepared, max_rows=1, audit=True)
+    else:
+        result = evaluate(model, tok, prepared, device="cpu", max_rows=1, audit=True)
+    for record in result.audit:
+        rows = [r for r in prepared.rows() if r.question_id == record.question_id]
+        assert list(zip(record.option_ids, record.token_ids, record.score_spans)) == [
+            (r.option, list(r.token_ids), (r.score_start, r.score_end)) for r in rows
+        ]
+        if record.question_id == "mcq/0":
+            assert record.option_ids == [2, 0, 1]
+            assert record.option_scores == pytest.approx(record.event_nlls, abs=1e-6)
+            assert record.winner == min(zip(record.event_nlls, record.option_ids))[1]
+
+
+@pytest.mark.parametrize("strategy", ["ordinary", "packed"])
+def test_multitoken_lm_requires_every_token(tmp_path, model, tok, strategy):
+    prompt = "ctx"
+    ids = torch.tensor([tok_ids(prompt)])
+    with torch.no_grad():
+        first = int(model(ids).logits[0, -1].argmax())
+        ids = torch.cat([ids, torch.tensor([[first]])], dim=1)
+        second = int(model(ids).logits[0, -1].argmax())
+    assert 4 <= first < 128 and 4 <= second < 128
+    correct = chr(first - 4) + chr(second - 4)
+    wrong = chr(first - 4) + ("A" if second != tok._id("A") else "B")
+    rows = [
+        dict(task="lmq", question_id=f"lmq/{i}", source_index=i, type="lm",
+             prompt=prompt, choices=[], gold=-1, full=prompt + answer,
+             demo_ids=[], delimiter=" ")
+        for i, answer in enumerate((wrong, correct))
+    ]
+    tasks = [dict(task="lmq", type="lm", dataset_uri="lm.jsonl", N_t=2,
+                  n_selected=2, random_baseline=0.0)]
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
+    outcomes, _, core, _ = stock_reference(model, tok, ds)
+    assert not outcomes["lmq/0"][3] and outcomes["lmq/1"][3]
+    result = evaluate(model, tok, ds, device="cpu", strategy=strategy,
+                      attention_backend="torch", audit=True)
+    assert {a.question_id: a.correct for a in result.audit} == {
+        q: outcome[3] for q, outcome in outcomes.items()
+    }
+    assert result.core == core == 0.5
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("strategy", ["ordinary", "packed"])
+def test_nonfinite_scores_rejected(prepared, model, tok, strategy, value):
+    with torch.no_grad():
+        model.lm_head.weight[0].fill_(value)
+    with pytest.raises(EvaluatorError, match="nonfinite"):
+        evaluate(model, tok, prepared, device="cpu", strategy=strategy,
+                 attention_backend="torch")
+
+
 def test_stock_parity_native_attention(prepared, model, tok):
     res = evaluate(model, tok, prepared, device="cpu", attention_backend="native", audit=True)
     outcomes, agg, core, per_token = stock_reference(model, tok, prepared)
@@ -339,8 +758,8 @@ def test_single_vs_cross_question_batching_identical(prepared, model, tok):
                       for c in range(m.score_start - 1, m.score_end - 1) if m.score_end > m.score_start})
     n_events = sum(r.score_end - r.score_start for r in prepared.rows())
     assert exp_u == n_events  # ordinary: every selected (row, col) is a distinct state
-    # audit=True adds one native head call per batch; lm adds one lm_match per lm batch
-    assert r4.counts.projected_states == exp_u * 2 + 16  # 2 batches + lm_match(16 states) + audit head
+    # audit=True adds one native head call per batch.
+    assert r4.counts.projected_states == exp_u * 2
     assert r4.counts.projected_states < r4.counts.rows * r4.counts.max_width
     print(f"batching: batches/forwards r4={r4.counts.batches} r3={r3.counts.batches} r1={r1.counts.batches}, "
           f"core identical {r4.core:.6f}")
@@ -430,6 +849,92 @@ def test_shard_validation(big_prepared, model, tok):
         shard_question_ids(["a"], rank_id=-1, world_size=1)
 
 
+@pytest.mark.parametrize("other_alpha", [None, 1.0])
+def test_strict_combine_rejects_mixed_weighting(big_prepared, model, tok, other_alpha):
+    ranks = [evaluate(model, tok, big_prepared, device="cpu", rank_id=r, world_size=2, alpha=alpha)
+             for r, alpha in enumerate((0.0, other_alpha))]
+    for ordered in (ranks, ranks[::-1]):
+        with pytest.raises(EvaluatorError, match="weight"):
+            combine_results(ordered)
+
+
+def test_weighted_combine_accepts_empty_first_rank(prepared, model, tok):
+    ranks = [evaluate(model, tok, prepared, device="cpu", rank_id=r, world_size=5, alpha=0.5)
+             for r in range(5)]
+    assert ranks[-1].per_task == {} and ranks[-1].weighted["alpha"] == 0.5
+    for i, rank in enumerate(ranks):
+        rank.load["tokenize_calls"] = 1
+        rank.load["parquet_rows_read"] = 2
+        rank.load["cache_hit"] = bool(i % 2)
+    result = combine_results(ranks[::-1])
+    full = evaluate(model, tok, prepared, device="cpu", alpha=0.5)
+    assert list(result.per_task) == list(full.per_task)
+    assert result.load["shard_questions"] == dict(zip(prepared.question_ids, prepared.tasks))
+    assert ranks[-1].load["shard_questions"] == {}
+    assert result.load == combine_results(ranks).load
+    assert not result.load.keys() & {"cache_hit", "parquet_rows_read", "tokenize_calls"}
+    assert result.core == full.core
+    assert result.weighted["C_alpha"] == pytest.approx(full.weighted["C_alpha"])
+    assert result.weighted["weights"] == pytest.approx(full.weighted["weights"])
+
+
+def test_strict_combine_requires_complete_consistent_ranks(big_prepared, model, tok):
+    import dataclasses
+
+    ranks = [evaluate(model, tok, big_prepared, device="cpu", rank_id=r, world_size=2)
+             for r in range(2)]
+    with pytest.raises(EvaluatorError, match="rank"):
+        combine_results(ranks[:1])
+    with pytest.raises(EvaluatorError, match="rank"):
+        combine_results([ranks[0], dataclasses.replace(ranks[1], rank_id=2)])
+    with pytest.raises(EvaluatorError, match="context"):
+        other = evaluate(model, tok, big_prepared, device="cpu", max_context=32,
+                         rank_id=1, world_size=2)
+        combine_results([ranks[0], other])
+    changed = dict(ranks[1].per_task)
+    changed["mcq"] = dataclasses.replace(changed["mcq"], b_t=0.66)
+    with pytest.raises(EvaluatorError, match="metadata"):
+        combine_results([ranks[0], dataclasses.replace(ranks[1], per_task=changed)])
+    big_prepared.token_ids[1] += 1
+    other = evaluate(model, tok, big_prepared, device="cpu", rank_id=1, world_size=2)
+    assert ranks[0].load["prepared_sha256"] != other.load["prepared_sha256"]
+    with pytest.raises(EvaluatorError, match="prepared"):
+        combine_results([ranks[0], other])
+
+
+def test_strict_rejects_missing_question_group(tmp_path, model, tok):
+    rows = [r for r in big_rows() if r["question_id"] != "mcq/0"]
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, BIG_TASKS)
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
+    with pytest.raises(EvaluatorError, match="question.*count"):
+        evaluate(model, tok, ds, device="cpu")
+
+
+def test_strict_combine_reconciles_skips_and_empty_ranks(tmp_path, model, tok):
+    rows = [
+        dict(task="lmq", question_id=f"lmq/{i}", source_index=i, type="lm",
+             prompt=p, choices=[], gold=-1, full=p + a, demo_ids=[], delimiter=" ")
+        for i, (p, a) in enumerate((("p" * 20, "a" * 10), ("ctx", "a")))
+    ]
+    tasks = [dict(task="lmq", type="lm", dataset_uri="lm.jsonl", N_t=2,
+                  n_selected=2, random_baseline=0.0)]
+    art = make_artifact(tmp_path / "art", "cap16", 16, rows, tasks)
+    ds = load_prepared(art, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache",
+                       max_context=8)
+    single = evaluate(model, tok, ds, device="cpu", max_context=8, audit=True)
+    assert "shard_questions" not in single.load and "prepared_sha256" not in single.load
+    assert combine_results([single]).core == single.core
+    ranks = [evaluate(model, tok, ds, device="cpu", max_context=8, rank_id=r, world_size=3, audit=True)
+             for r in range(3)]
+    combined = combine_results(ranks)
+    assert combined.counts.questions_evaluated == len(combined.audit) == 1
+    assert [s["question_id"] for s in combined.skipped] == ["lmq/0"]
+    assert not ranks[2].per_task and not ranks[2].skipped
+    ranks[0].skipped.clear()
+    with pytest.raises(EvaluatorError, match="coverage"):
+        combine_results(ranks)
+
+
 # --------------------------------------------------------------------------- #
 # 4. bound enforcement, crops/skips reporting, instrumented counts           #
 # --------------------------------------------------------------------------- #
@@ -443,7 +948,7 @@ def test_limits_rejected_never_silent(prepared, model, tok):
     with pytest.raises(EvaluatorError):
         evaluate(model, tok, prepared, device="cpu", strategy="flash")
     with pytest.raises(EvaluatorError):
-        evaluate(model, tok, prepared, device="cpu", scoring="rank")
+        evaluate(model, tok, prepared, device="cpu", scoring="invalid")
     with pytest.raises(EvaluatorError):
         evaluate(model, tok, prepared, device="cpu", attention_backend="flash")
     # packed needs a C5 segments-aware op: native attention over a contiguous
@@ -484,12 +989,12 @@ def test_max_rows_bound_and_forward_counts(prepared, model, tok):
     assert r.counts.batches == 4 and r.counts.forwards == 4
     assert r.counts.rows == prepared.n_rows == 8
     assert r.counts.max_width <= 258
-    # one S1 projection per batch + one lm_match for the lm question's decision
-    assert r.counts.head_calls == 4 + 1
+    # one S1 projection per batch also supplies LM greedy predictions
+    assert r.counts.head_calls == 4
     n_events = sum(row.score_end - row.score_start for row in prepared.rows())
     # head projects only selected predictor states (unique per row/col in ordinary),
     # never the full padded (rows x width) grid
-    assert r.counts.projected_states == n_events + 9  # + lm_match re-projects batch-4's 9 states
+    assert r.counts.projected_states == n_events
     assert r.counts.projected_states < r.counts.rows * r.counts.max_width
 
 
@@ -603,19 +1108,22 @@ def test_audit_records_and_normal_mode(prepared, model, tok):
 # --------------------------------------------------------------------------- #
 
 
-def test_state_restored_normal_and_exceptional(prepared, model, tok):
+def test_state_restored_normal_and_exceptional(prepared, model, tok, monkeypatch):
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
     model.train()  # trainer mode
+    model.model.layers[0].eval()
+    states = [m.training for m in model.modules()]
     p0 = next(model.parameters()).detach().clone()
     res = evaluate(model, tok, prepared, device="cpu", attention_backend="torch")
     assert model.training is True  # restored after normal exit
+    assert [m.training for m in model.modules()] == states
     assert not dict(ALL_ATTENTION_FUNCTIONS._local_mapping)  # attention override restored
     assert torch.equal(p0, next(model.parameters()).detach())  # no training-side effects
     assert res.counts.forwards > 0
 
     with pytest.raises(EvaluatorError):
-        evaluate(model, tok, prepared, device="cpu", attention_backend="torch", scoring="rank")
+        evaluate(model, tok, prepared, device="cpu", attention_backend="torch", scoring="invalid")
     assert model.training is True  # restored after exceptional exit
     assert not dict(ALL_ATTENTION_FUNCTIONS._local_mapping)
 
@@ -623,6 +1131,42 @@ def test_state_restored_normal_and_exceptional(prepared, model, tok):
     adapter = ModelAdapter(model, tok)
     res2 = evaluate(adapter, None, prepared, device="cpu", attention_backend="native")
     assert res2.counts.questions_evaluated == 4
+    assert [m.training for m in model.modules()] == states
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("batch failure")
+
+    monkeypatch.setattr(evaluator_mod, "_run_batches", boom)
+    with pytest.raises(RuntimeError, match="batch failure"):
+        evaluate(adapter, None, prepared, device="cpu")
+    assert [m.training for m in model.modules()] == states
+
+
+def test_device_mismatch_rejected_without_moving_model(prepared, model, tok, monkeypatch):
+    def unexpected_move(*args, **kwargs):
+        pytest.fail("evaluation moved the caller's model")
+
+    monkeypatch.setattr(model, "to", unexpected_move)
+    with pytest.raises(EvaluatorError, match="device"):
+        evaluate(model, tok, prepared, device="meta")
+    assert next(model.parameters()).device == torch.device("cpu")
+    assert evaluate(model, tok, prepared, device="cpu:0").counts.questions_evaluated == 4
+
+
+def test_cuda_shorthand_matches_existing_device_without_move(prepared, model, tok, monkeypatch):
+    adapter = ModelAdapter(model, tok)
+    monkeypatch.setattr(ModelAdapter, "device", property(lambda self: torch.device("cuda:1")))
+
+    def unexpected_move(*args, **kwargs):
+        pytest.fail("evaluation moved the caller's model")
+
+    def reached_loader(*args, **kwargs):
+        raise RuntimeError("device check accepted")
+
+    monkeypatch.setattr(model, "to", unexpected_move)
+    monkeypatch.setattr(evaluator_mod, "_load_dataset", reached_loader)
+    with pytest.raises(RuntimeError, match="device check accepted"):
+        evaluate(adapter, None, prepared, device="cuda")
 
 
 # --------------------------------------------------------------------------- #
@@ -652,6 +1196,20 @@ def test_cap_config_and_source_loading(artifact, tok, tmp_path, monkeypatch):
         evaluate(model, tok, ds, device="cpu", cap=500)
 
 
+@pytest.mark.parametrize("form", ["tuple", "artifact", "prepared"])
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("cap", [-1, 500])
+def test_incompatible_caps_rejected_for_all_input_forms(artifact, tok, tmp_path, model, form, strict, cap):
+    if form == "tuple":
+        dataset = (artifact, "cap16")
+    elif form == "artifact":
+        dataset = D.resolve_artifact(artifact, "cap16")
+    else:
+        dataset = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=tmp_path / "cache")
+    with pytest.raises(ValueError, match="cap.*incompatible"):
+        evaluate(model, tok, dataset, device="cpu", cap=cap, strict=strict)
+
+
 # --------------------------------------------------------------------------- #
 # 8. D3-style staged artifact (real D1 builder) end-to-end + stock parity     #
 # --------------------------------------------------------------------------- #
@@ -663,11 +1221,16 @@ def test_d3_staged_artifact_end_to_end_stock_parity(tmp_path, tok):
     art = _d3_artifact(tmp_path)  # real dataset/build.py staging, configs cap16/cap500/full
     ds = load_prepared(art, "full", tokenizer=tok, cache_dir=tmp_path / "cache")
     model = make_model(vocab=128, max_pos=258)
-    res = evaluate(model, tok, ds, device="cpu", attention_backend="native", audit=True)
+    res = evaluate(model, tok, ds, device="cpu", cap=-1, attention_backend="native", audit=True)
     outcomes, agg, core, _pt = stock_reference(model, tok, ds)
     assert list(res.per_task.keys()) == ["mc_task", "schema_task", "lm_task"]
     assert [res.per_task[t].b_t for t in res.per_task] == [0.25, 0.5, 0.0]
     assert [res.per_task[t].n_evaluated for t in res.per_task] == [20, 3, 4]  # full population
+    capped = evaluate(model, tok, (art, "cap16"), device="cpu", cap=16, attention_backend="native")
+    assert [capped.per_task[t].n_evaluated for t in capped.per_task] == [16, 3, 4]
+    for source in (art, (art, "full"), D.resolve_artifact(art, "full")):
+        full = evaluate(model, tok, source, device="cpu", cap=-1, attention_backend="native")
+        assert full.counts.questions_evaluated == 27 and full.core == res.core
     audit = {a.question_id: a for a in res.audit}
     assert set(audit) == set(outcomes)
     max_diff = 0.0
@@ -798,6 +1361,10 @@ def test_gptlab_window_sizes_through_packed_path(tmp_path, tok):
     )
     model = DenseTransformer(cfg).to("cpu")
     model.init_weights()
+    with torch.no_grad():
+        for block in model.blocks:
+            block.attention.o_proj.weight.normal_(0, 0.1)
+        model.lm_head.weight.normal_(0, 0.1)
     model.eval()
     assert model.window_sizes == [(4, 0), (-1, 0)]
 
@@ -809,15 +1376,18 @@ def test_gptlab_window_sizes_through_packed_path(tmp_path, tok):
     calls = adapter.stats.attention_calls
     # raw native windows kept as provenance; the C5 op got the normalized left-only int
     assert {tuple(c["window"]) for c in calls} == {(4, 0), (-1, 0)}
-    assert {c["window_c5"] for c in calls} == {4, None}
+    assert {c["window_c5"] for c in calls} == {5, None}
     assert all(c["window_c5"] is None or isinstance(c["window_c5"], int) for c in calls)
     assert all(c["Hq"] == 2 and c["Hkv"] == 1 for c in calls)  # GQA shapes
 
     # independent ordinary teacher-forced rows (native attention, 1 row/forward)
     ro = evaluate(adapter, None, ds, device="cpu", strategy="ordinary", attention_backend="native",
                   max_rows=1, audit=True)
+    multi = evaluate(adapter, None, ds, device="cpu", strategy="ordinary",
+                     attention_backend="native", max_rows=4, audit=True)
     ap = {a.question_id: a for a in rp.audit}
     ao = {a.question_id: a for a in ro.audit}
+    _compare_audits({a.question_id: a for a in multi.audit}, ao, tol=1e-5, label="GPT-Lab padded rows")
     assert set(ap) == set(ao)
     max_d = 0.0
     for q in ap:
@@ -921,21 +1491,14 @@ def test_packed_vs_ordinary_vs_native_rows_hf(prepared, model, tok):
     assert r_pk.counts.rows == prepared.n_rows
     batches = plan_packed(prepared.rows(), max_rows=4, max_context=64, max_width=64)
     uniq_per_batch = []
-    lm_batches = 0
     for b in batches:
         keys = torch.cat([b.score_map[r][:, 0] for r in range(b.n_rows)
                           if b.row_meta[r].score_end > b.row_meta[r].score_start])
         uniq_per_batch.append(int(torch.unique(keys).numel()))
-        if any(b.row_meta[r].kind == "lm" and b.row_meta[r].score_end > b.row_meta[r].score_start
-               for r in range(b.n_rows)):
-            lm_batches += 1
     n_uniq = sum(uniq_per_batch)
-    # score_questions per batch + lm_match per lm batch + audit native head per batch
-    assert r_pk.counts.projected_states == n_uniq * 2 + sum(uniq_per_batch[i] for i in range(len(batches))
-                                                             if any(batches[i].row_meta[r].kind == "lm"
-                                                                    and batches[i].row_meta[r].score_end > batches[i].row_meta[r].score_start
-                                                                    for r in range(batches[i].n_rows)))
-    assert r_pk.counts.head_calls == len(batches) + lm_batches + len(batches)
+    # exact scoring and audit native head each project once per batch
+    assert r_pk.counts.projected_states == n_uniq * 2
+    assert r_pk.counts.head_calls == len(batches) * 2
     assert r_pk.counts.projected_states < r_pk.counts.rows * r_pk.counts.max_width
 
     # unique vs ordinary token counts: the shared prefix is stored once
@@ -1634,10 +2197,13 @@ def test_r2_hand_computed_strata_estimates(strat_artifact, tok, model):
         assert sr.c_alpha == pytest.approx(c0)          # equal-task default over stratified c_t
         assert sr.weights == pytest.approx(w0)
         if var0 is not None:
-            assert sr.estimable and sr.var == pytest.approx(var0)
-            assert sr.se == pytest.approx(math.sqrt(var0))
-            z = 1.959963984540054
-            assert sr.interval95 == pytest.approx((c0 - z * math.sqrt(var0), c0 + z * math.sqrt(var0)))
+            assert sr.var == pytest.approx(var0)
+            if var0 > 0:
+                assert sr.estimable and sr.se == pytest.approx(math.sqrt(var0))
+                z = 1.959963984540054
+                assert sr.interval95 == pytest.approx((c0 - z * math.sqrt(var0), c0 + z * math.sqrt(var0)))
+            else:
+                assert not sr.estimable and math.isnan(sr.se) and sr.interval95 is None
         else:
             assert not sr.estimable and math.isnan(sr.var) and math.isnan(sr.se)
             assert sr.interval95 is None
@@ -1683,18 +2249,22 @@ def test_r2_variance_se_interval_and_census_full_equivalence(strat_artifact, tok
                       attention_backend="native", audit=True)
     correct = {a.question_id: a.correct for a in r_full.audit}
 
-    # cap=4: finite-population variance aggregate is estimable; SE + labeled interval
+    # cap=4: preserve the FPC estimate, withholding a zero-width noncensus interval
     res4 = evaluate(model, tok, (strat_artifact, "full"), device="cpu",
                     attention_backend="native", ranks="hand", stratified_cap=4)
     hand4 = _hand_stratified(correct, 4)
     c0, w0, var0 = _hand_c_alpha(hand4, 0.0)
     sr4 = res4.stratified
     assert var0 is not None and var0 >= 0
-    assert sr4.estimable and sr4.var == pytest.approx(var0)
-    assert sr4.se == pytest.approx(math.sqrt(var0))
-    z = 1.959963984540054
-    assert sr4.interval95 == pytest.approx((sr4.c_alpha - z * sr4.se, sr4.c_alpha + z * sr4.se))
-    assert any("APPROXIMATE" in w and "estimation" in w for w in sr4.warnings)
+    assert sr4.var == pytest.approx(var0)
+    if var0 > 0:
+        assert sr4.estimable and sr4.se == pytest.approx(math.sqrt(var0))
+        z = 1.959963984540054
+        assert sr4.interval95 == pytest.approx((sr4.c_alpha - z * sr4.se, sr4.c_alpha + z * sr4.se))
+        assert any("APPROXIMATE" in w and "estimation" in w for w in sr4.warnings)
+    else:
+        assert not sr4.estimable and math.isnan(sr4.se) and sr4.interval95 is None
+        assert any("zero empirical variance" in w for w in sr4.warnings)
     # per-task: census strata contribute exactly zero (schemaq, lmq at cap=4 are census)
     assert res4.stratified.per_task["schemaq"].var_a == 0.0
     assert res4.stratified.per_task["lmq"].var_a == 0.0
@@ -1872,6 +2442,23 @@ def test_r2_validation_errors(strat_artifact, tok, model, tmp_path):
         evaluate(model, tok, (strat_artifact, "full"), device="cpu", ranks="badcov", stratified_cap=4)
 
 
+@pytest.mark.parametrize("alpha", [float("inf"), -float("inf"), float("nan")])
+def test_nonfinite_alpha_rejected_in_weighting_entry_points(strat_artifact, tok, model, alpha):
+    empty = evaluate(model, tok, (strat_artifact, "full"), device="cpu", cap=-1,
+                     ranks="hand", stratified_cap=4, rank_id=14, world_size=15)
+    assert math.isnan(empty.core_at_alpha(0.5)) and math.isnan(empty.stratified.c_at_alpha(0.5))
+    operations = (
+        lambda: evaluate(model, tok, (strat_artifact, "full"), device="cpu", alpha=alpha),
+        lambda: evaluator_mod.task_weights({"task": 1}, alpha, ["task"]),
+        lambda: evaluator_mod.weighted_core_alpha({}, alpha),
+        lambda: empty.core_at_alpha(alpha),
+        lambda: empty.stratified.c_at_alpha(alpha),
+    )
+    for operation in operations:
+        with pytest.raises(EvaluatorError, match="alpha"):
+            operation()
+
+
 # --------------------------------------------------------------------------- #
 # I2 — output-scoring backend integration (TODO §11 I2)                        #
 #                                                                          #
@@ -2020,3 +2607,62 @@ def test_combine_results_merges_scoring_backend_evidence(big_prepared, model, to
     fake = dataclasses.replace(ranks[0], scoring_backend="cuda", rank_id=9)
     with pytest.raises(EvaluatorError, match="scoring_backend"):
         combine_results([ranks[0], fake])
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("case", ["cross_task", "missing_id"])
+def test_r2_task_membership_matches_prepared_population(strat_artifact, tok, model, strict, case):
+    rows = [dict(row) for row in STRAT_RANK_ROWS]
+    mc = next(row for row in rows if row["question_id"] == "mcq/0")
+    if case == "cross_task":
+        schema = next(row for row in rows if row["question_id"] == "schemaq/0")
+        mc["question_id"], schema["question_id"] = schema["question_id"], mc["question_id"]
+    else:
+        mc["question_id"] = "mcq/missing"
+    make_rank_sidecar(strat_artifact, "invalid", rows,
+                      manifest=D.load_manifest(strat_artifact, "full"))
+    with pytest.raises(EvaluatorError, match="task/question.*coverage"):
+        evaluate(model, tok, (strat_artifact, "full"), device="cpu",
+                 ranks="invalid", stratified_cap=4, strict=strict)
+
+
+# Stratum tuples contain population, selected count, evaluated count, and correct count.
+@pytest.mark.parametrize("strata,point,variance,estimable,reason", [
+    ({"t": [(100, 2, 2, 2)]}, 1.0, 0.0, False, "zero empirical variance"),
+    ({"t": [(100, 1, 1, 1)]}, 1.0, None, False, None),
+    ({"t": [(2, 2, 2, 2)]}, 1.0, 0.0, True, None),
+    ({"t": [(100, 2, 2, 2)], "u": [(100, 2, 2, 1)]}, 0.75, 0.06125, True, None),
+    ({"t": [(50, 2, 2, 2), (50, 2, 2, 1)]}, 0.75, 0.06, True, None),
+    ({"a": [(1, 1, 0, 0)], "b": [(1, 1, 1, 1)]}, 1.0, None, False, "selected question(s) skipped"),
+])
+def test_r2_uncertainty_validity(strata, point, variance, estimable, reason):
+    from types import SimpleNamespace
+    populations, counts, task_info = {}, {}, {}
+    for task, entries in strata.items():
+        populations[task] = {h: entry[0] for h, entry in enumerate(entries)}
+        counts[task] = {h: dict(n_selected=selected, n_evaluated=evaluated,
+                                n_correct=correct, n_skipped=selected - evaluated)
+                        for h, (_, selected, evaluated, correct) in enumerate(entries)}
+        task_info[task] = dict(kind="mc", N_t=sum(populations[task].values()), b_t=0.0)
+    sidecar = SimpleNamespace(strata_sizes=populations,
+                             task_sizes={task: info["N_t"] for task, info in task_info.items()})
+    report = evaluator_mod._finalize_stratified_report(
+        sidecar, counts, task_info, alpha=0.0, warnings=[],
+        proto=dict(ranks_name="counts", ranks_path="memory", rank_content_sha256="counts", cap=2))
+    assert report.c_alpha == pytest.approx(point)
+    assert report.estimable == estimable
+    if variance is None:
+        assert math.isnan(report.var)
+    else:
+        assert report.var == pytest.approx(variance)
+    if estimable:
+        half = 1.959963984540054 * math.sqrt(variance)
+        assert report.interval95 == pytest.approx((point - half, point + half))
+    else:
+        assert math.isnan(report.se) and report.interval95 is None
+    if reason:
+        assert any(reason in warning for warning in report.warnings)
+    if "a" in strata:
+        assert report.weights == {"b": 1.0}
+    else:
+        assert all(task.complete for task in report.per_task.values())

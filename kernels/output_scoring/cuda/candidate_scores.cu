@@ -82,7 +82,7 @@
 //   torch.logsumexp over the output-dtype projection).  Argmax ties keep the
 //   FIRST (lowest) vocabulary index, matching native argmax.
 
-#include <ATen/acc_type.h>
+#include <ATen/AccumulateType.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
@@ -525,6 +525,7 @@ torch::Tensor state_argmax(
   return out;
 }
 
+#ifdef CORE_EVAL_STANDALONE
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("candidate_scores", &candidate_scores,
         "Candidate-only rank-mode output projection (S2a): one launch over all "
@@ -539,3 +540,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "with native logit semantics; first index wins exact ties; returns "
         "argmax (S,) int64. No repeated transformer pass.");
 }
+
+#endif

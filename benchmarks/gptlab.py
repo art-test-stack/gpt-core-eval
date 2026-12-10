@@ -26,7 +26,8 @@ guessed from tensor rank):
   ``(left, right)`` tuples (``L`` = (-1, 0)); both ``validate()`` (before any
   forward) and the wrapper normalize them to the C5 LEFT-only logical window
   via :func:`core_eval.model.normalize_window` (``right != 0`` ->
-  ``UnsupportedModelError``; ``left < 0`` -> None; else ``int(left)``).
+  ``UnsupportedModelError``; ``left < 0`` -> None; else ``int(left) + 1``
+  because GPT-Lab's left distance includes its boundary key).
   GQA is native (``n_kv_heads < n_heads``).
 - Head (``DenseTransformer._forward``): ``lm_head(x)`` over all positions when
   ``labels`` is given, trimmed to ``logits[..., :config.vocab_size]``, then
@@ -117,9 +118,11 @@ class GPTLabBackend:
             if not hasattr(attn, "flash_attn") or not hasattr(attn.flash_attn, "flash_attn_func"):
                 raise UnsupportedModelError("GPT-Lab attention module without flash_attn.flash_attn_func")
         # normalize every native (left, right) window BEFORE any forward:
-        # right != 0 -> UnsupportedModelError; left < 0 -> None; else int(left)
+        # GPT-Lab windows have right == 0, including the full-attention sentinel.
         for w in model.window_sizes:
             normalize_window(tuple(w))
+            if w[1] != 0:
+                raise UnsupportedModelError(f"GPT-Lab attention window right={w[1]} != 0")
 
     def capabilities(self, model) -> Capabilities:
         cfg = model.config
@@ -141,6 +144,9 @@ class GPTLabBackend:
         )
 
     # -- trunk / head / loss ------------------------------------------- #
+
+    def compute_dtype(self, model) -> torch.dtype:
+        return model.pe_cache.dtype
 
     @staticmethod
     def _rope_cache(model, positions: Optional[torch.Tensor], T: int) -> torch.Tensor:
@@ -200,6 +206,11 @@ class GPTLabBackend:
 
     def install_attention(self, model, op: AttentionOp, segments, positions, stats: ForwardStats):
         saved = []
+        seg = segments.cpu() if segments is not None else None
+        pos = positions.reshape(-1).cpu() if positions is not None else None
+        implicit_shape = tuple(positions.shape) if positions is not None else None
+        if seg is None and positions is not None:
+            seg = _default_segments(positions.shape[0], positions.shape[1], "cpu")
         for block in model.blocks:
             attn = block.attention
             ns = attn.flash_attn  # per-module SimpleNamespace; mutating it cannot leak elsewhere
@@ -207,22 +218,29 @@ class GPTLabBackend:
 
             def wrapper(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False,
                         window_size=(-1, -1), **kwargs):
+                nonlocal seg, pos, implicit_shape
                 # Native GPT-Lab layout: q (B,T,Hq,D), k/v (B,T,Hkv,D); return (B,T,Hq,D).
                 B, T, Hq, D = q.shape
                 Hkv = k.shape[2]
-                qf = q.reshape(B * T, Hq, D)
-                kf = k.reshape(B * T, Hkv, D)
-                vf = v.reshape(B * T, Hkv, D)
+                qf = q.reshape(B * T, Hq, D).contiguous()
+                kf = k.reshape(B * T, Hkv, D).contiguous()
+                vf = v.reshape(B * T, Hkv, D).contiguous()
                 # C5 metadata (compact integer branch/position data) on CPU: the
                 # Torch oracle builds its dense mask on CPU and moves it to
                 # q.device itself, keeping the op device-portable.
-                seg = segments.cpu() if segments is not None else _default_segments(B, T, "cpu")
-                pos = positions.reshape(-1).cpu() if positions is not None else _default_positions(B, T, "cpu")
+                if implicit_shape != (B, T):
+                    if segments is None:
+                        seg = _default_segments(B, T, "cpu")
+                    if positions is None:
+                        pos = _default_positions(B, T, "cpu")
+                    implicit_shape = (B, T)
                 # actual supplied scale; None -> native kernel default 1/sqrt(d_head). Never overridden.
                 scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(D)
                 # C5 left-only window: native (left, right) normalized (right != 0 rejected in validate)
                 window_raw = tuple(window_size) if window_size is not None else None
                 window = normalize_window(window_raw)
+                if window is not None:
+                    window += 1  # native left distance is inclusive, C5 counts keys
                 out = op(qf, kf, vf, segments=seg, positions=pos, scale=scale, softcap=None, window=window)
                 stats.attention_calls.append({
                     "native_shape": tuple(q.shape), "T": B * T, "Hq": Hq, "Hkv": Hkv,
@@ -243,4 +261,29 @@ def gptlab_adapter(model, tokenizer, **kwargs) -> ModelAdapter:
     """Build a C4 ModelAdapter for an in-memory GPT-Lab DenseTransformer."""
     if not is_gptlab_model(model):
         raise UnsupportedModelError("not a GPT-Lab DenseTransformer (see is_gptlab_model)")
+    if not isinstance(tokenizer, GPTLabTokenizer) and callable(getattr(tokenizer, "encode_batch", None)):
+        tokenizer = GPTLabTokenizer(tokenizer)
     return ModelAdapter(model, tokenizer, backend=GPTLabBackend(), **kwargs)
+
+
+class GPTLabTokenizer:
+    """Use GPT-Lab's native batch encoding through the stock preparation protocol."""
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+
+    def __getattr__(self, name):
+        return getattr(self.tokenizer, name)
+
+    @property
+    def enc(self):
+        return self.tokenizer.main
+
+    def get_bos_token_id(self):
+        from core_eval.data import get_bos_token_id
+        return get_bos_token_id(self.tokenizer)
+
+    def __call__(self, texts, prepend=None):
+        if prepend != self.get_bos_token_id():
+            raise ValueError("GPT-Lab preparation requires its native BOS")
+        return self.tokenizer.encode_batch(texts, prepend_bos=True)

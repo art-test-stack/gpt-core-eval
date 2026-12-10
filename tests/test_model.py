@@ -81,7 +81,7 @@ def torch_shared_prefix_attn(q, k, v, *, segments, positions, scale, softcap=Non
         # int = LEFT-only logical window; right is always 0 (adapters reject
         # right != 0 before the op is called).
         left = int(window)
-        causal &= pos[None, :] >= (pos[:, None] - left)
+        causal &= pos[None, :] > (pos[:, None] - left)
     mask = visible & causal
     scores = torch.einsum("qhd,khd->hqk", q.float(), k.float()) * scale
     if softcap is not None:
@@ -350,7 +350,15 @@ def test_gptlab_injected_attention_ordinary_parity_and_scale():
     ref = model(ids, labels=ids).logits[select[:, 0], select[:, 1]]
 
     orig = [b.attention.flash_attn.flash_attn_func for b in model.blocks]
-    out = adapter.forward_selected(ids, select=select, attention_op=torch_shared_prefix_attn)
+    metadata = []
+
+    def checked_op(q, k, v, **kwargs):
+        assert q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
+        metadata.append((kwargs["segments"], kwargs["positions"]))
+        return torch_shared_prefix_attn(q, k, v, **kwargs)
+
+    out = adapter.forward_selected(ids, select=select, attention_op=checked_op)
+    assert metadata[0][0] is metadata[1][0] and metadata[0][1] is metadata[1][1]
     # one injected call per layer, flattened (B*T, H, D), actual scale = 1/sqrt(d_head) (native supplies None)
     assert len(out.stats.attention_calls) == 2
     for call in out.stats.attention_calls:
@@ -366,6 +374,10 @@ def test_gptlab_injected_attention_ordinary_parity_and_scale():
 
 def test_gptlab_injected_attention_window_and_gqa():
     adapter, model = make_gptlab_adapter(n_kv_heads=1, window_pattern="SS", window_size=3, max_context=16)
+    with torch.no_grad():
+        for block in model.blocks:
+            block.attention.o_proj.weight.normal_(0, 0.1)
+        model.lm_head.weight.normal_(0, 0.1)
     ids = _ids(1, 6, adapter.vocab_size, seed=11)
     select = _select(1, 6, [2, 4, 5])
     ref = model(ids, labels=ids).logits[select[:, 0], select[:, 1]]
@@ -374,6 +386,32 @@ def test_gptlab_injected_attention_window_and_gqa():
     assert windows == [(3, 0), (-1, 0)]        # per-layer native windows passed through
     assert all(c["Hq"] == 2 and c["Hkv"] == 1 for c in out.stats.attention_calls)  # GQA shapes
     assert torch.allclose(out.logits, ref, atol=1e-5, rtol=1e-5)
+
+
+def test_gptlab_override_refreshes_implicit_metadata_for_new_row_shape():
+    adapter, model = make_gptlab_adapter()
+    with torch.no_grad():
+        for block in model.blocks:
+            block.attention.o_proj.weight.normal_(0, 0.10)
+    inputs = [torch.tensor([[1, 2, 3, 4]]), torch.tensor([[1, 2], [3, 4]]),
+              torch.tensor([[5, 6], [3, 4]])]
+    native = [adapter.forward_hidden(ids).hidden.detach() for ids in inputs]
+    metadata = []
+
+    def recording_op(q, k, v, **kwargs):
+        metadata.append((kwargs["segments"], kwargs["positions"]))
+        return torch_shared_prefix_attn(q, k, v, **kwargs)
+
+    with adapter.attention_override(recording_op):
+        actual = [adapter.forward_hidden(ids).hidden.detach() for ids in inputs]
+    assert metadata[2][0].tolist() == [[0, 2, 0], [2, 4, 0]]
+    assert metadata[2][1].tolist() == [0, 1, 0, 1]
+    for i in (0, 2, 4):
+        assert metadata[i][0] is metadata[i + 1][0]
+        assert metadata[i][1] is metadata[i + 1][1]
+    for result, reference in zip(actual, native):
+        assert torch.allclose(result, reference, atol=1e-5, rtol=1e-5)
+    assert torch.equal(actual[1][1], actual[2][1])
 
 
 def test_hf_injected_attention_ordinary_parity_and_scale():
@@ -403,6 +441,8 @@ def test_attention_override_restored_on_exception_gptlab():
     ids = _ids(1, 5, adapter.vocab_size)
     orig = [block.attention.flash_attn.flash_attn_func for block in model.blocks]
     model.train()  # adapter must restore train state too
+    model.blocks[0].eval()
+    states = [m.training for m in model.modules()]
     assert model.training
 
     calls = {"n": 0}
@@ -419,6 +459,7 @@ def test_attention_override_restored_on_exception_gptlab():
     for block, o in zip(model.blocks, orig):
         assert block.attention.flash_attn.flash_attn_func is o   # original callable restored
     assert model.training is True                                 # train state restored
+    assert [m.training for m in model.modules()] == states
 
 
 def test_attention_override_restored_on_exception_hf():
@@ -426,6 +467,8 @@ def test_attention_override_restored_on_exception_hf():
     adapter, model = make_hf_adapter()
     ids = _ids(1, 5, adapter.vocab_size)
     model.train()
+    model.model.layers[0].eval()
+    states = [m.training for m in model.modules()]
     reg = ALL_ATTENTION_FUNCTIONS
     assert "sdpa" not in reg._local_mapping
 
@@ -436,16 +479,28 @@ def test_attention_override_restored_on_exception_hf():
         adapter.forward_hidden(ids, attention_op=boom)
     assert "sdpa" not in reg._local_mapping      # local registry entry removed
     assert model.training is True
+    assert [m.training for m in model.modules()] == states
 
 
-def test_eval_train_state_restored_normal_exit():
+def test_eval_train_state_restored_normal_exit(monkeypatch):
     adapter, model = make_gptlab_adapter()
     model.train()
+    model.blocks[0].eval()
+    states = [m.training for m in model.modules()]
     ids = _ids(1, 4, adapter.vocab_size)
     adapter.forward_hidden(ids)
     assert model.training is True
+    assert [m.training for m in model.modules()] == states
     adapter.forward_hidden(ids, attention_op=torch_shared_prefix_attn)
     assert model.training is True
+    assert [m.training for m in model.modules()] == states
+    with monkeypatch.context() as patch:
+        def boom(*args, **kwargs):
+            raise RuntimeError("native trunk failure")
+        patch.setattr(adapter.backend, "trunk", boom)
+        with pytest.raises(RuntimeError, match="native trunk failure"):
+            adapter.forward_hidden(ids)
+        assert [m.training for m in model.modules()] == states
     model.eval()
     adapter.forward_hidden(ids)
     assert model.training is False
@@ -503,8 +558,15 @@ def test_gptlab_packed_positions_parity():
     assert torch.allclose(out_pre.logits, ref_pre, atol=1e-5, rtol=1e-5)
 
 
-def test_hf_packed_positions_parity():
-    adapter, model = make_hf_adapter()
+@pytest.mark.parametrize("implementation", ["sdpa", "eager"])
+def test_hf_packed_positions_parity(implementation):
+    if implementation == "eager":
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+        if not hasattr(ALL_ATTENTION_FUNCTIONS, "get_interface"):
+            pytest.skip("native eager bypasses the substitution registry")
+    model, tok = make_hf_model()
+    model.config._attn_implementation = implementation
+    adapter = ModelAdapter(model, tok)
     vocab = adapter.vocab_size
     prefix, b1, b2, packed, segments, positions = _packed_case(vocab)
     T = packed.numel()
@@ -522,15 +584,95 @@ def test_hf_packed_positions_parity():
     assert torch.allclose(out.logits, ref, atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("implementation", ["sdpa", "eager"])
+def test_hf_injected_path_avoids_native_dense_mask_and_restores_state(monkeypatch, implementation):
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS as attention
+
+    if implementation == "eager" and not hasattr(attention, "get_interface"):
+        pytest.skip("native eager bypasses the substitution registry")
+    masks = getattr(pytest.importorskip("transformers.masking_utils"), "ALL_MASK_ATTENTION_FUNCTIONS", None)
+    if masks is None:
+        pytest.skip("Transformers mask registry unavailable")
+    model, tok = make_hf_model()
+    model.config._attn_implementation = implementation
+    adapter = ModelAdapter(model, tok)
+    _, _, _, packed, segments, positions = _packed_case(adapter.vocab_size)
+    native_mask = masks[implementation]
+    allocated = []
+
+    def mask_spy(**kwargs):
+        mask = native_mask(**kwargs)
+        allocated.append(None if mask is None else tuple(mask.shape))
+        return mask
+
+    monkeypatch.setitem(masks._local_mapping, implementation, mask_spy)
+    before_masks, before_attention = dict(masks._local_mapping), dict(attention._local_mapping)
+    before_hooks = dict(model.model._forward_hooks)
+    adapter.forward_hidden(packed.unsqueeze(0), positions=positions, segments=segments,
+                           attention_op=torch_shared_prefix_attn)
+    assert allocated == []
+    assert dict(masks._local_mapping) == before_masks
+    assert dict(attention._local_mapping) == before_attention
+    assert dict(model.model._forward_hooks) == before_hooks
+    assert model.config._attn_implementation == implementation
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("injected attention failure")
+
+    with pytest.raises(RuntimeError, match="injected attention failure"):
+        adapter.forward_hidden(packed.unsqueeze(0), positions=positions, segments=segments,
+                               attention_op=boom)
+    assert allocated == []
+    assert dict(masks._local_mapping) == before_masks
+    assert dict(attention._local_mapping) == before_attention
+    assert dict(model.model._forward_hooks) == before_hooks
+    assert model.config._attn_implementation == implementation
+    model(packed.unsqueeze(0), position_ids=positions, use_cache=False)
+    assert allocated == [(1, 1, packed.numel(), packed.numel())]
+
+
+@pytest.mark.parametrize("bypassed_layers", [(0,), (0, 1)])
+def test_hf_rejects_registry_bypass_before_returning_packed_states(monkeypatch, bypassed_layers):
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS as attention
+
+    masks = getattr(pytest.importorskip("transformers.masking_utils"), "ALL_MASK_ATTENTION_FUNCTIONS", None)
+    if masks is None or not hasattr(attention, "get_interface"):
+        pytest.skip("Transformers registry-based eager attention unavailable")
+    model, tok = make_hf_model()
+    model.config._attn_implementation = "eager"
+    adapter = ModelAdapter(model, tok)
+    before_attention, before_masks = dict(attention._local_mapping), dict(masks._local_mapping)
+    before_hooks = dict(model.model._forward_hooks)
+    for i in bypassed_layers:
+        native_forward = model.model.layers[i].self_attn.forward
+
+        def bypass(*args, _forward=native_forward, **kwargs):
+            with monkeypatch.context() as patch:
+                patch.setattr(attention, "get_interface", lambda key, default: default)
+                return _forward(*args, **kwargs)
+
+        monkeypatch.setattr(model.model.layers[i].self_attn, "forward", bypass)
+    _, _, _, packed, segments, positions = _packed_case(adapter.vocab_size)
+    with pytest.raises(UnsupportedModelError, match="intercept"):
+        adapter.forward_hidden(packed.unsqueeze(0), positions=positions, segments=segments,
+                               attention_op=torch_shared_prefix_attn)
+    assert dict(attention._local_mapping) == before_attention
+    assert dict(masks._local_mapping) == before_masks
+    assert dict(model.model._forward_hooks) == before_hooks
+    assert model.config._attn_implementation == "eager"
+
+
 # ---------------------------------------------------------------------- #
 # dtype / autocast                                                         #
 # ---------------------------------------------------------------------- #
 
 def test_gptlab_autocast_bf16_dtype_parity():
     adapter, model = make_gptlab_adapter()
+    assert adapter.compute_dtype == torch.float32
     ids = _ids(2, 6, adapter.vocab_size)
     select = _select(2, 6, [1, 4])
     with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert adapter.compute_dtype == torch.bfloat16
         ref = model(ids, labels=ids)  # labels path keeps autocast compute dtype
         assert ref.logits.dtype == torch.bfloat16
         out = adapter.forward_selected(ids, select=select)
@@ -549,9 +691,11 @@ def test_gptlab_autocast_bf16_dtype_parity():
 
 def test_hf_autocast_bf16_dtype_parity():
     adapter, model = make_hf_adapter()
+    assert adapter.compute_dtype == torch.float32
     ids = _ids(2, 6, adapter.vocab_size)
     select = _select(2, 6, [2, 5])
     with torch.autocast("cpu", dtype=torch.bfloat16):
+        assert adapter.compute_dtype == torch.bfloat16
         ref = model(input_ids=ids)
         assert ref.logits.dtype == torch.bfloat16
         out = adapter.forward_selected(ids, select=select)
@@ -878,7 +1022,13 @@ def test_fa4_loading_follows_k5_contract_only(monkeypatch):
     monkeypatch.setattr(attn_mod, "_fa4_device_gate", lambda dev: None)  # isolate the loader
     monkeypatch.delenv("CORE_EVAL_LOCAL_KERNELS", raising=False)
 
-    # (a) in-repo glue importable, pinned FA4 DSL absent in this venv -> strict
+    def missing_dsl():
+        raise ImportError("pinned DSL unavailable")
+
+    branch, sparse = attn_mod._import_fa4_glue()
+    monkeypatch.setattr(branch, "fa4_available", lambda: False)
+    monkeypatch.setattr(branch, "_load_fa4_flash_attn_func", missing_dsl)
+    # (a) explicitly unavailable DSL raises regardless of installed packages.
     with pytest.raises(UnsupportedBackendError, match="pinned FA4 DSL") as ei:
         attn_mod.FA4AttentionBackend("fa4-mask", device="cpu")
     assert ei.value.__cause__ is not None  # original flash_attn import error chained
@@ -1076,3 +1226,158 @@ def test_select_hidden_deduplicates_predictor_states_without_head():
         adapter.select_hidden(torch.zeros(4, 4), keys)
     with pytest.raises(ValueError, match="1D"):
         adapter.select_hidden(hidden, torch.zeros(2, 2, dtype=torch.long))
+
+
+def test_fa4_nested_artifact_dispatch(monkeypatch):
+    import sys
+    import core_eval.attention as attention
+
+    calls = []
+    def entry(q, k, v, **kwargs):
+        calls.append(kwargs)
+        return q
+
+    artifact = types.SimpleNamespace(shared_prefix_attn_fa4=None,
+                                     fa4=types.SimpleNamespace(shared_prefix_attn_fa4=entry))
+    monkeypatch.setattr(attention, "_fa4_device_gate", lambda device: None)
+    fake_kernels = types.ModuleType("kernels")
+    def load(path):
+        assert path == Path("/artifact")
+        return artifact
+    fake_kernels.get_local_kernel = load
+    monkeypatch.setitem(sys.modules, "kernels", fake_kernels)
+    monkeypatch.setenv("CORE_EVAL_LOCAL_KERNELS", "/artifact")
+    backend = attention.FA4AttentionBackend("fa4-mask", device="cpu", dtype=torch.bfloat16)
+    op = backend.op_for_batch(segments=None, positions=None, n_rows=1, row_width=2)
+    q = torch.zeros(2, 1, 8, dtype=torch.bfloat16)
+    assert op(q, q, q, segments=None, positions=None, scale=1.0) is q
+    assert len(calls) == 1
+    assert backend.stats()["kernel_calls"] == 1
+
+
+def test_hf_native_eager_bypass_rejected_and_restored():
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS as attention
+
+    if hasattr(attention, "get_interface"):
+        pytest.skip("registry-dispatched eager is covered by parity tests")
+    model, tok = make_hf_model()
+    model.config._attn_implementation = "eager"
+    adapter = ModelAdapter(model, tok)
+    ids = torch.tensor([[1, 2, 3, 4]])
+    native = adapter.forward_hidden(ids).hidden
+    mapping = dict(attention._local_mapping)
+    hooks = dict(model.model._forward_hooks)
+    with pytest.raises(UnsupportedModelError, match="intercept"):
+        adapter.forward_hidden(ids, attention_op=torch_shared_prefix_attn)
+    assert dict(attention._local_mapping) == mapping
+    assert dict(model.model._forward_hooks) == hooks
+    assert model.config._attn_implementation == "eager"
+    assert torch.equal(adapter.forward_hidden(ids).hidden, native)
+
+
+@pytest.mark.parametrize("seed", [1234, 125, 40])
+@pytest.mark.parametrize("kv_heads", [1, 2])
+def test_cpu_bf16_benchmark_matches_native(seed, kv_heads, tmp_path, monkeypatch):
+    import json
+
+    from benchmarks.run import main
+
+    model_widths, attention_widths = [], []
+    if seed == 40 and kv_heads == 2:
+        import benchmarks.run as runner
+
+        matched = runner.shape_matched_native_nll
+        sdpa = torch.nn.functional.scaled_dot_product_attention
+
+        def observe(adapter, dataset, result, **kwargs):
+            if result.strategy != "ordinary" or result.attention_backend != "torch":
+                return matched(adapter, dataset, result, **kwargs)
+
+            def model_input(module, args, keywords):
+                model_widths.append(keywords["input_ids"].shape[1])
+
+            def attention_input(query, key, value, **options):
+                attention_widths.append(query.shape[2])
+                return sdpa(query, key, value, **options)
+
+            hook = adapter.model.register_forward_pre_hook(model_input, with_kwargs=True)
+            try:
+                with monkeypatch.context() as patch:
+                    patch.setattr(torch.nn.functional, "scaled_dot_product_attention", attention_input)
+                    return matched(adapter, dataset, result, **kwargs)
+            finally:
+                hook.remove()
+
+        monkeypatch.setattr(runner, "shape_matched_native_nll", observe)
+
+    assert main(["--device", "cpu", "--dtype", "bfloat16", "--seed", str(seed), "--kv-heads", str(kv_heads),
+                 "--repeats", "1", "--warmups", "0", "--workdir", str(tmp_path)]) == 0
+
+    if seed == 40 and kv_heads == 2:
+        assert max(model_widths) <= 258 < max(attention_widths)
+    report, = (tmp_path / "results").glob("*.json")
+    qualification = json.loads(report.read_text())["parity"]["per_arm"]
+    for arm in qualification.values():
+        assert arm["nll_reference"] == "shape-matched-native"
+        assert arm["max_token_nll_drift"] <= 1e-3
+        assert arm["max_option_nll_drift"] <= 1e-3
+        assert arm["winner_agreement"] == arm["lm_decision_agreement"] == 1.0
+        assert arm["canonical_max_token_nll_drift"] is not None
+        assert arm["native_shape_max_token_nll_drift"] is not None
+
+
+def test_cpu_benchmark_rejects_empty_comparison(tmp_path, capsys):
+    import json
+
+    from benchmarks.run import main
+
+    assert main(["--arms", "reference,ordinary", "--max-context", "1",
+                 "--repeats", "1", "--warmups", "0", "--workdir", str(tmp_path)]) == 1
+    assert "no evaluated questions" in capsys.readouterr().out
+    report, = (tmp_path / "results").glob("*.json")
+    result = json.loads(report.read_text(), parse_constant=lambda value: pytest.fail(f"invalid JSON {value}"))
+    assert result["arms"]["reference"]["core"] is None
+    assert result["failures"]
+
+
+def test_shape_matched_nll_keeps_canonical_winner_check(tmp_path, monkeypatch):
+    from benchmarks.run import Runner, main
+
+    original = Runner.run_arm
+
+    def corrupt(self, name, dataset, *, audit):
+        result = original(self, name, dataset, audit=audit)
+        if name == "packed" and audit:
+            record = next(record for record in result.audit if record.kind == "mc")
+            record.winner = (record.winner + 1) % record.n_options
+        return result
+
+    monkeypatch.setattr(Runner, "run_arm", corrupt)
+    assert main(["--dtype", "bfloat16", "--arms", "reference,packed", "--repeats", "1",
+                 "--warmups", "0", "--workdir", str(tmp_path)]) == 1
+
+
+def test_cpu_bf16_multi_arm_requires_canonical_reference():
+    from benchmarks.run import parse_args
+
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["--dtype", "bfloat16", "--arms", "ordinary,packed"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("fault", ["missing", "positions"])
+def test_cpu_bf16_rejects_invalid_shape_matched_evidence(tmp_path, monkeypatch, fault):
+    import benchmarks.run as runner
+
+    original = runner.shape_matched_native_nll
+
+    def corrupt(*args, **kwargs):
+        if fault == "missing":
+            return {}
+        records = original(*args, **kwargs)
+        next(iter(records.values()))["positions"][0][0] += 1
+        return records
+
+    monkeypatch.setattr(runner, "shape_matched_native_nll", corrupt)
+    assert runner.main(["--dtype", "bfloat16", "--arms", "reference,ordinary", "--repeats", "1",
+                        "--warmups", "0", "--workdir", str(tmp_path)]) == 1

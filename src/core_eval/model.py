@@ -150,6 +150,10 @@ class ModelBackend(Protocol):
 
     def capabilities(self, model) -> Capabilities: ...
 
+    def compute_dtype(self, model) -> torch.dtype:
+        """Native trunk/projection dtype outside autocast."""
+        ...
+
     def trunk(self, model, input_ids: torch.Tensor, positions: Optional[torch.Tensor]) -> torch.Tensor:
         """One native trunk forward -> (B, T, D) hidden states; never calls the LM head."""
         ...
@@ -201,6 +205,13 @@ class ModelAdapter:
         return next(self.model.parameters()).device
 
     @property
+    def compute_dtype(self) -> torch.dtype:
+        device_type = self.device.type
+        if torch.is_autocast_enabled(device_type):
+            return torch.get_autocast_dtype(device_type)
+        return self.backend.compute_dtype(self.model)
+
+    @property
     def vocab_size(self) -> int:
         return int(self.model.config.vocab_size)
 
@@ -244,6 +255,17 @@ class ModelAdapter:
     # ------------------------------------------------------------------ #
 
     @contextlib.contextmanager
+    def eval_mode(self):
+        """Temporarily evaluate while preserving every module's training flag."""
+        states = [(module, module.training) for module in self.model.modules()]
+        try:
+            self.model.eval()
+            yield
+        finally:
+            for module, training in states:
+                module.training = training
+
+    @contextlib.contextmanager
     def attention_override(self, op: AttentionOp, *, segments: Optional[torch.Tensor] = None,
                            positions: Optional[torch.Tensor] = None, stats: Optional[ForwardStats] = None):
         """Substitute every native attention call with `op` (C5 signature).
@@ -254,14 +276,12 @@ class ModelAdapter:
         if not callable(op):
             raise TypeError("attention op must be callable with the C5 signature")
         stats = stats if stats is not None else self.stats
-        was_training = self.model.training
         handle = self.backend.install_attention(self.model, op, segments, positions, stats)
         try:
-            self.model.eval()
-            yield self
+            with self.eval_mode():
+                yield self
         finally:
             self.backend.restore_attention(self.model, handle)
-            self.model.train(was_training)
 
     # ------------------------------------------------------------------ #
     # forwards                                                            #
@@ -287,12 +307,8 @@ class ModelAdapter:
             with self.attention_override(attention_op, segments=segments, positions=positions, stats=stats):
                 hidden = self.backend.trunk(self.model, input_ids, positions)
         else:
-            was_training = self.model.training
-            try:
-                self.model.eval()
+            with self.eval_mode():
                 hidden = self.backend.trunk(self.model, input_ids, positions)
-            finally:
-                self.model.train(was_training)
         stats.trunk_calls = 1
         self.stats.merge(stats)
         return TrunkOutput(hidden=hidden, stats=stats)
@@ -380,7 +396,10 @@ class HFBackend:
     """Backend for HF causal LMs (verified against transformers 5.27).
 
     Supported metadata (anything else is rejected in validate()):
-    - attention implementation "sdpa" or "eager" only;
+    - native attention implementation "sdpa" or "eager" only; substituted
+      eager requires registry dispatch (verified with Transformers 5.6.2).
+      Older Llama eager implementations that bypass the registry are rejected
+      by the per-layer interception guard; native eager forwards remain usable;
     - rope positional encoding with rope_type "default" only (checked in both
       config.rope_parameters["rope_type"] and the legacy config.rope_type);
       dynamic/length-dependent and absolute-position modes are rejected;
@@ -462,6 +481,9 @@ class HFBackend:
 
     # -- trunk / head / loss ------------------------------------------- #
 
+    def compute_dtype(self, model) -> torch.dtype:
+        return model.lm_head.weight.dtype
+
     def trunk(self, model, input_ids: torch.Tensor, positions: Optional[torch.Tensor]) -> torch.Tensor:
         kwargs = dict(input_ids=input_ids, attention_mask=None, use_cache=False)
         if positions is not None:
@@ -510,11 +532,19 @@ class HFBackend:
 
     def install_attention(self, model, op: AttentionOp, segments, positions, stats: ForwardStats):
         from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS  # lazy: bench-only dep
+        try:
+            from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
+        except ImportError:
+            ALL_MASK_ATTENTION_FUNCTIONS = None  # older HF keeps its native mask allocation
 
         reg = ALL_ATTENTION_FUNCTIONS
         key = self._impl(model)
-        had_local = key in reg._local_mapping
-        old_local = reg._local_mapping.get(key)
+        registries = [reg]
+        if ALL_MASK_ATTENTION_FUNCTIONS is not None:
+            registries.append(ALL_MASK_ATTENTION_FUNCTIONS)
+        saved = [(r, key in r._local_mapping, r._local_mapping.get(key)) for r in registries]
+        expected = [layer.self_attn for layer in model.model.layers]
+        intercepted = []
         # C5 metadata is compact integer branch/position data; the op receives
         # it on CPU.  Hoist the host copy OUT of the per-layer wrapper: one
         # install == one batch, so the metadata is copied to host exactly once
@@ -545,18 +575,30 @@ class HFBackend:
             window = normalize_window(window_raw)              # C5 left-only; right != 0 rejected in validate()
             softcap = kwargs.get("softcap", None)
             out = op(qf, kf, vf, segments=seg, positions=pos, scale=scale, softcap=softcap, window=window)
+            intercepted.append(module)
             stats.attention_calls.append({
                 "native_shape": tuple(q.shape), "T": B * T, "Hq": Hq, "Hkv": Hkv,
                 "scale": scale, "window": window_raw, "window_c5": window, "softcap": softcap,
             })
             return out.reshape(B, T, Hq, D), None  # registry returns (B,T,H,D)
 
+        def verify_interception(module, args, output):
+            complete = intercepted == expected
+            intercepted.clear()
+            if output is not None and not complete:
+                raise UnsupportedModelError("HF attention override did not intercept every layer exactly once")
+
+        hook = model.model.register_forward_hook(verify_interception, always_call=True)
         reg[key] = wrapper  # instance-local mapping only; global registry untouched
-        return (reg, key, had_local, old_local)
+        if ALL_MASK_ATTENTION_FUNCTIONS is not None:
+            ALL_MASK_ATTENTION_FUNCTIONS[key] = lambda **kwargs: None
+        return (saved, key, hook)
 
     def restore_attention(self, model, handle) -> None:
-        reg, key, had_local, old_local = handle
-        if had_local:
-            reg._local_mapping[key] = old_local
-        else:
-            reg._local_mapping.pop(key, None)
+        saved, key, hook = handle
+        hook.remove()
+        for reg, had_local, old_local in saved:
+            if had_local:
+                reg._local_mapping[key] = old_local
+            else:
+                reg._local_mapping.pop(key, None)

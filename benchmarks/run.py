@@ -21,10 +21,10 @@ What it does (tiny, deterministic, CPU-smoke by default):
    with matched repetitions; READER arms python vs rust: the backend is
    auto-detected and the ACTUAL backend is recorded — no silent fallback claim
    (``--reader rust`` is strict and fails loudly if not importable).
-4. EVALUATOR arms through the single E1/E2 ``evaluate()`` on identical
-   inputs (same artifact/fingerprint, cap, model, precision, crop policy):
-   ``reference`` = stock one-question-per-batch reference (world_size sharding
-   + ``combine_results``); ``ordinary`` = cross-question batching at
+4. Arms use identical prepared inputs, cap, model, precision and crop policy.
+   ``reference`` uses independent native full-head forwards and CE, with
+   per-question ordinary microbatches; optimized arms use E1/E2 ``evaluate()``.
+   ``ordinary`` = cross-question batching at
    ``--max-rows`` with native attention; ``torch-oracle`` = same ordinary
    batching with the L1 torch attention backend (``attention_backend="torch"``);
    ``packed`` = E2 ``strategy="packed"`` with the Torch oracle
@@ -32,10 +32,9 @@ What it does (tiny, deterministic, CPU-smoke by default):
    for packed, since native attention over a contiguous packed buffer would
    leak across sibling branches) — reported against ``ordinary`` for UNIQUE
    vs ORDINARY token counts, forwards, NLL drift, winner/LM agreement and
-   per-task CORE; ``rank`` = ``scoring="rank"`` — NOT enabled by the C7
-   evaluator yet (only ``exact`` is wired in E1/E2; the S1 rank proxy exists at
-   ``scoring.score_questions(mode="rank")`` level), so it is recorded as
-   unsupported/prepared, never faked.
+   per-task CORE; ``rank`` uses packed Torch attention and candidate-only
+   scoring for eligible shared-state single-token choices, with exact fallback.
+   Proxy parity compares winners and additive-invariant margins.
 5. PREPARED (never executed here) GPU-only comparator arms — FA3/FA4 gathered
    varlen, stock paged shared-prefix FA3, the original PR #63 paged prototype,
    prefix-prefill + parallel teacher-forced suffix, direct FA4 mask-only /
@@ -139,7 +138,7 @@ workdir, nothing is checked in):
 
 Exit code is 0 only if every audit check passed (missing/duplicate question
 IDs, token/span/position/score-map mismatch, parity drift beyond tolerance
-all fail).  Unsupported arms (e.g. ``rank``, or any arm on an unavailable
+all fail).  Unsupported arms (any arm on an unavailable
 ``--device cuda``) are recorded ``unsupported: <original error>``, never
 counted as runs and never timed; kernel-backed arms without a built
 ``CORE_EVAL_LOCAL_KERNELS`` artifact are recorded ``prepared-not-run`` with
@@ -206,7 +205,9 @@ import os
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
+from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
@@ -219,7 +220,13 @@ import torch  # noqa: E402
 
 from core_eval import data as D  # noqa: E402
 from core_eval.data import CONFIG_CAPS, LoadStats  # noqa: E402
-from core_eval.evaluator import combine_results, evaluate  # noqa: E402
+from core_eval.attention import UnsupportedBackendError as AttentionUnavailable  # noqa: E402
+from core_eval.evaluator import evaluate  # noqa: E402
+from benchmarks.reference import native_reference, shape_matched_native_nll  # noqa: E402
+from core_eval.scoring import (  # noqa: E402
+    ScoringAudit, ScoringResult, compare_results,
+    UnsupportedBackendError as ScoringUnavailable,
+)
 from core_eval.layout import (  # noqa: E402
     MAX_LOGICAL_CONTEXT,
     MAX_ROWS_PER_FORWARD,
@@ -227,7 +234,7 @@ from core_eval.layout import (  # noqa: E402
     plan_ordinary,
     plan_packed,
 )
-from core_eval.model import ModelAdapter  # noqa: E402
+from core_eval.model import ModelAdapter, UnsupportedModelError  # noqa: E402
 
 # --------------------------------------------------------------------------- #
 # Laptop limits (AGENTS.md) — enforced, never silently relaxed                  #
@@ -238,7 +245,7 @@ MAX_DMODEL_OVER_DEPTH = 32
 MAX_HEADS = 2
 
 # Parity tolerances (reported; breaching them fails the audit).
-NLL_DRIFT_FAIL = 1e-3      # max |option NLL drift| between arms (exact modes)
+NLL_DRIFT_FAIL = 1e-3      # max token NLL, option NLL, or proxy margin drift
 CORE_DRIFT_FAIL = 1e-6     # max |CORE drift| between arms
 WINNER_AGREEMENT_FAIL = 1.0  # winner/LM agreement must be exactly 1.0
 
@@ -252,6 +259,9 @@ class TinyTokenizer:
     """Char-level deterministic tokenizer with the stock nanochat protocol:
     ``tokenizer(texts, prepend=bos_id)`` prepends BOS, ``get_bos_token_id()``.
     """
+
+    def core_eval_tokenizer_identity(self):
+        return {"algorithm": "tiny-char-ord-plus-four-v1", "vocab_size": self._vocab}
 
     def __init__(self, name="b0-tiny-char", revision="rev1", vocab=128):
         self.name_or_path = name
@@ -459,21 +469,16 @@ def local_kernel_artifact():
 # Arms                                                                          #
 # --------------------------------------------------------------------------- #
 
-# name -> params.  ``reference`` is the stock one-question-per-batch reference
-# realized through the public E1/E2 evaluator by sharding with world_size =
-# n_questions (each rank evaluates exactly one question per batch) and
-# combining with combine_results — no second evaluator.  ``packed`` is the E2
-# shared-prefix packed strategy with the Torch oracle — the ONLY backend the
-# C7 contract allows for packed (native attention over the contiguous packed
-# buffer would leak across sibling branches; evaluate() rejects it).
+# Reference runs the loaded HF Llama directly with its full vocabulary head.
+# Other arms share the public evaluator. Packed native attention is unsupported
+# because a contiguous packed buffer would leak across sibling branches.
 ARM_SPECS = {
     "reference": {"kind": "reference", "strategy": "ordinary", "attention_backend": "native", "scoring": "exact", "scoring_backend": "torch"},
     "ordinary": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "native", "scoring": "exact", "scoring_backend": "torch"},
     "torch-oracle": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "torch", "scoring": "exact", "scoring_backend": "torch"},
     "packed": {"kind": "packed", "strategy": "packed", "attention_backend": "torch", "scoring": "exact", "scoring_backend": "torch"},
-    "rank": {"kind": "ordinary", "strategy": "ordinary", "attention_backend": "native", "scoring": "rank",
-             "scoring_backend": "torch",
-             "expect_unsupported": True},  # C7 evaluate() enables scoring="exact" only (E1/E2)
+    "rank": {"kind": "packed", "strategy": "packed", "attention_backend": "torch", "scoring": "rank",
+             "scoring_backend": "torch"},
     # -- B1 follow-up: GPU-capable arms wired through the SAME evaluate() ----- #
     # attention_backend="metal" (I1, merged): the reviewed K4a native Metal op,
     # MPS only.  Runs via the K4a dev binding (CORE_EVAL_METAL_DEV_JIT=1 /
@@ -496,7 +501,7 @@ ARM_SPECS = {
                         "prepared_command": (
                             "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python "
                             "benchmarks/run.py --device cuda --workdir .tmp/codex/b1gpu/run-h100 "
-                            "--arms ordinary,packed,packed-fa4-mask --repeats 5   # authorized H100 only; "
+                            "--dtype bfloat16 --arms ordinary,packed,packed-fa4-mask --repeats 5   # authorized H100 only; "
                             "isolated parity first: <cuda venv>/bin/python -m pytest "
                             "kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k gpu")},
     "packed-fa4-sparse": {"kind": "packed", "strategy": "packed", "attention_backend": "fa4-sparse",
@@ -505,7 +510,7 @@ ARM_SPECS = {
                           "prepared_command": (
                               "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python "
                               "benchmarks/run.py --device cuda --workdir .tmp/codex/b1gpu/run-h100 "
-                              "--arms ordinary,packed,packed-fa4-sparse --repeats 5   # authorized H100 only; "
+                              "--dtype bfloat16 --arms ordinary,packed,packed-fa4-sparse --repeats 5   # authorized H100 only; "
                               "isolated parity first: <cuda venv>/bin/python -m pytest "
                               "kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k 'gpu and sparse'")},
     # scoring_backend="cuda" (I2, merged): the reviewed S2a/S2b output-scoring
@@ -561,13 +566,13 @@ PREPARED_ARMS = [
     {"name": "direct-fa4-mask",
      "hypothesis": "Direct FA4 mask-only over original contiguous Q/K/V + branch metadata (may still execute masked tiles).",
      "requires": "CUDA SM90 + K1 merged source + K5 local build + built artifact loadable via CORE_EVAL_LOCAL_KERNELS + I1-FA4 wiring of the 'fa4-mask' name in evaluate()",
-     "command": "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --arms ordinary,packed,packed-fa4-mask  # NOW a runner arm (packed-fa4-mask); attempted only with a built artifact; isolated parity first: -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k gpu",
+     "command": "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --dtype bfloat16 --arms ordinary,packed,packed-fa4-mask  # NOW a runner arm (packed-fa4-mask); attempted only with a built artifact; isolated parity first: -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k gpu",
      "status": "prepared-not-run — wired as runner arm 'packed-fa4-mask' (attempted only when CORE_EVAL_LOCAL_KERNELS loads a built artifact via the official kernels loader; on this base evaluate() accepts attention_backend {torch,native,metal} only, so the name is recorded unsupported with the original error until I1-FA4 wiring — never faked)",
      "blocker": "no CUDA device on this Mac; no built fa4 artifact (K5 build pending); no H100 authorization", "timings": None},
     {"name": "direct-fa4-sparse",
      "hypothesis": "Direct FA4 block-sparse: same unique tensors, wholly masked tiles skipped (K2b); executed tile counts vs theoretical allowed pairs reported.",
      "requires": "CUDA SM90 + K2b merged source + K5 build + built artifact loadable via CORE_EVAL_LOCAL_KERNELS + I1-FA4 wiring of the 'fa4-sparse' name in evaluate()",
-     "command": "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --arms packed,packed-fa4-sparse  # NOW a runner arm (packed-fa4-sparse); isolated parity first: -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k 'gpu and sparse'",
+     "command": "CORE_EVAL_LOCAL_KERNELS=<built fa4 noarch artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --dtype bfloat16 --arms packed,packed-fa4-sparse  # NOW a runner arm (packed-fa4-sparse); isolated parity first: -m pytest kernels/shared_prefix_attn/tests/test_fa4_attn.py -q -k 'gpu and sparse'",
      "status": "prepared-not-run — wired as runner arm 'packed-fa4-sparse' (same artifact gate; recorded unsupported with the original error until I1-FA4 wiring — never faked)",
      "blocker": "no CUDA device on this Mac; GPU parity pending; no built artifact; no H100 authorization", "timings": None},
     {"name": "direct-fa3",
@@ -583,9 +588,9 @@ PREPARED_ARMS = [
      "blocker": "none on MPS with the dev binding/AOT artifact; not a CUDA arm — MPS results are never compared to H100", "timings": None},
     {"name": "output-kernel-candidate",
      "hypothesis": "Candidate-only output projection (S2a): candidate weight rows only, no full-vocab LSE — rank-only proxy; winner agreement + additive-invariant margins, never absolute NLL drift.",
-     "requires": "CUDA + S2a/S2b merged source + K5 build + built artifact via CORE_EVAL_LOCAL_KERNELS; candidate-only RANK mode additionally needs scoring='rank' wired in evaluate() (still contract-rejected)",
+     "requires": "CUDA + S2a/S2b + K5 built artifact via CORE_EVAL_LOCAL_KERNELS; candidate-only evaluator scoring is opt-in and requires eligible shared-state choices",
      "command": "CORE_EVAL_LOCAL_KERNELS=<built kernels/output_scoring artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --arms reference,ordinary,scoring-cuda  # runner arm 'scoring-cuda' (scoring_backend='cuda', I2 merged) runs the exact S2a/S2b path; isolated parity: -m pytest kernels/output_scoring/tests/test_output_scoring.py -q",
-     "status": "prepared-not-run — wired as runner arm 'scoring-cuda' (scoring_backend='cuda', CUDA only, CORE_EVAL_LOCAL_KERNELS artifact gate); candidate-only rank mode remains the contract-rejected 'rank' arm",
+     "status": "prepared-not-run — 'scoring-cuda' uses exact scoring; 'rank' exercises candidate-only evaluator scoring with the Torch backend",
      "blocker": "no CUDA device on this Mac; no built output_scoring artifact; no H100 authorization", "timings": None},
     {"name": "output-kernel-exact",
      "hypothesis": "Exact streamed/selected full-vocab LSE per unique predictor state (S2b), one trunk pass, LM argmax without repeat trunk.",
@@ -593,11 +598,6 @@ PREPARED_ARMS = [
      "command": "CORE_EVAL_LOCAL_KERNELS=<built kernels/output_scoring artifact> <cuda venv>/bin/python benchmarks/run.py --device cuda --arms reference,ordinary,packed,scoring-cuda --repeats 5  # runner arm 'scoring-cuda'; isolated exact parity: -m pytest kernels/output_scoring/tests/test_output_scoring.py -q -k exact",
      "status": "prepared-not-run — wired as runner arm 'scoring-cuda' (scoring_backend='cuda' exact path, I2 merged; artifact gate as above)",
      "blocker": "no CUDA device on this Mac; no built artifact; no H100 authorization", "timings": None},
-    {"name": "scoring-rank-evaluator",
-     "hypothesis": "Rank-only shared-state proxy through the PUBLIC evaluator: S1 score_questions(mode='rank') exists and is tested, but C7 evaluate() enables scoring='exact' only in E1/E2 — wiring is an I2 follow-up.",
-     "requires": "I2 wiring of scoring='rank' for shared-state single-token options",
-     "command": "<venv>/bin/python benchmarks/run.py --device cpu --arms ordinary,rank  # arm stays 'unsupported' until I2 wires rank mode; never faked",
-     "status": "prepared-not-run", "blocker": "C7 evaluate() rejects scoring='rank' in E1/E2 by contract", "timings": None},
 ]
 
 
@@ -613,26 +613,55 @@ class Runner:
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.device = torch.device(args.device)
         self.device_ok, self.device_error = device_availability(self.device)
-        self.local_artifact, self.local_artifact_reason = local_kernel_artifact()
+        self.local_artifact, self.local_artifact_reason = (
+            local_kernel_artifact() if self.device_ok else (None, self.device_error)
+        )
         self.config = args.config
         self.cap = CONFIG_CAPS[self.config]
         self.cap_arg = -1 if self.cap is None else int(self.cap)
         self.tok = TinyTokenizer(vocab=args.vocab)
         self.failures: list[str] = []
         self.arm_attention: dict[str, dict] = {}  # per-arm actual attention-op instrumentation
+        self.audit_results = {}
+        self.timing = {}
+        self.timed_counts = {}
+        self.setup_seconds = {}
+        self.load_report = None
 
     # -- setup (never timed as part of an arm) ------------------------------ #
 
     def setup(self):
         a = self.args
         t0 = time.perf_counter()
-        self.artifact = build_tiny_artifact(self.workdir, self.config)
+        self.artifact = (Path(a.artifact).resolve() if a.artifact else
+                         build_tiny_artifact(self.workdir, self.config))
         t1 = time.perf_counter()
-        self.model = make_tiny_model(
-            a.seed, a.vocab, a.d_model, a.layers, a.heads, a.kv_heads, a.head_dim, a.max_context
-        )
-        if self.device_ok and self.device.type != "cpu":
-            self.model.to(self.device)  # on an unavailable cuda device the model stays on CPU: every arm is recorded unsupported, never faked
+        dtype = getattr(torch, a.dtype)
+        if a.checkpoint:
+            from transformers import AutoConfig, AutoTokenizer, AutoModelForCausalLM
+
+            config = AutoConfig.from_pretrained(a.checkpoint, local_files_only=True)
+            if getattr(config, "model_type", None) != "llama":
+                raise ValueError("local checkpoint must use the supported native Llama architecture")
+            layers = int(config.num_hidden_layers)
+            width = int(config.hidden_size)
+            heads = int(config.num_attention_heads)
+            if self.device.type in ("cpu", "mps") and (
+                not 1 <= layers <= MAX_LAYERS or width / layers > MAX_DMODEL_OVER_DEPTH
+                or not 1 <= heads <= MAX_HEADS
+            ):
+                raise ValueError("local checkpoint exceeds laptop layer/width/head limits")
+            self.tok = AutoTokenizer.from_pretrained(a.checkpoint, local_files_only=True)
+            self.model = AutoModelForCausalLM.from_pretrained(
+                a.checkpoint, config=config, local_files_only=True, torch_dtype=dtype,
+                attn_implementation="sdpa",
+            )
+        else:
+            self.model = make_tiny_model(
+                a.seed, a.vocab, a.d_model, a.layers, a.heads, a.kv_heads, a.head_dim, a.max_context
+            ).to(dtype=dtype)
+        if self.device.type != "cpu":
+            self.model.to(self.device)
         t2 = time.perf_counter()
         # one C4 adapter around the already-in-memory model; evaluate() accepts
         # it directly, and adapter.stats gives actual per-call attention
@@ -641,9 +670,10 @@ class Runner:
         t3 = time.perf_counter()
         self.setup_seconds = {"artifact_build": t1 - t0, "model_build": t2 - t1,
                               "adapter_wrap": t3 - t2}
-        print(f"[setup] model: layers={a.layers} d_model={a.d_model} heads={a.heads} "
-              f"kv_heads={a.kv_heads} head_dim={a.head_dim} vocab={a.vocab} "
-              f"max_pos={a.max_context} device={self.device} "
+        config = self.model.config
+        print(f"[setup] model: layers={config.num_hidden_layers} d_model={config.hidden_size} heads={config.num_attention_heads} "
+              f"kv_heads={config.num_key_value_heads} head_dim={config.head_dim} vocab={config.vocab_size} "
+              f"max_pos={a.max_context} device={self.device} dtype={a.dtype} "
               f"attn_impl={self.adapter.capabilities.attn_impl} "
               f"gqa={self.adapter.capabilities.gqa} "
               f"max_context_cap={self.adapter.capabilities.max_context}", flush=True)
@@ -667,7 +697,10 @@ class Runner:
 
     def timed_loads(self):
         a = self.args
-        cache_root = self.workdir / "cache"
+        cache_parent = self.workdir / "cache"
+        cache_parent.mkdir(parents=True, exist_ok=True)
+        cache_run = tempfile.TemporaryDirectory(prefix="run-", dir=cache_parent)
+        cache_root = Path(cache_run.name)
         cold, warm, cold_stats, warm_stats = [], [], [], []
         ds = None
         for rep in range(a.repeats):
@@ -678,6 +711,7 @@ class Runner:
             ds = D.load_prepared(
                 self.artifact, self.config, tokenizer=self.tok, cache_dir=cdir,
                 backend=self.backend, strict=self.strict_reader, stats=s,
+                max_context=min(a.max_context, int(self.adapter.capabilities.max_context)),
             )
             sync_device(self.device)
             t1 = time.perf_counter()
@@ -689,11 +723,13 @@ class Runner:
             ds = D.load_prepared(
                 self.artifact, self.config, tokenizer=self.tok, cache_dir=cdir,
                 backend=self.backend, strict=self.strict_reader, stats=s2,
+                max_context=min(a.max_context, int(self.adapter.capabilities.max_context)),
             )
             sync_device(self.device)
             t1 = time.perf_counter()
             warm.append(t1 - t0)
             warm_stats.append(asdict(s2))
+        cache_run.cleanup()
         # definitions: cold = first load into an EMPTY cache dir (parquet parse +
         # tokenize + atomic cache write + read); warm = load with populated cache
         # (fingerprint hit BEFORE any parsing/tokenization).
@@ -743,18 +779,12 @@ class Runner:
         # actual substituted-attention call instrumentation (host-side only)
         attn_before = len(self.adapter.stats.attention_calls)
         if spec["kind"] == "reference":
-            qids, seen = [], set()
-            for q in ds.question_ids:
-                if q not in seen:
-                    seen.add(q)
-                    qids.append(q)
-            W = len(qids)
-            results = [
-                evaluate(**{**common, "rank_id": r, "world_size": W}) for r in range(W)
-            ]
-            res = combine_results(results, strict=True)
+            res = native_reference(self.adapter, ds, max_rows=a.max_rows,
+                                   max_context=ctx, audit=audit)
         else:
             res = evaluate(**common)
+        if not audit:
+            return res
         calls = self.adapter.stats.attention_calls[attn_before:]
         if spec["attention_backend"] == "torch":
             tile_note = ("torch oracle: dense (T,T) mask per call — that is the executed-tile "
@@ -776,17 +806,10 @@ class Runner:
     def audit_pass(self, ds):
         a = self.args
         ctx = min(a.max_context, int(self.adapter.capabilities.max_context))
-        bos = int(self.tok.get_bos_token_id())
+        pad_token_id = D.get_pad_token_id(self.tok)
         results, statuses = {}, {}
         for name in a.arms:
             spec = ARM_SPECS[name]
-            if not self.device_ok:
-                # e.g. --device cuda on a GPU-less host: original torch error
-                # surfaced, arm recorded unsupported, never faked
-                statuses[name] = (f"unsupported: device {self.device.type} unavailable on this "
-                                  f"host: {self.device_error}")
-                print(f"[audit] arm {name}: {statuses[name]}", flush=True)
-                continue
             if spec.get("requires_local_kernels") and self.local_artifact is None:
                 # fa4 / cuda-scoring arms: only with a BUILT artifact loadable
                 # via the official kernels loader (I1-style); else prepared
@@ -799,10 +822,16 @@ class Runner:
                 res = self.run_arm(name, ds, audit=True)
                 results[name] = res
                 statuses[name] = "ok"
-            except Exception as e:  # E1 rejects scoring="rank"; I1/I2 reject unavailable backends with the original error chained
+            except (AttentionUnavailable, ScoringUnavailable, UnsupportedModelError) as e:
                 statuses[name] = f"unsupported: {type(e).__name__}: {e}"
                 print(f"[audit] arm {name}: {statuses[name]}", flush=True)
-        self.parity = validate_audit(results, statuses, ds, a, ctx, bos)
+        shape_matches = {}
+        if self.device.type == "cpu" and a.dtype == "bfloat16" and "reference" in results:
+            for name, result in results.items():
+                if name != "reference":
+                    shape_matches[name] = shape_matched_native_nll(
+                        self.adapter, ds, result, max_rows=a.max_rows, max_context=ctx, pad_token_id=pad_token_id)
+        self.parity = validate_audit(results, statuses, ds, a, ctx, pad_token_id, shape_matches=shape_matches)
         for f in self.parity["failures"]:
             self.failures.append(f)
         self.audit_results = results
@@ -820,18 +849,35 @@ class Runner:
                 self.run_arm(name, ds, audit=False)
         samples = {name: [] for name in ok_arms}
         counts = {}
+        timed_runs = {name: [] for name in ok_arms}
         # repetition-outer / arm-inner interleaving: no cold-first-vs-warm-second bias
         for rep in range(a.repeats):
             for name in ok_arms:
                 sync_device(self.device)
+                attn_before = len(self.adapter.stats.attention_calls)
                 t0 = time.perf_counter()
                 res = self.run_arm(name, ds, audit=False)
                 sync_device(self.device)
                 t1 = time.perf_counter()
                 samples[name].append(t1 - t0)
                 counts[name] = asdict(res.counts)
+                calls = self.adapter.stats.attention_calls[attn_before:]
+                evidence = {}
+                for key, detail in (("attention", res.attention_backend_detail),
+                                    ("scoring", res.scoring_backend_detail)):
+                    detail = detail or {}
+                    probe_calls = int(detail.get("warmup_kernel_calls", 0))
+                    evidence[key] = {"backend": detail.get("backend"),
+                                     "kernel_calls": int(detail.get("kernel_calls", 0)) - probe_calls,
+                                     "probe_kernel_calls": probe_calls}
+                timed_runs[name].append({
+                    "counts": counts[name], "backend_calls": evidence,
+                    "attention": {"op_calls": len(calls),
+                                  "query_tokens_executed": sum(int(c["T"]) for c in calls)},
+                })
         self.timing = {name: _timing_dict(samples[name]) for name in ok_arms}
         self.timed_counts = counts
+        self.timed_runs = timed_runs
         for name in ok_arms:
             t = self.timing[name]
             print(f"[time] {name}: median {t['median']:.4f}s min {t['min']:.4f}s "
@@ -867,35 +913,36 @@ class Runner:
             if name in self.timing:
                 entry["timing_seconds"] = self.timing[name]
                 entry["timed_counts"] = self.timed_counts[name]
+                entry["timed_runs"] = self.timed_runs[name]
             arms[name] = entry
         # packed-vs-ordinary accounting on identical inputs (same logical tokens)
         packing = {}
         ord_arms = [n for n in self.args.arms
-                    if n in self.audit_results and ARM_SPECS[n]["kind"] == "ordinary"]
+                    if n in self.timed_counts and ARM_SPECS[n]["kind"] == "ordinary"]
         pack_arms = [n for n in self.args.arms
-                     if n in self.audit_results and ARM_SPECS[n]["kind"] == "packed"]
+                     if n in self.timed_counts and ARM_SPECS[n]["kind"] == "packed"]
         for pn in pack_arms:
-            pc = self.audit_results[pn].counts
+            pc = self.timed_counts[pn]
             for on in ord_arms:
-                oc = self.audit_results[on].counts
+                oc = self.timed_counts[on]
                 packing[f"{pn}_vs_{on}"] = {
-                    "unique_tokens_packed": pc.unique_tokens,
-                    "unique_tokens_ordinary": oc.unique_tokens,
-                    "logical_tokens_packed": pc.logical_tokens,
-                    "logical_tokens_ordinary": oc.logical_tokens,
-                    "logical_tokens_equal_same_inputs": pc.logical_tokens == oc.logical_tokens,
-                    "token_saving_ratio": (1.0 - pc.unique_tokens / oc.unique_tokens)
-                                          if oc.unique_tokens else None,
-                    "forwards_packed": pc.forwards, "forwards_ordinary": oc.forwards,
-                    "attention_op_calls_packed": pc.attention_calls,
-                    "attention_op_calls_ordinary": oc.attention_calls,
-                    "head_calls_packed": pc.head_calls, "head_calls_ordinary": oc.head_calls,
-                    "projected_states_packed": pc.projected_states,
-                    "projected_states_ordinary": oc.projected_states,
-                    "max_width_packed": pc.max_width, "max_width_ordinary": oc.max_width,
-                    "cropped_rows_packed": pc.cropped_rows, "cropped_rows_ordinary": oc.cropped_rows,
-                    "questions_skipped_packed": pc.questions_skipped,
-                    "questions_skipped_ordinary": oc.questions_skipped,
+                    "unique_tokens_packed": pc["unique_tokens"],
+                    "unique_tokens_ordinary": oc["unique_tokens"],
+                    "logical_tokens_packed": pc["logical_tokens"],
+                    "logical_tokens_ordinary": oc["logical_tokens"],
+                    "logical_tokens_equal_same_inputs": pc["logical_tokens"] == oc["logical_tokens"],
+                    "token_saving_ratio": (1.0 - pc["unique_tokens"] / oc["unique_tokens"])
+                                          if oc["unique_tokens"] else None,
+                    "forwards_packed": pc["forwards"], "forwards_ordinary": oc["forwards"],
+                    "attention_op_calls_packed": pc["attention_calls"],
+                    "attention_op_calls_ordinary": oc["attention_calls"],
+                    "head_calls_packed": pc["head_calls"], "head_calls_ordinary": oc["head_calls"],
+                    "projected_states_packed": pc["projected_states"],
+                    "projected_states_ordinary": oc["projected_states"],
+                    "max_width_packed": pc["max_width"], "max_width_ordinary": oc["max_width"],
+                    "cropped_rows_packed": pc["cropped_rows"], "cropped_rows_ordinary": oc["cropped_rows"],
+                    "questions_skipped_packed": pc["questions_skipped"],
+                    "questions_skipped_ordinary": oc["questions_skipped"],
                 }
         git = {}
         try:
@@ -935,17 +982,22 @@ class Runner:
                 "device_sync": "sync_device() at every measurement boundary (cuda/mps synchronize)",
                 "setup_vs_warm": "artifact build, model build, adapter wrap, warm cache load and "
                                  "--warmups untimed passes all precede timed runs",
+                "timed_scope": "end-to-end arm latency, including per-evaluation backend loading and "
+                               "hardware probes; probe calls are counted separately from workload calls",
                 "interleaving": "repetition-outer / arm-inner matched repeats (no cold-first bias)",
                 "report": "median AND individuals per arm and per cold/warm load",
                 "actual_counts": "forwards, head_calls, attention op calls + query tokens, rows, "
-                                 "unique vs logical tokens, max width, crops/skips (res.counts + "
-                                 "adapter.stats); oracle tiles are dense (T,T) per call — sparse "
+                                 "unique vs logical tokens, max width, crops/skips (res.counts, "
+                                 "native head hooks and adapter.stats); oracle tiles are dense (T,T) per call — sparse "
                                  "kernel tile counts only from the prepared FA4/FA3 arms",
-                "no_per_token_sync_timed": "audit=False in all timed runs; only final aggregates sync",
+                "no_per_token_sync_timed": "audit=False in timed runs; native reference reduces "
+                                            "per-option scalars on the host without token transfers",
                 "results_location": "git-ignored .tmp workdir only; nothing checked in",
             },
             "setup_seconds": self.setup_seconds,
-            "artifact": {
+            "model": ({"checkpoint": self.args.checkpoint, "dtype": str(next(self.model.parameters()).dtype)}
+                      if ds is not None else None),
+            "artifact": None if ds is None else {
                 "path": str(self.artifact), "config": self.config,
                 "n_rows": ds.n_rows, "n_questions": len(set(ds.question_ids)),
                 "task_table": ds.task_table,
@@ -960,35 +1012,41 @@ class Runner:
 
     def run(self):
         a = self.args
-        self.setup()
-        ds = self.timed_loads()
-        self.audit_pass(ds)
-        if not self.device_ok:
-            # e.g. --device cuda without a GPU: clean failure (exit 1, no
-            # traceback); every arm was recorded unsupported with the original
-            # torch error; no timings fabricated
-            self.failures.append(
-                f"device {self.device.type} unavailable on this host: {self.device_error} "
-                f"— every arm recorded unsupported, nothing faked")
-        self.timing_pass(ds)
+        if self.device_ok:
+            self.setup()
+            ds = self.timed_loads()
+            self.audit_pass(ds)
+            self.timing_pass(ds)
+        else:
+            reason = f"device {self.device.type} unavailable on this host: {self.device_error}"
+            self.failures.append(reason)
+            self.arm_status = dict.fromkeys(a.arms, f"unsupported: {reason}")
+            self.parity = {"reference_arm": None, "checks": {}, "per_arm": {}, "failures": [reason]}
+            ds = None
         rep = self.report(ds)
         outdir = self.workdir / "results"
         outdir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         out = outdir / f"b1-{self.config}-{self.device.type}-{stamp}.json"
-        out.write_text(json.dumps(rep, indent=2, default=_jsonable) + "\n")
+        out.write_text(json.dumps(_jsonable(rep), indent=2, allow_nan=False) + "\n")
         print(f"[done] report written to {out} (git-ignored under .tmp/)", flush=True)
         print("[summary] arm statuses: " + json.dumps(self.arm_status), flush=True)
-        print("[summary] parity: " + json.dumps({k: v for k, v in self.parity.items() if k != "failures"}),
+        print("[summary] parity: " + json.dumps(
+            _jsonable({k: v for k, v in self.parity.items() if k != "failures"}), allow_nan=False),
               flush=True)
         if self.failures:
             print("[FAIL] audit failures:", flush=True)
             for f in self.failures:
                 print("  - " + f, flush=True)
             return 1
-        print("[PASS] all audit checks passed (IDs complete+unique, token IDs/spans/positions/"
-              "score-maps validated for ordinary AND packed layouts, cross-arm parity within "
-              "tolerance incl. per-task CORE)", flush=True)
+        if len(a.arms) == 1:
+            rank_check = self.parity["checks"].get("rank_execution", {}).get(a.arms[0])
+            if rank_check is not None and not rank_check["proxy_questions"]:
+                print("[SMOKE PASS] evaluator used exact fallback; no eligible proxy comparison", flush=True)
+            else:
+                print("[SMOKE PASS] requested arm completed its audit checks", flush=True)
+        else:
+            print("[PASS] requested arms completed audit and cross-arm parity checks", flush=True)
         return 0
 
 
@@ -1008,10 +1066,10 @@ def _timing_dict(samples):
 
 
 def _jsonable(o):
+    if isinstance(o, float) and not math.isfinite(o):
+        return None
     if isinstance(o, (int, float, str, bool)) or o is None:
         return o
-    if isinstance(o, float) and math.isnan(o):
-        return "nan"
     if isinstance(o, dict):
         return {str(k): _jsonable(v) for k, v in o.items()}
     if isinstance(o, (list, tuple)):
@@ -1019,9 +1077,10 @@ def _jsonable(o):
     return str(o)
 
 
-def validate_audit(results, statuses, ds, args, ctx, bos):
+def validate_audit(results, statuses, ds, args, ctx, pad_token_id, *, shape_matches=None):
     """Validate actual token IDs, logical positions, score spans, ID
     completeness/uniqueness, and cross-arm parity vs the reference arm."""
+    shape_matches = shape_matches or {}
     failures: list[str] = []
     checks = {}
     rows = ds.rows()
@@ -1035,16 +1094,27 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         rows_by_q.setdefault(r.question_id, []).append(r)
 
     audits = {}
+    malformed_arms = set()
     for name, res in results.items():
         recs = res.audit or []
         audits[name] = {a.question_id: a for a in recs}
         # -- ID audit: missing/duplicate question IDs FAIL ------------------- #
         ids = [a.question_id for a in recs]
-        dup = sorted({q for q in ids if ids.count(q) > 1})
+        dup = sorted(q for q, count in Counter(ids).items() if count > 1)
         if dup:
             failures.append(f"arm {name}: duplicate question IDs in audit: {dup[:5]}")
         evaluated = set(ids)
         skipped = {s["question_id"] for s in res.skipped}
+        if not evaluated:
+            failures.append(f"arm {name}: no evaluated questions")
+        elif not math.isfinite(res.core) or any(
+            not math.isfinite(task.c_t) for task in res.per_task.values() if task.n_evaluated
+        ):
+            failures.append(f"arm {name}: nonfinite aggregate CORE")
+        unexpected = sorted((evaluated | skipped) - set(qids))
+        overlap = sorted(evaluated & skipped)
+        if unexpected or overlap:
+            failures.append(f"arm {name}: unexpected IDs {unexpected[:5]} or evaluated/skipped overlap {overlap[:5]}")
         missing = sorted(set(qids) - evaluated - skipped)
         if missing:
             failures.append(f"arm {name}: missing question IDs: {missing[:5]}")
@@ -1055,23 +1125,57 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         # -- token IDs + score spans vs prepared rows (post-crop expected) --- #
         bad_tok = bad_span = 0
         for qid, rec in audits[name].items():
-            exp = sorted(tuple(r.token_ids) for r in rows_by_q.get(qid, []))
-            got = sorted(tuple(t) for t in rec.token_ids)
-            if got != exp:
+            expected_rows = rows_by_q.get(qid, [])
+            expected = [(r.option, tuple(r.token_ids), (r.score_start, r.score_end))
+                        for r in expected_rows]
+            lengths = (len(rec.option_ids), len(rec.token_ids), len(rec.score_spans), len(rec.batch_rows))
+            if any(length != len(expected) for length in lengths):
                 bad_tok += 1
-            exp_spans = sorted((r.score_start, r.score_end) for r in rows_by_q.get(qid, []))
-            got_spans = sorted(tuple(s) for s in rec.score_spans)
-            if got_spans != exp_spans:
+                malformed_arms.add(name)
+                continue
+            actual = [(option, tuple(tokens), tuple(span)) for option, tokens, span
+                      in zip(rec.option_ids, rec.token_ids, rec.score_spans)]
+            if actual != expected:
+                bad_tok += 1
+            if expected_rows and (rec.task, rec.kind, rec.gold) != (
+                expected_rows[0].task, expected_rows[0].kind, expected_rows[0].gold
+            ):
                 bad_span += 1
+            expected_events = sum(end - start for _, _, (start, end) in expected)
+            if rec.score_kind == "ranking_proxy":
+                expected_events = 0
+            elif rec.score_kind != "nll":
+                failures.append(f"arm {name}: unknown score kind {rec.score_kind!r} for {qid}")
+            if (len(rec.event_nlls) != expected_events
+                or len(rec.option_scores) != len(expected)
+                or not all(math.isfinite(x) for x in rec.event_nlls + rec.option_scores)):
+                failures.append(f"arm {name}: invalid score lengths or nonfinite values for {qid}")
         if bad_tok:
-            failures.append(f"arm {name}: token-ID mismatch vs prepared rows on {bad_tok} questions")
+            failures.append(f"arm {name}: ordered option/token/span identity mismatch vs prepared rows on {bad_tok} questions")
         if bad_span:
-            failures.append(f"arm {name}: score-span mismatch vs prepared rows on {bad_span} questions")
+            failures.append(f"arm {name}: task/kind/gold mismatch vs prepared rows on {bad_span} questions")
         checks.setdefault("token_span_audit", {})[name] = {
             "questions_token_mismatch": bad_tok, "questions_span_mismatch": bad_span}
+        if res.scoring == "rank":
+            n_proxy = sum(rec.score_kind == "ranking_proxy" for rec in recs)
+            measured = res.counts.scoring_candidate_rows > 0
+            if bool(n_proxy) != measured:
+                failures.append(f"arm {name}: proxy execution labels disagree with measured candidate rows")
+            checks.setdefault("rank_execution", {})[name] = {
+                "proxy_questions": n_proxy,
+                "status": ("proxy_executed" if n_proxy and measured else
+                           "inconsistent_proxy_evidence" if n_proxy or measured else
+                           "no_eligible_proxy_comparison"),
+                "n_lse": res.counts.scoring_lse,
+                "candidate_rows": res.counts.scoring_candidate_rows,
+            }
+            if not n_proxy and len(args.arms) > 1:
+                failures.append(f"arm {name}: no eligible proxy comparison; rank comparison incomplete")
 
-    # -- logical positions + planned layout bounds (non-sharded arms) -------- #
+    # -- logical positions + planned layout bounds (optimized arms) -------- #
     for name, res in results.items():
+        if name in malformed_arms:
+            continue
         spec = ARM_SPECS[name]
         if spec["kind"] == "packed":
             # re-plan with the SAME limits evaluate() used and audit the actual
@@ -1109,6 +1213,8 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
                 for k, (bi, r) in enumerate(rec.batch_rows):
                     b = batches[bi]
                     m = b.row_meta[r]
+                    if m.option != rec.option_ids[k]:
+                        trace_bad += 1
                     s, e, pl = (int(x) for x in b.segments[m.segment])
                     toks = (b.input_ids[:pl].tolist() + b.input_ids[s:e].tolist()) \
                         if pl > 0 else b.input_ids[s:e].tolist()
@@ -1129,7 +1235,7 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
             continue
         if spec["kind"] != "ordinary":
             continue
-        batches = plan_ordinary(rows, max_rows=args.max_rows, max_context=ctx, pad_token_id=bos)
+        batches = plan_ordinary(rows, max_rows=args.max_rows, max_context=ctx, pad_token_id=pad_token_id)
         pos_bad = bound_bad = 0
         for b in batches:
             if b.n_rows > args.max_rows or b.width > ctx:
@@ -1144,6 +1250,8 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
             for k, (bi, r) in enumerate(rec.batch_rows):
                 b = batches[bi]
                 L = int(b.attention_mask[r].sum().item())
+                if b.row_meta[r].option != rec.option_ids[k]:
+                    trace_bad += 1
                 if b.input_ids[r, :L].tolist() != rec.token_ids[k]:
                     trace_bad += 1
                 if tuple(rec.score_spans[k]) != (b.row_meta[r].score_start, b.row_meta[r].score_end):
@@ -1158,12 +1266,19 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         }
 
     # -- cross-arm parity vs the reference (or first ok) arm ----------------- #
-    baseline = "reference" if "reference" in results else next(iter(results), None)
+    baseline = "reference" if "reference" in results else next(
+        (name for name, result in results.items() if result.scoring == "exact"),
+        next(iter(results), None),
+    )
     parity = {"reference_arm": baseline, "checks": checks, "per_arm": {}, "failures": failures}
     if baseline is None:
         failures.append("no supported arm ran; nothing to compare")
         return parity
+    if len(args.arms) > 1 and len(results) != len(args.arms):
+        failures.append("comparison incomplete: every requested arm must run")
     base = audits[baseline]
+    if not base:
+        return parity
     for name, res in results.items():
         if name == baseline:
             continue
@@ -1171,8 +1286,28 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         if set(other) != set(base):
             failures.append(f"parity {baseline} vs {name}: different question ID sets")
             continue
+        base_skipped = {(entry["question_id"], entry["task"]) for entry in results[baseline].skipped}
+        other_skipped = {(entry["question_id"], entry["task"]) for entry in res.skipped}
+        skipped_equal = base_skipped == other_skipped
+        if not skipped_equal:
+            failures.append(f"parity {baseline} vs {name}: skipped question IDs/tasks differ")
+        if (baseline == "reference" and getattr(args, "device", None) == "cpu"
+                and getattr(args, "dtype", None) == "bfloat16" and name not in shape_matches):
+            failures.append(f"arm {name}: required shape-matched native comparison unavailable")
+            continue
+        if name in shape_matches and set(shape_matches[name]) != set(other):
+            failures.append(f"arm {name}: shape-matched native question ID set differs")
+            continue
         n = winners_ok = lm_total = lm_match = 0
-        max_nll = 0.0
+        max_token_nll = max_option_nll = 0.0
+        max_token_qid = max_option_qid = None
+        canonical_token_drift = canonical_option_drift = 0.0
+        canonical_token_qid = canonical_option_qid = None
+        native_shape_token_drift = native_shape_option_drift = 0.0
+        native_shape_token_qid = native_shape_option_qid = None
+        nll_questions = proxy_questions = 0
+        max_margin_drift = 0.0
+        near_ties, flips = [], []
         for qid in base:
             a, b = base[qid], other[qid]
             n += 1
@@ -1182,11 +1317,75 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
                 lm_total += 1
                 if a.greedy_tokens == b.greedy_tokens:
                     lm_match += 1
-            for x, y in zip(a.option_scores, b.option_scores):
-                max_nll = max(max_nll, abs(x - y))
+            if (a.task, a.kind, a.gold, a.option_ids, a.token_ids, a.score_spans) != (
+                b.task, b.kind, b.gold, b.option_ids, b.token_ids, b.score_spans
+            ):
+                failures.append(f"parity {baseline} vs {name}: ordered input mismatch for {qid}")
+            if len(a.option_scores) != len(b.option_scores):
+                failures.append(f"parity {baseline} vs {name}: score length mismatch for {qid}")
+                continue
+            if "ranking_proxy" in (a.score_kind, b.score_kind):
+                exact, proxy = (a, b) if a.score_kind == "nll" else (b, a)
+                comparison = compare_results(
+                    ScoringResult(kind="nll", question_ids=(qid,),
+                                  option_scores=[torch.tensor(exact.option_scores, dtype=torch.float64)],
+                                  winners=torch.tensor([exact.winner]), audit=ScoringAudit()),
+                    ScoringResult(kind="ranking_proxy", question_ids=(qid,),
+                                  option_scores=[torch.tensor(proxy.option_scores, dtype=torch.float64)],
+                                  winners=torch.tensor([proxy.winner]), audit=ScoringAudit()),
+                )
+                proxy_questions += comparison.n_questions
+                max_margin_drift = max(max_margin_drift, comparison.max_gap_drift)
+                near_ties.extend(comparison.near_ties)
+                flips.extend(comparison.flips)
+            else:
+                nll_questions += 1
+                if len(a.event_nlls) != len(b.event_nlls):
+                    failures.append(f"parity {baseline} vs {name}: event NLL length mismatch for {qid}")
+                    continue
+                if name in shape_matches:
+                    for x, y in zip(a.event_nlls, b.event_nlls):
+                        drift = abs(x - y)
+                        if canonical_token_qid is None or drift > canonical_token_drift:
+                            canonical_token_drift, canonical_token_qid = drift, qid
+                    for x, y in zip(a.option_scores, b.option_scores):
+                        drift = abs(x - y)
+                        if canonical_option_qid is None or drift > canonical_option_drift:
+                            canonical_option_drift, canonical_option_qid = drift, qid
+                token_target, option_target = a.event_nlls, a.option_scores
+                if name in shape_matches:
+                    matched = shape_matches[name].get(qid)
+                    if (matched is None or matched["option_ids"] != b.option_ids
+                        or matched["token_ids"] != b.token_ids
+                        or matched["score_spans"] != [tuple(span) for span in b.score_spans]
+                        or matched["positions"] != [list(range(len(tokens))) for tokens in b.token_ids]
+                        or len(matched["events"]) != len(b.event_nlls)
+                        or len(matched["scores"]) != len(b.option_scores)
+                        or not all(math.isfinite(x) for x in matched["events"] + matched["scores"])):
+                        failures.append(f"arm {name}: shape-matched native identity/length mismatch for {qid}")
+                        continue
+                    token_target, option_target = matched["events"], matched["scores"]
+                    for x, y in zip(a.event_nlls, token_target):
+                        drift = abs(x - y)
+                        if native_shape_token_qid is None or drift > native_shape_token_drift:
+                            native_shape_token_drift, native_shape_token_qid = drift, qid
+                    for x, y in zip(a.option_scores, option_target):
+                        drift = abs(x - y)
+                        if native_shape_option_qid is None or drift > native_shape_option_drift:
+                            native_shape_option_drift, native_shape_option_qid = drift, qid
+                for x, y in zip(token_target, b.event_nlls):
+                    drift = abs(x - y)
+                    if max_token_qid is None or drift > max_token_nll:
+                        max_token_nll, max_token_qid = drift, qid
+                for x, y in zip(option_target, b.option_scores):
+                    drift = abs(x - y)
+                    if max_option_qid is None or drift > max_option_nll:
+                        max_option_nll, max_option_qid = drift, qid
         agreement = winners_ok / n if n else float("nan")
         lm_agreement = lm_match / lm_total if lm_total else float("nan")
         core_drift = abs(results[baseline].core - res.core)
+        if set(results[baseline].per_task) != set(res.per_task):
+            failures.append(f"parity {baseline} vs {name}: different task sets")
         task_counts_equal = {
             t: (results[baseline].per_task[t].n_evaluated, results[baseline].per_task[t].n_correct)
             == (res.per_task[t].n_evaluated, res.per_task[t].n_correct)
@@ -1209,9 +1408,12 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
                       "projected_states", "rows", "unique_tokens", "logical_tokens",
                       "max_width", "cropped_rows", "questions_skipped", "questions_evaluated")
         }
-        # same inputs => same logical (ordinary) token count across strategies
+        # Native reference can omit skipped questions that share an executed
+        # batch with scored rows in the evaluator. Keep actual counts visible.
         logical_equal = bc.logical_tokens == cc.logical_tokens
-        if not logical_equal:
+        skipped_execution_difference = (skipped_equal and bool(base_skipped) and
+            (ARM_SPECS[baseline]["kind"] == "reference" or ARM_SPECS[name]["kind"] == "reference"))
+        if not logical_equal and not skipped_execution_difference:
             failures.append(
                 f"parity {baseline} vs {name}: logical token counts differ on identical inputs "
                 f"({bc.logical_tokens} vs {cc.logical_tokens})")
@@ -1224,16 +1426,41 @@ def validate_audit(results, statuses, ds, args, ctx, bos):
         if task_core_drift > CORE_DRIFT_FAIL:
             failures.append(
                 f"parity {baseline} vs {name}: per-task CORE drift {task_core_drift} > {CORE_DRIFT_FAIL}")
-        if max_nll > NLL_DRIFT_FAIL:
-            failures.append(f"parity {baseline} vs {name}: option NLL drift {max_nll} > {NLL_DRIFT_FAIL}")
+        if max_token_nll > NLL_DRIFT_FAIL:
+            failures.append(
+                f"parity {baseline} vs {name}: token NLL drift {max_token_nll} > {NLL_DRIFT_FAIL} ({max_token_qid})")
+        if max_option_nll > NLL_DRIFT_FAIL:
+            failures.append(
+                f"parity {baseline} vs {name}: option NLL drift {max_option_nll} > {NLL_DRIFT_FAIL} ({max_option_qid})")
+        if max_margin_drift > NLL_DRIFT_FAIL:
+            failures.append(f"parity {baseline} vs {name}: proxy margin drift {max_margin_drift} > {NLL_DRIFT_FAIL}")
         if not all(task_counts_equal.values()):
             failures.append(f"parity {baseline} vs {name}: per-task counts differ")
         parity["per_arm"][name] = {
             "winner_agreement": agreement, "lm_decision_agreement": lm_agreement,
-            "max_option_nll_drift": max_nll, "core_drift": core_drift,
+            "max_token_nll_drift": max_token_nll, "max_token_nll_drift_question_id": max_token_qid,
+            "max_option_nll_drift": max_option_nll, "max_option_nll_drift_question_id": max_option_qid,
+            "nll_reference": "shape-matched-native" if name in shape_matches else baseline,
+            "shape_matched_max_token_nll_drift": max_token_nll if name in shape_matches else None,
+            "shape_matched_max_token_nll_drift_question_id": max_token_qid if name in shape_matches else None,
+            "shape_matched_max_option_nll_drift": max_option_nll if name in shape_matches else None,
+            "shape_matched_max_option_nll_drift_question_id": max_option_qid if name in shape_matches else None,
+            "canonical_max_token_nll_drift": canonical_token_drift if name in shape_matches else None,
+            "canonical_max_token_nll_drift_question_id": canonical_token_qid,
+            "canonical_max_option_nll_drift": canonical_option_drift if name in shape_matches else None,
+            "canonical_max_option_nll_drift_question_id": canonical_option_qid,
+            "native_shape_max_token_nll_drift": native_shape_token_drift if name in shape_matches else None,
+            "native_shape_max_token_nll_drift_question_id": native_shape_token_qid,
+            "native_shape_max_option_nll_drift": native_shape_option_drift if name in shape_matches else None,
+            "native_shape_max_option_nll_drift_question_id": native_shape_option_qid,
+            "core_drift": core_drift,
+            "nll_questions_compared": nll_questions, "proxy_questions_compared": proxy_questions,
+            "proxy_max_margin_drift": max_margin_drift, "proxy_near_ties": near_ties, "proxy_flips": flips,
             "per_task_core_drift": task_core_drift,
             "per_task_counts_equal": all(task_counts_equal.values()) if task_counts_equal else False,
             "logical_tokens_equal": logical_equal,
+            "skipped_question_ids_and_tasks_equal": skipped_equal,
+            "skipped_execution_difference": skipped_execution_difference and not logical_equal,
             "counts_vs_baseline": counts_cmp,
         }
     return parity
@@ -1320,8 +1547,7 @@ def build_r3_artifact(workdir: Path, rows_per_task: int, configs=("full", "cap16
 
 def _hash_bow(text: str, dim: int):
     """Deterministic hashed bag-of-words (sha256, process-independent) over the
-    prompt text: char 3-grams + whole words.  Prompt text only — the R1 pipeline
-    never reads choices/gold/full, so no answer leakage into embeddings."""
+    raw question/context text: char 3-grams + whole words."""
     import numpy as np
 
     v = np.zeros(dim, dtype=np.float64)
@@ -1337,12 +1563,12 @@ def _hash_bow(text: str, dim: int):
 
 def build_r3_embeddings(artifact: Path, out_npz: Path, dim: int) -> dict:
     """Supplied embedding matrix (R1 ``matrix:<path.npz>``) over the full
-    config's question IDs, built from the ``prompt`` column only."""
+    config's question IDs and verified raw question/context text."""
     import numpy as np
 
     from dataset import rank as R
 
-    _manifest, tasks = R.load_population(artifact, "full", columns=("task", "question_id", "prompt"))
+    manifest, tasks = R.load_population(artifact, "full")
     qids, rows = [], []
     for _t, entries in tasks.items():
         for qid, prompt in entries:
@@ -1358,9 +1584,9 @@ def build_r3_embeddings(artifact: Path, out_npz: Path, dim: int) -> dict:
         "dim": int(dim),
         "n_question_ids": len(qids),
         "sha256": hashlib.sha256(out_npz.read_bytes()).hexdigest(),
-        "preprocessing": ("sha256-hashed bag-of-words (char 3-grams + words) over the "
-                          "full-config 'prompt' column only; R1 L2-normalizes; "
-                          "choices/gold/full are never read (no answer leakage)"),
+        "rank_text_sha256": manifest["rank_text"]["sha256"],
+        "preprocessing": ("sha256-hashed bag-of-words (char 3-grams + words) over verified "
+                          "raw MC queries, LM contexts and sorted unlabeled schema contexts; R1 L2-normalizes"),
     }
 
 
@@ -1456,24 +1682,47 @@ def _r3_cell_record(res, arm, cap, seed, name, seconds):
     }
 
 
+def _r3_point_reasons(cell, expected_tasks):
+    """Explain why a seed lacks a complete point estimate, independently of SE."""
+    reasons = []
+    if set(cell["per_task"]) != set(expected_tasks):
+        reasons.append("task population mismatch")
+    for task, result in cell["per_task"].items():
+        if not result.get("complete", False) or result.get("missing_strata") or result.get("uncovered_strata"):
+            reasons.append(f"{task}: incomplete stratum coverage")
+        if result.get("n_skipped", 0) or result["n_evaluated"] != result["n_selected"]:
+            reasons.append(f"{task}: selected questions skipped")
+        if not math.isfinite(result["c_t"]):
+            reasons.append(f"{task}: nonfinite point estimate")
+    if cell["counts"]["questions_skipped"]:
+        reasons.append("selected questions skipped")
+    if not all(math.isfinite(cell[key]) for key in ("estimate_core_alpha0", "estimate_core_alpha1")):
+        reasons.append("nonfinite aggregate point estimate")
+    return reasons
+
+
 def _r3_cell_stats(cells, truth, runtime_cells=None):
-    """Aggregate one (arm, cap) across SEEDS (``cells`` holds ONE cell per seed
+    """Aggregate one (arm, cap) across matched complete SEEDS (``cells`` holds ONE cell per seed
     — the timing repeats are not independent samples and must not enter
     bias/variance/coverage; ``runtime_cells`` holds all repeats and is used for
-    the runtime stats only): bias/variance/RMSE of the alpha=0 CORE estimate
+    runtime/work stats only): bias/variance/RMSE of the alpha=0 CORE estimate
     vs the full-population truth, alpha=1 error, mean reported SE, 95%
-    interval coverage when estimable, per-task bias/RMSE and per-task interval
-    coverage, runtime and matched-compute counts."""
+    interval coverage when independently eligible, per-task bias/RMSE and interval
+    coverage. Runtime and actual work use every measured cell, including excluded seeds."""
     n = len(cells)
     runtime_cells = runtime_cells if runtime_cells is not None else cells
     errs = [c["estimate_core_alpha0"] - truth["core"] for c in cells]
-    bias = sum(errs) / n
+    bias = sum(errs) / n if n else float("nan")
     var = (sum((e - bias) ** 2 for e in errs) / (n - 1)) if n > 1 else float("nan")
-    rmse = math.sqrt(sum(e * e for e in errs) / n)
+    rmse = math.sqrt(sum(e * e for e in errs) / n) if n else float("nan")
     errs1 = [c["estimate_core_alpha1"] - truth["core_alpha1"] for c in cells]
-    bias1 = sum(errs1) / n
-    rmse1 = math.sqrt(sum(e * e for e in errs1) / n)
-    est = [c for c in cells if c["estimable"] and c["interval95"] is not None]
+    bias1 = sum(errs1) / n if n else float("nan")
+    rmse1 = math.sqrt(sum(e * e for e in errs1) / n) if n else float("nan")
+    est = [c for c in cells if c["estimable"] and c["interval95"] is not None
+           and c["se"] is not None and math.isfinite(c["se"])
+           and all(math.isfinite(bound) for bound in c["interval95"])
+           and ((c["se"] > 0 and c["interval95"][0] < c["interval95"][1])
+                or c["n_selected"] == c["n_population"])]
     mean_se = (sum(c["se"] for c in est) / len(est)) if est else float("nan")
     # containment with a small numerical tolerance: a census cell (se == 0)
     # recomputes the truth through a different float path (stratum-weighted
@@ -1488,15 +1737,14 @@ def _r3_cell_stats(cells, truth, runtime_cells=None):
     per_task = {}
     for t, tt in truth["per_task"].items():
         te = [c["per_task"][t]["c_t"] - tt["c_t"] for c in cells if t in c["per_task"]]
-        if not te:
-            continue
-        tb = sum(te) / len(te)
-        tr = math.sqrt(sum(e * e for e in te) / len(te))
+        tb = sum(te) / len(te) if te else float("nan")
+        tr = math.sqrt(sum(e * e for e in te) / len(te)) if te else float("nan")
         iv = []
         for c in cells:
             pt = c["per_task"].get(t)
-            if pt and pt.get("complete") and pt.get("var_a") == pt.get("var_a") \
-                    and pt.get("n_evaluated", 0) > 0 and pt.get("b_t", 0.0) != 1.0:
+            if pt and pt.get("complete") and math.isfinite(pt.get("var_a", float("nan"))) \
+                    and pt.get("n_evaluated", 0) > 0 and pt.get("b_t", 0.0) != 1.0 \
+                    and (pt["var_a"] > 0 or pt["n_evaluated"] == pt["N_t"]):
                 half = 1.959963984540054 * math.sqrt(pt["var_a"]) / (1.0 - pt["b_t"])
                 iv.append(pt["c_t"] - half - 1e-9 <= tt["c_t"] <= pt["c_t"] + half + 1e-9)
         per_task[t] = {
@@ -1507,19 +1755,23 @@ def _r3_cell_stats(cells, truth, runtime_cells=None):
     counts = {}
     for k in ("forwards", "rows", "questions_evaluated", "logical_tokens", "unique_tokens",
               "batches", "head_calls", "max_width", "cropped_rows", "questions_skipped"):
-        vals = sorted(c["counts"][k] for c in cells)
-        counts[k] = {"median": statistics.median(vals), "min": vals[0], "max": vals[-1]}
+        vals = sorted(c["counts"][k] for c in runtime_cells)
+        counts[k] = {"median": statistics.median(vals) if vals else float("nan"),
+                     "min": vals[0] if vals else None, "max": vals[-1] if vals else None}
     return {
         "n_seeds": n,
+        "matched_seeds": [c["seed"] for c in cells],
+        "n_runtime_cells": len(runtime_cells),
         "core_alpha0": {"bias": bias, "variance": var, "rmse": rmse,
                         "mean_reported_se": mean_se, "coverage95": coverage,
                         "n_estimable": len(est)},
         "core_alpha1": {"bias": bias1, "rmse": rmse1},
         "per_task": per_task,
-        "runtime_seconds": {"median": statistics.median(secs), "min": secs[0], "max": secs[-1],
+        "runtime_seconds": {"median": statistics.median(secs) if secs else float("nan"),
+                            "min": secs[0] if secs else None, "max": secs[-1] if secs else None,
                             "individuals": secs},
         "counts": counts,
-        "n_selected_set": sorted({c["n_selected"] for c in cells}),
+        "n_selected_set": sorted({c["n_selected"] for c in runtime_cells}),
     }
 
 
@@ -1541,9 +1793,13 @@ def run_r3(args) -> int:
     (arm x cap x seed) sampling-estimator grid through the public evaluator."""
     from dataset import rank as R
 
+    device = torch.device(args.device)
+    available, device_error = device_availability(device)
+    if not available:
+        print(f"[r3 FAIL] requested device unavailable: {device_error}", flush=True)
+        return 1
     workdir = Path(args.workdir).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
-    device = torch.device(args.device)
     seeds = [int(x) for x in str(args.r3_seeds).split(",") if str(x).strip() != ""]
     caps = [int(x) for x in str(args.r3_caps).split(",") if str(x).strip() != ""]
     if not seeds or not caps or min(caps) < 1:
@@ -1557,7 +1813,7 @@ def run_r3(args) -> int:
     artifact = build_r3_artifact(workdir, args.r3_rows_per_task)
     emb = build_r3_embeddings(artifact, workdir / "r3_embeddings.npz", args.r3_embed_dim)
     print(f"[r3] supplied embeddings: {emb['n_question_ids']} ids dim={emb['dim']} "
-          f"sha256={emb['sha256'][:16]}... (prompt column only)", flush=True)
+          f"sha256={emb['sha256'][:16]}... (verified raw question/context text)", flush=True)
 
     ds_full = D.load_prepared(artifact, "full", tokenizer=tok, max_context=args.max_context,
                               cache_dir=workdir / "cache-full", backend="python")
@@ -1568,14 +1824,15 @@ def run_r3(args) -> int:
           f"cap16 n_rows={ds_cap16.n_rows}", flush=True)
 
     model = make_tiny_model(args.seed, args.vocab, args.d_model, args.layers, args.heads,
-                            args.kv_heads, args.head_dim, args.max_context)
+                            args.kv_heads, args.head_dim, args.max_context).to(dtype=getattr(torch, args.dtype))
     if device.type != "cpu":
         model.to(device)
+    model_dtype = str(next(model.parameters()).dtype)
     adapter = ModelAdapter(model, tok, max_rows=args.max_rows)
     ctx = min(args.max_context, int(adapter.capabilities.max_context))
     print(f"[r3] model: layers={args.layers} d_model={args.d_model} heads={args.heads} "
           f"kv_heads={args.kv_heads} head_dim={args.head_dim} vocab={args.vocab} device={device} "
-          f"ctx={ctx}", flush=True)
+          f"ctx={ctx} dtype={model_dtype}", flush=True)
 
     # -- R1 rank sidecars per (arm, seed); validate + nesting-check each ---- #
     sidecars: dict[tuple[str, int], dict] = {}
@@ -1703,26 +1960,28 @@ def run_r3(args) -> int:
                   f"(last estimate core0={grid[-1]['estimate_core_alpha0']:.6f})", flush=True)
 
     # -- aggregate stats per (arm, cap) -------------------------------------- #
-    stats = {}
-    for arm in ("random", "stratified"):
-        for cap in caps:
-            cells = [c for c in grid if c["arm"] == arm and c["cap"] == cap]
-            # one cell per SEED for the estimator statistics (repeats are
-            # deterministic duplicates of the same selection, not independent
-            # samples); all repeats feed the runtime stats
-            seen, stat_cells = set(), []
-            for c in cells:
-                if c["seed"] not in seen:
-                    seen.add(c["seed"])
-                    stat_cells.append(c)
-            stats[f"{arm}@cap{cap}"] = _r3_cell_stats(stat_cells, truth, runtime_cells=cells)
-    # matched-compute check: identical per-task selected counts across arms at
-    # the same cap (n_selected comes from min(cap, N_t), identical by design)
-    matched = {}
+    stats, matched = {}, {}
     for cap in caps:
-        per_arm = {arm: stats[f"{arm}@cap{cap}"]["n_selected_set"] for arm in ("random", "stratified")}
-        matched[f"cap{cap}"] = {"per_arm_n_selected": per_arm,
-                                "equal_across_arms": per_arm["random"] == per_arm["stratified"]}
+        measured, first = {}, {}
+        for arm in ("random", "stratified"):
+            measured[arm] = [c for c in grid if c["arm"] == arm and c["cap"] == cap]
+            first[arm] = {}
+            for cell in measured[arm]:
+                first[arm].setdefault(cell["seed"], cell)
+        reasons = {seed: {arm: _r3_point_reasons(first[arm][seed], truth["per_task"])
+                          for arm in first} for seed in seeds}
+        eligible = [seed for seed, reason in reasons.items() if not any(reason.values())]
+        for arm in first:
+            stats[f"{arm}@cap{cap}"] = _r3_cell_stats(
+                [first[arm][seed] for seed in eligible], truth, runtime_cells=measured[arm])
+        per_arm = {arm: stats[f"{arm}@cap{cap}"]["n_selected_set"] for arm in first}
+        matched[f"cap{cap}"] = {
+            "per_arm_n_selected": per_arm,
+            "equal_across_arms": per_arm["random"] == per_arm["stratified"],
+            "matched_point_estimate_seeds": eligible,
+            "excluded_point_estimate_seeds": {seed: reason for seed, reason in reasons.items()
+                                               if any(reason.values())},
+        }
         if per_arm["random"] != per_arm["stratified"]:
             failures.append(f"cap {cap}: n_selected differs across arms {per_arm} (matched caps broken)")
 
@@ -1752,6 +2011,7 @@ def run_r3(args) -> int:
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git": _git_info(),
         "args": vars(args),
+        "model": {"dtype": model_dtype},
         "limits_enforced": {
             "max_layers": MAX_LAYERS, "max_dmodel_over_depth": MAX_DMODEL_OVER_DEPTH,
             "max_heads": MAX_HEADS, "max_rows_per_forward": MAX_ROWS_PER_FORWARD,
@@ -1767,15 +2027,16 @@ def run_r3(args) -> int:
                            "replacement; the R2 estimator reduces to the SRSWOR sample mean "
                            "with finite-population variance"),
             "stratified_arm": ("R1 nested ranks from k-means strata over supplied hashed-BoW "
-                               "embeddings of the prompt column only (no gold/choices/full)"),
+                               "embeddings of verified raw question/context text, with rank-text and matrix digests"),
             "stock_protocol": ("cap16 artifact evaluated separately; its prompts are "
                                "cap-dependent by construction and are NOT part of the fair "
                                "comparison"),
             "no_adaptive_allocation": True,
-            "metrics": ("error vs full-population truth: bias/variance/RMSE of the alpha=0 "
+            "metrics": ("matched seeds with complete point estimates in both arms: error vs full-population "
+                        "truth, bias/variance/RMSE of the alpha=0 "
                         "CORE estimate (alpha=1 also recorded), mean reported SE, 95% "
                         "interval coverage when estimable, per-task bias/RMSE + coverage, "
-                        "runtime (median of timed repeats) and execution counts"),
+                        "runtime and execution counts from all measured cells"),
         },
         "artifact": {"path": str(artifact),
                      "full_fingerprint": ds_full.manifest_fingerprint,
@@ -1798,7 +2059,7 @@ def run_r3(args) -> int:
     outdir.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     out = outdir / f"r3-{device.type}-{stamp}.json"
-    out.write_text(json.dumps(report, indent=2, default=_jsonable) + "\n")
+    out.write_text(json.dumps(_jsonable(report), indent=2, allow_nan=False) + "\n")
     print(f"[r3 done] report written to {out} (git-ignored under .tmp/)", flush=True)
     if failures:
         print("[r3 FAIL] failures:", flush=True)
@@ -1833,12 +2094,15 @@ def parse_args(argv=None):
                         "authorized GPU host (TODO §13 Q-H100) — plumbed to evaluate(device=...); "
                         "without CUDA the run fails cleanly with the original torch error and "
                         "every arm recorded unsupported (never faked)")
+    p.add_argument("--dtype", choices=["float32", "bfloat16", "float16"], default="float32")
+    p.add_argument("--artifact", help="local staged dataset artifact directory (b1)")
+    p.add_argument("--checkpoint", help="local HF model and tokenizer directory (b1)")
     p.add_argument("--config", default="cap16", choices=sorted(CONFIG_CAPS), help="staged artifact config (b1)")
     p.add_argument("--max-rows", type=int, default=MAX_ROWS_PER_FORWARD, help="row budget per forward")
     p.add_argument("--max-context", type=int, default=MAX_LOGICAL_CONTEXT, help="token/logical-context budget")
     p.add_argument("--repeats", type=int, default=3, help="matched warm repetitions per arm/load (b1)")
     p.add_argument("--warmups", type=int, default=1, help="untimed warmup passes per arm (setup/JIT separation) (b1)")
-    p.add_argument("--arms", default="reference,ordinary,torch-oracle,packed,rank",
+    p.add_argument("--arms", default="reference,ordinary,torch-oracle,packed",
                    help="comma-separated subset of: " + ",".join(ARM_SPECS) + " (b1)")
     p.add_argument("--reader", default="auto", choices=["auto", "python", "rust"],
                    help="prepared-reader backend; auto records the actual backend, rust is strict (b1)")
@@ -1889,6 +2153,14 @@ def parse_args(argv=None):
         p.error("--vocab must be >= 128 (tiny char tokenizer ids start at 36, specials 0..3)")
     if args.experiment == "b1":
         args.arms = [a.strip() for a in args.arms.split(",") if a.strip()]
+        if any(arm in args.arms for arm in ("packed-fa4-mask", "packed-fa4-sparse")) and args.dtype == "float32":
+            p.error("FA4 comparisons require --dtype bfloat16 or --dtype float16 for every arm")
+        for path in (args.artifact, args.checkpoint):
+            if path and not Path(path).is_dir():
+                p.error(f"local input directory does not exist: {path}")
+        if (args.device == "cpu" and args.dtype == "bfloat16" and len(args.arms) > 1
+                and "reference" not in args.arms):
+            p.error("multi-arm CPU BF16 qualification requires the canonical reference arm")
         unknown = [a for a in args.arms if a not in ARM_SPECS]
         if unknown:
             p.error(f"unknown arms {unknown}; choose from {sorted(ARM_SPECS)}")

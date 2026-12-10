@@ -946,3 +946,52 @@ def test_d3_stock_configs_cap_mapping_population_and_manifest_semantics(tmp_path
     assert rep["ok"]
     for cfg in ("cap16", "cap500", "full"):
         assert rep["configs"][cfg]["mismatches"] == []
+
+
+def test_verify_rejects_scoring_metadata_tamper(built, tiny_bundle):
+    out, _, _ = built
+    path = out / "manifests" / "cap3.json"
+    manifest = json.loads(path.read_text())
+    manifest["tasks"][0]["random_baseline"] = 0.66
+    path.write_text(json.dumps(manifest))
+    bundle = B.load_bundle(tiny_bundle)
+    try:
+        report = B.verify_output(out, bundle=bundle, configs=["cap3"])
+    finally:
+        bundle.close()
+    assert not report["ok"]
+    assert report["configs"]["cap3"]["checks"]["tasks"] == "MISMATCH"
+
+
+@pytest.mark.parametrize("change", ["extra", "duplicate", "missing"])
+def test_verify_requires_exact_shard_paths(built, change):
+    out, _, _ = built
+    path = out / "manifests" / "cap3.json"
+    manifest = json.loads(path.read_text())
+    if change == "extra":
+        shard = out / manifest["files"][0]["path"]
+        shard.with_name("train-extra.parquet").write_bytes(shard.read_bytes())
+    elif change == "duplicate":
+        manifest["files"].append(manifest["files"][0])
+    else:
+        manifest["files"] = manifest["files"][1:]
+    path.write_text(json.dumps(manifest))
+    report = B.verify_output(out, configs=["cap3"])
+    assert not report["ok"]
+    assert report["configs"]["cap3"]["checks"]["shard_paths"] == "MISMATCH"
+
+
+def test_rebuild_removes_obsolete_generated_shards(built, tiny_bundle):
+    out, _, _ = built
+    unrelated = out / "data" / "cap3" / "notes.txt"
+    unrelated.write_text("keep")
+    other = {p: p.read_bytes() for p in (out / "data" / "full").glob("*")}
+    bundle = B.load_bundle(tiny_bundle)
+    try:
+        B.build_config(bundle, out, "cap3", 3, shard_rows=2)
+        manifest = B.build_config(bundle, out, "cap3", 3, shard_rows=100)
+    finally:
+        bundle.close()
+    assert {str(p.relative_to(out)) for p in (out / "data" / "cap3").glob("train-*.parquet")} == {e["path"] for e in manifest["files"]}
+    assert unrelated.read_text() == "keep"
+    assert all(p.read_bytes() == contents for p, contents in other.items())

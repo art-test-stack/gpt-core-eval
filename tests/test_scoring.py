@@ -376,15 +376,17 @@ def test_heterogeneous_questions_empty_cases_and_bounds():
 
 
 def test_first_option_wins_exact_tie():
-    head = make_head(valid=6, vocab_pad=6, d=4, seed=12)
-    hidden = torch.randn(1, 4, generator=torch.Generator().manual_seed(13))
-    same = ev((0, 2))
-    q = QuestionSpec("tie", (OptionEvents(0, same), OptionEvents(1, same.clone())))
+    head = NativeHead(weight=torch.zeros(6, 4), bias=None, valid_vocab=6)
+    hidden = torch.ones(1, 4)
+    q = QuestionSpec("tie", tuple(OptionEvents(option, ev((0, target)))
+                                  for option, target in zip((2, 0, 1), (1, 3, 5))))
     for mode in ("exact", "rank"):
         res = score_questions(hidden, head, [q], mode=mode)
-        assert res.winner_list() == [0]
-        s = res.option_scores[0]
-        assert float(s[0]) == float(s[1])
+        assert res.winner_list() == [0]  # standalone returns the first POSITION, not option ID 0
+        assert q.options[res.winner_list()[0]].option == 2
+        assert res.kind == (RESULT_NLL if mode == "exact" else RESULT_RANKING_PROXY)
+        assert len(set(res.option_scores[0].tolist())) == 1
+        assert res.option_scores[0].tolist() == pytest.approx([math.log(6) if mode == "exact" else 0.0] * 3)
 
 
 def test_no_per_option_host_sync(monkeypatch):

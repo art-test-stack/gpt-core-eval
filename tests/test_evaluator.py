@@ -606,14 +606,18 @@ def test_real_hf_tokenizer_source_evaluation(tmp_path, strategy):
         [float(F.cross_entropy(logits[0, 1:2], torch.tensor([3])))], abs=1e-6)
 
 
-@pytest.mark.parametrize("reference", [False, True])
-def test_audit_option_ids_follow_token_and_span_order(prepared, model, tok, reference):
+@pytest.mark.parametrize("mode", ["reference", "exact", "rank"])
+@pytest.mark.parametrize("forced_tie", [False, True])
+def test_audit_option_ids_follow_token_and_span_order(prepared, model, tok, mode, forced_tie):
     prepared.options[:3] = [2, 0, 1]
-    if reference:
+    if forced_tie:
+        with torch.no_grad():
+            model.lm_head.weight.zero_()  # uniform native logits: every target NLL is log(vocab)
+    if mode == "reference":
         from benchmarks.reference import native_reference
         result = native_reference(ModelAdapter(model, tok), prepared, max_rows=1, audit=True)
     else:
-        result = evaluate(model, tok, prepared, device="cpu", max_rows=1, audit=True)
+        result = evaluate(model, tok, prepared, device="cpu", max_rows=1, scoring=mode, audit=True)
     for record in result.audit:
         rows = [r for r in prepared.rows() if r.question_id == record.question_id]
         assert list(zip(record.option_ids, record.token_ids, record.score_spans)) == [
@@ -623,6 +627,13 @@ def test_audit_option_ids_follow_token_and_span_order(prepared, model, tok, refe
             assert record.option_ids == [2, 0, 1]
             assert record.option_scores == pytest.approx(record.event_nlls, abs=1e-6)
             assert record.winner == min(zip(record.event_nlls, record.option_ids))[1]
+            assert len({batch for batch, _ in record.batch_rows}) == 3
+            assert all(row == 0 for _, row in record.batch_rows)
+            assert record.score_kind == "nll"  # split options require exact fallback, even in rank mode
+            if forced_tie:
+                assert len(set(record.option_scores)) == 1
+                assert record.option_scores == pytest.approx([math.log(model.config.vocab_size)] * 3)
+                assert record.winner == 0  # evaluator returns the lowest tied option ID, not position 0's ID 2
 
 
 @pytest.mark.parametrize("strategy", ["ordinary", "packed"])

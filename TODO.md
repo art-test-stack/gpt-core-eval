@@ -143,7 +143,7 @@ Actual file names/signatures follow P1. Use official kernel-builder source layou
 | S2b | S2a (merged) | Same output kernel files; exact/streaming operations | merged (PR #14, squash 0a22b58; GPU checks pending) |
 | K5 | P1, relevant source task | Coordinator: shared bindings/build/lock/exports/loaders, per-backend small PRs | merged narrow slice (PR #17, squash 21e59f4: schema-validated project configs; builds/loading pending) |
 | I1 | E2, relevant K5 (merged; K4a Metal source merged) | attention.py, model.py/evaluator.py integration, scoped tests | merged (PR #22, squash dee89fd; Metal kernel executed on MPS) |
-| I2 | E1, S2a/S2b + relevant K5 (all merged) | scoring.py/model.py/evaluator.py integration, scoped tests | in_progress (worker i2, rewrite/i2) |
+| I2 | E1, S2a/S2b + relevant K5 (all merged) | scoring.py/model.py/evaluator.py integration, scoped tests | merged (PR #24, squash a70388b; CUDA parity prepared-not-run) |
 | B0 | E1 (merged) | benchmarks/run.py, optional reference.py | merged (PR #19, squash f2d4d7a) |
 | B1 | B0, E2 (both merged) | Same benchmark paths (benchmarks/run.py), add reviewed arms incrementally | merged (PR #20, squash 9b6281f; packed arm run CPU/MPS, GPU arms prepared) |
 | Q-METAL | I1 Metal (merged), B1 arms (merged) | Local qualification only; no source edits during timing | merged (PR #23, squash e598222; M2 passed: parity 9.5e-7, CORE identical, real kernel dispatch; AOT arm pending toolchain) |

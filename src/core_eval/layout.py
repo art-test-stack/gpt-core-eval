@@ -279,51 +279,36 @@ def plan_ordinary(
     return batches
 
 
-def _make_ordinary(
-    prepped: Sequence[tuple[int, Row]],
-    max_rows: int,
-    max_tokens: int,
-    max_context: int,
-    pad_token_id: int,
-) -> OrdinaryBatch:
-    n = len(prepped)
-    width = max(r.length for _, r in prepped)
+def _row_meta(row: Row, original_length: int, segment: int) -> RowMeta:
+    return RowMeta(question_id=row.question_id, option=row.option, kind=row.kind,
+                   gold=row.gold, task=row.task, cropped=row.cropped,
+                   original_length=original_length, score_start=row.score_start,
+                   score_end=row.score_end, segment=segment)
+
+
+def _make_ordinary(prepped, max_rows, max_tokens, max_context, pad_token_id) -> OrdinaryBatch:
+    return _ordinary_batch(
+        [r.token_ids for _, r in prepped],
+        [_row_meta(r, original_length, i) for i, (original_length, r) in enumerate(prepped)],
+        max_rows, max_tokens, max_context, pad_token_id,
+    )
+
+
+def _ordinary_batch(token_rows, row_meta, max_rows, max_tokens, max_context, pad_token_id) -> OrdinaryBatch:
+    """Collate validated, cropped token sequences or tensor views without owning them."""
+    lengths = [len(tokens) for tokens in token_rows]
+    n, width = len(lengths), max(lengths)
     input_ids = torch.full((n, width), int(pad_token_id), dtype=torch.int32)
     positions = torch.arange(width, dtype=torch.int32).repeat(n, 1)
     mask = torch.zeros((n, width), dtype=torch.bool)
-    spans = torch.zeros((n, 2), dtype=torch.int32)
-    meta: list[RowMeta] = []
-    for i, (orig_len, r) in enumerate(prepped):
-        input_ids[i, : r.length] = torch.tensor(r.token_ids, dtype=torch.int32)
-        mask[i, : r.length] = True
-        spans[i, 0] = r.score_start
-        spans[i, 1] = r.score_end
-        meta.append(
-            RowMeta(
-                question_id=r.question_id,
-                option=r.option,
-                kind=r.kind,
-                gold=r.gold,
-                task=r.task,
-                cropped=r.cropped,
-                original_length=orig_len,
-                score_start=r.score_start,
-                score_end=r.score_end,
-                segment=i,
-            )
-        )
+    for i, tokens in enumerate(token_rows):
+        input_ids[i, :lengths[i]] = torch.as_tensor(tokens, dtype=torch.int32)
+        mask[i, :lengths[i]] = True
+    spans = torch.tensor([(m.score_start, m.score_end) for m in row_meta], dtype=torch.int32)
     return OrdinaryBatch(
-        input_ids=input_ids,
-        positions=positions,
-        attention_mask=mask,
-        score_spans=spans,
-        row_meta=meta,
-        width=width,
-        logical_tokens=sum(r.length for _, r in prepped),
-        pad_token_id=int(pad_token_id),
-        max_rows=max_rows,
-        max_tokens=max_tokens,
-        max_context=max_context,
+        input_ids=input_ids, positions=positions, attention_mask=mask, score_spans=spans,
+        row_meta=row_meta, width=width, logical_tokens=sum(lengths), pad_token_id=int(pad_token_id),
+        max_rows=max_rows, max_tokens=max_tokens, max_context=max_context,
     )
 
 
@@ -359,7 +344,10 @@ def pack_shared_prefix(
         if not isinstance(r, Row):
             raise LayoutError(f"expected Row, got {type(r).__name__}")
         prepped.append((r.length, _crop_row(r, max_context)))
+    return _pack_prepared(prepped, max_rows, max_context, max_width)
 
+
+def _pack_prepared(prepped, max_rows, max_context, max_width) -> PackedBatch:
     # Choose the shareable group: same question_id, >= 2 rows, common prefix >= 1.
     groups: dict[str, list[int]] = {}
     for i, (_, r) in enumerate(prepped):
@@ -373,6 +361,10 @@ def pack_shared_prefix(
         if pl >= 1 and (len(idxs), pl) > (len(group_idx), prefix_len):
             prefix_len, group_idx = pl, idxs
     shared = set(group_idx)
+    physical_width = sum(r.length for _, r in prepped) - max(0, len(shared) - 1) * prefix_len
+    if physical_width > max_width:
+        raise PackedTooWide(f"packed physical width {physical_width} exceeds max_width={max_width}")
+    logical_context = max((r.length for _, r in prepped), default=0)
 
     segments: list[list[int]] = []
     input_ids: list[int] = []
@@ -393,52 +385,22 @@ def pack_shared_prefix(
     for i in order:
         orig_len, r = prepped[i]
         seg_idx = len(segments)
-        if i in shared:
-            branch = r.token_ids[prefix_len:]
-            start, end = offset, offset + len(branch)
-            segments.append([start, end, prefix_len])
-            input_ids.extend(branch)
-            positions.extend(range(prefix_len, prefix_len + len(branch)))
-
-            def mapping(j: int, start: int = start) -> int:
-                return j if j < prefix_len else start + (j - prefix_len)
-
-        else:
-            start, end = offset, offset + r.length
-            segments.append([start, end, 0])
-            input_ids.extend(r.token_ids)
-            positions.extend(range(r.length))
-
-            def mapping(j: int, start: int = start) -> int:
-                return start + j
-
+        pl = prefix_len if i in shared else 0
+        branch = r.token_ids[pl:]
+        start, end = offset, offset + len(branch)
+        segments.append([start, end, pl])
+        input_ids.extend(branch)
+        positions.extend(range(pl, pl + len(branch)))
         offset = end
         row_segment.append(seg_idx)
+        def mapping(j):
+            return j if j < pl else start + j - pl
         sm = [[mapping(t - 1), mapping(t)] for t in range(r.score_start, r.score_end)]
         score_map.append(torch.tensor(sm, dtype=torch.int32).reshape(-1, 2))
-        meta.append(
-            RowMeta(
-                question_id=r.question_id,
-                option=r.option,
-                kind=r.kind,
-                gold=r.gold,
-                task=r.task,
-                cropped=r.cropped,
-                original_length=orig_len,
-                score_start=r.score_start,
-                score_end=r.score_end,
-                segment=seg_idx,
-            )
-        )
+        meta.append(_row_meta(r, orig_len, seg_idx))
 
-    physical_width = offset
-    if physical_width > max_width:
-        raise PackedTooWide(
-            f"packed physical width {physical_width} exceeds max_width={max_width}"
-        )
     seg_t = torch.tensor(segments, dtype=torch.int32).reshape(-1, 3)
     pos_t = torch.tensor(positions, dtype=torch.int32)
-    logical_context = int(pos_t.max().item()) + 1 if physical_width else 0
     if logical_context > max_context:
         raise LayoutError(
             f"logical context {logical_context} exceeds max_context={max_context}"
@@ -476,79 +438,51 @@ def plan_packed(
     """
     _check_limits(max_rows, max_context)
     row_cap = min(max_context, max_width)
-    prepped: list[tuple[int, Row]] = []
+    by_q: dict[str, list[Row]] = {}
     for r in rows:
         if not isinstance(r, Row):
             raise LayoutError(f"expected Row, got {type(r).__name__}")
-        prepped.append((r.length, _crop_row(r, row_cap)))
-
-    by_q: dict[str, list[tuple[int, Row]]] = {}
-    for item in prepped:
-        by_q.setdefault(item[1].question_id, []).append(item)
+        by_q.setdefault(r.question_id, []).append(_crop_row(r, row_cap))
 
     batches: list[PackedBatch] = []
-    pending: list[tuple[int, Row]] = []
-
-    def flush() -> None:
-        nonlocal pending
-        if pending:
-            batches.append(
-                pack_shared_prefix(
-                    [r for _, r in pending],
-                    max_rows=max_rows,
-                    max_context=row_cap,
-                    max_width=max_width,
-                )
-            )
-            pending = []
-
-    for qid in by_q:
-        for chunk in _chunks(by_q[qid], max_rows):
+    pending: list[Row] = []
+    pending_batch = None
+    for group in by_q.values():
+        for chunk in _chunks(group, max_rows):
             candidate = pending + list(chunk)
-            fits = len(candidate) <= max_rows and (
-                max_tokens is None
-                or sum(r.length for _, r in candidate) <= max_tokens
-            )
-            if fits:
+            if len(candidate) <= max_rows and (
+                max_tokens is None or sum(r.length for r in candidate) <= max_tokens
+            ):
                 try:
-                    pack_shared_prefix(
-                        [r for _, r in candidate],
-                        max_rows=max_rows,
-                        max_context=row_cap,
-                        max_width=max_width,
-                    )
-                    pending = candidate
+                    packed = _pack_prepared([(r.length, r) for r in candidate],
+                                            max_rows, row_cap, max_width)
+                    pending, pending_batch = candidate, packed
                     continue
                 except PackedTooWide:
                     pass
-            flush()
+            if pending_batch is not None:
+                batches.append(pending_batch)
+            pending, pending_batch = [], None
             batches.extend(_pack_chunk(list(chunk), max_rows, row_cap, max_width, max_tokens))
-    flush()
+    if pending_batch is not None:
+        batches.append(pending_batch)
     return batches
 
 
 def _pack_chunk(
-    chunk: list[tuple[int, Row]],
+    chunk: list[Row],
     max_rows: int,
     max_context: int,
     max_width: int,
     max_tokens: int | None,
 ) -> list[PackedBatch]:
     """Pack one question chunk, splitting further to respect both budgets."""
-    if len(chunk) == 1 and max_tokens is not None and chunk[0][1].length > max_tokens:
-        orig_len, r = chunk[0]
-        chunk = [(orig_len, _crop_row(r, max_tokens))]
+    if len(chunk) == 1 and max_tokens is not None and chunk[0].length > max_tokens:
+        chunk = [_crop_row(chunk[0], max_tokens)]
     try:
-        if max_tokens is not None and sum(r.length for _, r in chunk) > max_tokens:
+        if max_tokens is not None and sum(r.length for r in chunk) > max_tokens:
             raise PackedTooWide(f"logical tokens exceed max_tokens={max_tokens}")
-        return [
-            pack_shared_prefix(
-                [r for _, r in chunk],
-                max_rows=max_rows,
-                max_context=max_context,
-                max_width=max_width,
-            )
-        ]
+        return [_pack_prepared([(r.length, r) for r in chunk], max_rows, max_context, max_width)]
     except PackedTooWide:
         if len(chunk) == 1:
             raise

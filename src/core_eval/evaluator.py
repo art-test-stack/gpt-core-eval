@@ -1,0 +1,855 @@
+"""E1 — the first functional ordinary CORE evaluator (contract C7; TODO §8 E1, §14).
+
+Public entry point:
+
+    evaluate(model, tokenizer, dataset, *, device, cap=None, max_rows=4,
+             max_context=258, strategy="ordinary", attention_backend="torch",
+             scoring="exact", strict=True, audit=False, rank_id=0,
+             world_size=1) -> EvalResult
+
+Pipeline (one evaluator, one scoring/result-assembly path for every batching
+degree — single-question and cross-question batching differ only in
+``max_rows``):
+
+1. ``dataset`` is one prepared dataset/config consumed through the D2/D3
+   runtime loader (:func:`core_eval.data.load_prepared`) — a
+   :class:`~core_eval.data.PreparedDataset`, an ``ArtifactRef``, a
+   ``(source, config)`` pair or a bare source path (config ``"full"``, or
+   ``cap16``/``cap500`` selected by ``cap``).
+2. The flattened prepared rows of this rank's questions are planned into
+   bounded ORDINARY batches with L1 :func:`core_eval.layout.plan_ordinary`
+   (<= ``max_rows`` rows per forward including expanded options, logical
+   context <= ``max_context`` and <= model capacity; oversize rows are
+   cropped and recorded, never silently skipped).
+3. Each batch is executed with ONE native trunk forward per batch through the
+   A1 :class:`~core_eval.model.ModelAdapter`
+   (:meth:`~core_eval.model.ModelAdapter.forward_hidden`); with
+   ``attention_backend="torch"`` the L1 C5 oracle
+   (:func:`core_eval.attention.shared_prefix_attn`) is substituted for the
+   native attention call (restored on normal and exceptional exit by the
+   adapter).  For ordinary right-padded batches the two are mathematically
+   equivalent (pads sit past every valid causal position), which the tests
+   verify; ``"native"`` runs the model's own attention.
+4. Scoring goes through S1 only: the selected predictor hidden states are
+   deduplicated, projected once per unique state by the native head contract
+   (:class:`core_eval.scoring.NativeHead` built from the adapter capabilities)
+   and reduced by :func:`core_eval.scoring.score_questions`
+   (``mode="exact"``) for mc/schema; LM questions are decided by
+   :func:`core_eval.scoring.lm_match` (greedy argmax match over the scored
+   span) reusing the same trunk forward — no repeat trunk.  All reductions
+   stay on device; the only host syncs are the final aggregate lists
+   (winners/correctness), never per-token ``.item()``/``.tolist()`` in the
+   timed path.
+5. Results are assembled per ACTUAL question/task IDs (questions split across
+   microbatches are reassembled through the
+   :func:`core_eval.layout.question_row_index` map): mc/schema winner =
+   lowest mean conditional NLL over the option's actual scored tokens, first
+   option wins an exact tie; lm = every scored token matched by the greedy
+   argmax.  Per-task accuracy ``a_t`` over evaluated questions, stock
+   centered score ``c_t = (a_t - b_t)/(1 - b_t)`` with ``b_t`` the manifest
+   random baseline (stored as a fraction), and ``CORE = mean_t(c_t)`` —
+   standard equal-task aggregation.
+
+Distributed: :func:`shard_question_ids` gives each rank a disjoint, stable
+set of question IDs (stride over the prepared question order — exactly the
+stock ``range(rank, len(data), world_size)`` dispatch); :func:`combine_results`
+performs the global aggregation from the actual per-task correct/evaluated
+counts (never an average of rank averages) and is correct for uneven and
+empty shards.  Audit mode (opt-in) captures per-question input identity,
+spans, selected logits/NLLs/winners and provenance, kept separate from the
+timed path; audit records are concatenated across ranks by
+:func:`combine_results` when requested.
+
+Eval mode is set for the whole run and the previous train/eval state is
+restored on normal AND exceptional exit.  The package never imports
+``transformers`` or GPT-Lab — the runtime stays model-agnostic; pass a
+:class:`~core_eval.model.ModelAdapter` as ``model`` for non-HF families.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from typing import Optional, Sequence
+
+import torch
+
+from . import data as D
+from .attention import shared_prefix_attn
+from .data import CONFIG_CAPS, LoadStats, PreparedDataset
+from .layout import (
+    MAX_LOGICAL_CONTEXT,
+    MAX_ROWS_PER_FORWARD,
+    plan_ordinary,
+    question_row_index,
+)
+from .model import ModelAdapter
+from .scoring import (
+    NativeHead,
+    OptionEvents,
+    QuestionSpec,
+    ScoringAudit,
+    lm_match,
+    score_questions,
+)
+
+__all__ = [
+    "EvaluatorError",
+    "TaskAggregate",
+    "ExecutionCounts",
+    "QuestionAudit",
+    "EvalResult",
+    "shard_question_ids",
+    "combine_results",
+    "evaluate",
+]
+
+
+class EvaluatorError(ValueError):
+    """Evaluator input violates the C7 contract."""
+
+
+# --------------------------------------------------------------------------- #
+# Result types (C7)                                                           #
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class TaskAggregate:
+    """Per-task aggregate from ACTUAL evaluated questions of this result."""
+
+    task: str
+    kind: str
+    n_evaluated: int    # denominator: questions actually scored
+    n_correct: int      # numerator: questions answered correctly
+    a_t: float          # accuracy = n_correct / n_evaluated (nan if none)
+    b_t: float          # stock random baseline from the manifest (fraction)
+    c_t: float          # centered score (a_t - b_t) / (1 - b_t)
+    N_t: int = 0        # full population from the manifest (informational)
+    n_selected: int = 0  # config selection size from the manifest
+
+
+@dataclass
+class ExecutionCounts:
+    """Actual execution counts (instrumented, not planned)."""
+
+    batches: int = 0           # planned batches
+    forwards: int = 0          # native trunk forwards executed
+    head_calls: int = 0        # head projection calls executed (S1 path + audit native head)
+    projected_states: int = 0  # unique predictor states projected (selected positions only)
+    attention_calls: int = 0   # substituted attention calls (torch backend)
+    rows: int = 0              # flattened rows executed
+    questions_evaluated: int = 0
+    questions_skipped: int = 0
+    cropped_rows: int = 0
+    logical_tokens: int = 0
+    max_width: int = 0         # max padded physical width (separate from logical context)
+
+
+@dataclass
+class QuestionAudit:
+    """Opt-in audit record for one evaluated question (kept off the timed path)."""
+
+    question_id: str
+    task: str
+    kind: str
+    gold: int
+    n_options: int
+    winner: int                  # mc/schema winning option; -1 for lm
+    correct: bool
+    option_scores: list[float]   # mean conditional NLL per option (lm: its single row)
+    score_spans: list[tuple[int, int]]
+    token_ids: list[list[int]]   # per option (effective, post-crop rows)
+    cropped: list[bool]
+    batch_rows: list[tuple[int, int]]  # (batch_idx, row_idx) per option
+    event_nlls: list[float]      # per scored token, in span order
+    greedy_tokens: list[int]     # per scored token, native argmax (lm decision trace)
+    selected_logits: Optional[list[list[float]]] = None  # per unique state, full vocab
+
+
+@dataclass
+class EvalResult:
+    """C7 result: aggregates + execution counts; audit only when requested."""
+
+    core: float
+    per_task: dict[str, TaskAggregate]  # task order = manifest order
+    counts: ExecutionCounts
+    audit: Optional[list[QuestionAudit]]
+    skipped: list[dict]   # explicit skip reporting (unscorable questions)
+    cropped: list[dict]   # explicit crop reporting (cropped rows)
+    warnings: list[str]
+    config: str
+    strategy: str
+    attention_backend: str
+    scoring: str
+    rank_id: int
+    world_size: int
+    load: dict            # loader provenance (fingerprint, cache hit, backend)
+
+
+# --------------------------------------------------------------------------- #
+# Distributed sharding (disjoint stable question IDs per rank)                #
+# --------------------------------------------------------------------------- #
+
+
+def shard_question_ids(
+    question_ids: Sequence[str], rank_id: int, world_size: int
+) -> list[str]:
+    """Stride-shard the prepared question order: rank ``r`` gets indices
+    ``r, r+world_size, ...`` — the stock ``range(rank, len(data), world_size)``
+    dispatch over stable question IDs.  Shards are disjoint and cover all IDs.
+    """
+    if world_size < 1 or not 0 <= rank_id < world_size:
+        raise EvaluatorError(
+            f"need 0 <= rank_id < world_size, got rank_id={rank_id}, world_size={world_size}"
+        )
+    return [q for i, q in enumerate(question_ids) if i % world_size == rank_id]
+
+
+# --------------------------------------------------------------------------- #
+# Dataset resolution                                                          #
+# --------------------------------------------------------------------------- #
+
+
+def _load_dataset(dataset, tokenizer, cap, max_context, strict, rank_id):
+    """Resolve ``dataset`` to a PreparedDataset through the D2/D3 runtime loader."""
+    warnings: list[str] = []
+    if isinstance(dataset, PreparedDataset):
+        ds = dataset
+        config = ds.config or "full"
+        if cap is not None:
+            want = CONFIG_CAPS.get(config)
+            want = -1 if want is None else int(want)
+            if int(cap) != want:
+                msg = f"cap {cap} incompatible with config {config!r} (stock max_per_task={want})"
+                if strict:
+                    raise EvaluatorError(msg)
+                warnings.append(msg)
+        if not ds.task_table:
+            msg = (
+                "prepared dataset carries no manifest task table; load it via "
+                "core_eval.data.load_prepared (or pass (source, config))"
+            )
+            if strict:
+                raise EvaluatorError(msg)
+            warnings.append(msg)
+        load = {"source": ds.source, "fingerprint": "", "cache_hit": None, "reader_backend": "given"}
+        return ds, config, warnings, load
+
+    stats = LoadStats()
+    if isinstance(dataset, D.ArtifactRef):
+        source, config = dataset.root, dataset.config
+    elif (
+        isinstance(dataset, (tuple, list))
+        and len(dataset) == 2
+        and isinstance(dataset[0], (str, os.PathLike))
+    ):
+        source, config = dataset[0], str(dataset[1])
+    else:
+        source, config = dataset, None
+    if config is None:
+        # bare source: select the stock config from cap (cap16/cap500/full)
+        config = {16: "cap16", 500: "cap500"}.get(int(cap), "full") if cap is not None else "full"
+    ds = D.load_prepared(
+        source, config, tokenizer=tokenizer, max_context=max_context, cap=cap,
+        rank_id=rank_id, stats=stats,
+    )
+    load = {
+        "source": str(source),
+        "config": config,
+        "fingerprint": stats.fingerprint,
+        "cache_hit": stats.cache_hit,
+        "reader_backend": stats.backend,
+        "parquet_rows_read": stats.parquet_rows_read,
+        "tokenize_calls": stats.tokenize_calls,
+    }
+    return ds, config, warnings, load
+
+
+def _native_head(adapter: ModelAdapter, compute_dtype: torch.dtype) -> NativeHead:
+    """Build the C6 native head contract from the C4 adapter (never guessed)."""
+    lm_head = getattr(adapter.model, "lm_head", None)
+    if lm_head is None or not hasattr(lm_head, "weight"):
+        raise EvaluatorError("model has no lm_head.weight; the C4 adapter requires one")
+    output_dtype = torch.float64 if compute_dtype == torch.float64 else torch.float32
+    return NativeHead(
+        weight=lm_head.weight,
+        bias=getattr(lm_head, "bias", None),
+        valid_vocab=adapter.vocab_size,
+        compute_dtype=compute_dtype,
+        output_dtype=output_dtype,
+        softcap=adapter.capabilities.logits_softcap,
+    ).validate()
+
+
+def _question_order(ds: PreparedDataset) -> list[str]:
+    """Question IDs in first-appearance (prepared = stock task/row) order."""
+    seen: dict[str, None] = {}
+    for q in ds.question_ids:
+        seen.setdefault(q, None)
+    return list(seen)
+
+
+# --------------------------------------------------------------------------- #
+# Ordinary run                                                                #
+# --------------------------------------------------------------------------- #
+
+
+def _run_ordinary(
+    adapter: ModelAdapter,
+    head: NativeHead,
+    rows,
+    *,
+    device: torch.device,
+    max_rows: int,
+    max_context: int,
+    pad_token_id: int,
+    attention_backend: str,
+    audit: bool,
+):
+    """Plan, execute and score all ordinary batches of this rank.
+
+    Returns ``(option_records, lm_records, skipped, cropped, counts,
+    audit_parts, batch_logits)``.  ``option_records`` are
+    ``(question_id, option, kind, score_tensor)`` and ``lm_records`` are
+    ``(question_id, match_tensor, greedy_tensor)`` — everything stays on
+    device until the final aggregate sync in :func:`evaluate`.
+    """
+    batches = plan_ordinary(rows, max_rows=max_rows, max_context=max_context, pad_token_id=pad_token_id)
+    for b in batches:  # never silently disable a limit
+        if b.n_rows > max_rows or b.width > max_context:
+            raise EvaluatorError(
+                f"planned batch violates bounds: rows={b.n_rows}>{max_rows} or width={b.width}>{max_context}"
+            )
+    qindex = question_row_index(batches)
+
+    op = shared_prefix_attn if attention_backend == "torch" else None
+    scoring_audit = ScoringAudit()
+    option_records: list[tuple[str, int, str, torch.Tensor]] = []
+    lm_records: list[tuple[str, torch.Tensor, torch.Tensor]] = []
+    skipped: list[dict] = []
+    cropped: list[dict] = []
+    audit_parts: dict[str, dict] = {}
+    batch_logits: dict[int, torch.Tensor] = {}
+    counts = ExecutionCounts(batches=len(batches))
+    unscorable_qids: set[str] = set()
+    trunk_before = adapter.stats.trunk_calls
+    attn_before = len(adapter.stats.attention_calls)
+
+    for bi, batch in enumerate(batches):
+        B, W = batch.input_ids.shape
+        sel_r: list[int] = []
+        sel_c: list[int] = []
+        row_slice: dict[int, tuple[int, int]] = {}
+        for r, m in enumerate(batch.row_meta):
+            if m.cropped:
+                cropped.append({
+                    "question_id": m.question_id, "option": m.option, "task": m.task,
+                    "original_length": m.original_length, "batch": bi, "row": r, "padded_width": W,
+                })
+            if m.score_end <= m.score_start:
+                unscorable_qids.add(m.question_id)
+                continue
+            a = len(sel_r)
+            for t in range(m.score_start, m.score_end):
+                sel_r.append(r)
+                sel_c.append(t - 1)  # the predictor of token t is t-1
+            row_slice[r] = (a, len(sel_r))
+        if not sel_r:
+            continue  # nothing scorable in this batch: no forward, no head
+        counts.rows += B
+        counts.logical_tokens += batch.logical_tokens
+        counts.max_width = max(counts.max_width, batch.width)
+
+        ids = batch.input_ids.to(device).long()
+        pos = batch.positions.to(device).long()
+        rows_t = torch.tensor(sel_r, dtype=torch.long, device=device)
+        cols_t = torch.tensor(sel_c, dtype=torch.long, device=device)
+        targets = ids[rows_t, cols_t + 1]  # (S,) actual scored target tokens
+
+        out = adapter.forward_hidden(ids, positions=pos, attention_op=op)
+        hidden = out.hidden  # (B, W, D): ONE native trunk forward per batch
+        sel_hidden = hidden[rows_t, cols_t]  # (S, D) selected predictor states
+        keys = rows_t * W + cols_t
+        uniq, inverse = torch.unique(keys, return_inverse=True)
+        # first occurrence of each unique key -> deduplicated predictor states
+        # (float scatter: exact for indices < 2**24, MPS-safe)
+        n_sel = sel_hidden.shape[0]
+        firstf = torch.full((uniq.numel(),), float(n_sel), dtype=torch.float32, device=device)
+        firstf.scatter_reduce_(
+            0, inverse, torch.arange(n_sel, dtype=torch.float32, device=device), reduce="amin"
+        )
+        hidden_u = sel_hidden[firstf.to(torch.long)]  # (U, D) unique predictor states
+
+        # group this batch's scorable rows by question (appearance order)
+        groups: dict[str, list[int]] = {}
+        for r in row_slice:
+            groups.setdefault(batch.row_meta[r].question_id, []).append(r)
+
+        specs: list[QuestionSpec] = []
+        rec_meta: list[tuple[str, int, str]] = []  # (qid, option, kind) aligned with flat (spec, option)
+        lm_parts: list[tuple[str, int, torch.Tensor]] = []  # (qid, row, events)
+        audit_slices: list[tuple[str, int, int]] = []  # (qid, off, n) into event_scores
+        ev_off = 0
+        for qid, members in groups.items():
+            opts: list[OptionEvents] = []
+            for r in members:
+                m = batch.row_meta[r]
+                a, b = row_slice[r]
+                ev = torch.stack([inverse[a:b], targets[a:b]], dim=1)
+                opts.append(OptionEvents(option=m.option, events=ev))
+                rec_meta.append((qid, m.option, m.kind))
+                if m.kind == "lm":
+                    lm_parts.append((qid, r, ev))
+                audit_slices.append((qid, ev_off, b - a))
+                ev_off += b - a
+            specs.append(QuestionSpec(question_id=qid, options=tuple(opts)))
+
+        res = score_questions(hidden_u, head, specs, mode="exact", audit=scoring_audit)
+        counts.head_calls += 1
+        counts.projected_states += int(hidden_u.shape[0])
+        flat_scores = [sc for qscores in res.option_scores for sc in qscores]
+        for (qid, opt, kind), sc in zip(rec_meta, flat_scores):
+            option_records.append((qid, opt, kind, sc.reshape(1)))
+
+        if lm_parts:
+            lm_pairs = torch.cat([p[2] for p in lm_parts], dim=0)
+            match = lm_match(hidden_u, head, lm_pairs)  # one more head projection; NO repeat trunk
+            counts.head_calls += 1
+            counts.projected_states += int(hidden_u.shape[0])
+            off = 0
+            for qid, r, ev in lm_parts:
+                lm_records.append((qid, match[off : off + ev.shape[0]], ev[:, 0]))
+                off += ev.shape[0]
+
+        if audit:
+            native_logits = adapter.head(hidden_u)  # native selected-position head (audit only)
+            counts.head_calls += 1
+            counts.projected_states += int(hidden_u.shape[0])
+            batch_logits[bi] = native_logits
+            greedy = native_logits.argmax(dim=-1)
+            event_scores = scoring_audit.event_scores
+            for qid, members in groups.items():
+                part = audit_parts.setdefault(
+                    qid, {"batch_rows": [], "spans": [], "options": [], "cropped": [],
+                          "nlls": [], "greedy": [], "logit_rows_by_batch": []})
+                for r in members:
+                    m = batch.row_meta[r]
+                    a, b = row_slice[r]
+                    part["batch_rows"].append((bi, r))
+                    part["spans"].append((m.score_start, m.score_end))
+                    part["options"].append(m.option)
+                    part["cropped"].append(m.cropped)
+                    part["logit_rows_by_batch"].append((bi, sorted({int(s) for s in inverse[a:b]})))
+                    if m.kind == "lm":
+                        part["greedy"].extend(int(g) for g in greedy[inverse[a:b]])
+            if event_scores is not None:
+                for qid, off, n in audit_slices:
+                    audit_parts[qid]["nlls"].extend(float(x) for x in event_scores[off : off + n])
+
+    counts.forwards = adapter.stats.trunk_calls - trunk_before
+    counts.attention_calls = len(adapter.stats.attention_calls) - attn_before
+    counts.cropped_rows = len(cropped)
+    counts.questions_skipped = len(unscorable_qids)
+    for q in sorted(unscorable_qids):
+        skipped.append({"question_id": q, "reason": "unscorable: empty scored span after crop"})
+    option_records = [r for r in option_records if r[0] not in unscorable_qids]
+    lm_records = [r for r in lm_records if r[0] not in unscorable_qids]
+    return option_records, lm_records, skipped, cropped, counts, audit_parts, batch_logits, qindex, batches
+
+
+# --------------------------------------------------------------------------- #
+# Aggregation                                                                 #
+# --------------------------------------------------------------------------- #
+
+
+def _centered(a_t: float, b_t: float) -> float:
+    denom = 1.0 - b_t
+    if denom == 0.0:
+        return float("nan")
+    return (a_t - b_t) / denom
+
+
+def _aggregate(
+    outcomes: dict[str, tuple[str, str, int, bool, int]],
+    ds: PreparedDataset,
+    warnings: list[str],
+    strict: bool,
+) -> dict[str, TaskAggregate]:
+    """Per-task aggregates from actual per-question outcomes.
+
+    ``outcomes``: question_id -> (task, kind, gold, correct, winner).
+    Task order follows the manifest task table.
+    """
+    table = ds.task_table or []
+    table_by_task = {str(t["task"]): t for t in table}
+    row_tasks: list[str] = []
+    for _q, (task, _kind, _gold, _ok, _w) in outcomes.items():
+        if task not in row_tasks:
+            row_tasks.append(task)
+    if strict and table:
+        missing = [t for t in row_tasks if t not in table_by_task]
+        if missing:
+            raise EvaluatorError(
+                f"prepared rows reference tasks missing from the manifest task table: {missing}"
+            )
+    per_task: dict[str, TaskAggregate] = {}
+    if table:
+        ordered = [str(t["task"]) for t in table if str(t["task"]) in row_tasks]
+        ordered += [t for t in row_tasks if t not in ordered]
+    else:
+        ordered = row_tasks
+    for task in ordered:
+        qs = [q for q, o in outcomes.items() if o[0] == task]
+        n_eval = len(qs)
+        n_correct = sum(1 for q in qs if outcomes[q][3])
+        a_t = n_correct / n_eval if n_eval else float("nan")
+        if table and task in table_by_task:
+            entry = table_by_task[task]
+            b_t = float(entry.get("random_baseline", 0.0))
+            N_t = int(entry.get("N_t", 0))
+            n_sel = int(entry.get("n_selected", n_eval))
+            kind = str(entry.get("type", outcomes[qs[0]][1] if qs else ""))
+        else:
+            if strict:
+                raise EvaluatorError(
+                    f"task {task!r} has no manifest entry; cannot take its random baseline"
+                )
+            b_t, N_t, n_sel = 0.0, 0, n_eval
+            kind = outcomes[qs[0]][1] if qs else ""
+            warnings.append(f"task {task!r} missing from manifest task table; b_t=0 assumed")
+        c_t = _centered(a_t, b_t) if n_eval else float("nan")
+        per_task[task] = TaskAggregate(
+            task=task, kind=kind, n_evaluated=n_eval, n_correct=n_correct,
+            a_t=a_t, b_t=b_t, c_t=c_t, N_t=N_t, n_selected=n_sel,
+        )
+    return per_task
+
+
+def _core(per_task: dict[str, TaskAggregate]) -> float:
+    """Standard equal-task CORE = mean of c_t over tasks actually evaluated."""
+    vals = [t.c_t for t in per_task.values() if t.n_evaluated > 0]
+    if not vals:
+        return float("nan")
+    return sum(vals) / len(vals)
+
+
+# --------------------------------------------------------------------------- #
+# Public evaluator                                                            #
+# --------------------------------------------------------------------------- #
+
+
+def evaluate(
+    model,
+    tokenizer,
+    dataset,
+    *,
+    device,
+    cap=None,
+    max_rows: int = MAX_ROWS_PER_FORWARD,
+    max_context: int = MAX_LOGICAL_CONTEXT,
+    strategy: str = "ordinary",
+    attention_backend: str = "torch",
+    scoring: str = "exact",
+    strict: bool = True,
+    audit: bool = False,
+    rank_id: int = 0,
+    world_size: int = 1,
+) -> EvalResult:
+    """Evaluate an in-memory causal LM on one prepared CORE dataset/config.
+
+    See the module docstring for the full contract.  ``model`` is an
+    already-in-memory model (HF-style, or a ready
+    :class:`~core_eval.model.ModelAdapter` for other families);
+    ``tokenizer`` follows the stock protocol (``get_bos_token_id()``,
+    ``__call__(texts, prepend=bos)`` or HF-style).  ``dataset`` is consumed
+    through :func:`core_eval.data.load_prepared` unless it already is a
+    :class:`~core_eval.data.PreparedDataset`.
+    """
+    if strategy != "ordinary":
+        raise EvaluatorError(
+            f"strategy={strategy!r} is not implemented by E1; only 'ordinary' "
+            "(the packed strategy is E2 scope)"
+        )
+    if attention_backend not in ("torch", "native"):
+        raise EvaluatorError(f"attention_backend must be 'torch' or 'native', got {attention_backend!r}")
+    if scoring != "exact":
+        raise EvaluatorError(
+            f"scoring={scoring!r}: rank-only scoring needs options that share ONE predictor "
+            "state; ordinary rows keep per-option predictor states, so E1 runs scoring='exact' "
+            "(shared-state rank mode arrives with the packed strategy)"
+        )
+    if not isinstance(max_rows, int) or not 1 <= max_rows <= MAX_ROWS_PER_FORWARD:
+        raise EvaluatorError(f"max_rows must be in [1, {MAX_ROWS_PER_FORWARD}], got {max_rows!r}")
+    if not isinstance(max_context, int) or not 1 <= max_context <= MAX_LOGICAL_CONTEXT:
+        raise EvaluatorError(f"max_context must be in [1, {MAX_LOGICAL_CONTEXT}], got {max_context!r}")
+    if world_size < 1 or not 0 <= rank_id < world_size:
+        raise EvaluatorError(
+            f"need 0 <= rank_id < world_size, got rank_id={rank_id}, world_size={world_size}"
+        )
+    if cap is not None:
+        cap = int(cap)
+        if cap == -1:
+            cap = None
+
+    # -- adapter (already-in-memory model; no transformers/gpt-lab import) -- #
+    if isinstance(model, ModelAdapter):
+        adapter = model
+        if tokenizer is None:
+            tokenizer = adapter.tokenizer
+    else:
+        adapter = ModelAdapter(model, tokenizer, max_rows=max_rows)
+    if tokenizer is None:
+        raise EvaluatorError("a tokenizer is required (stock protocol: get_bos_token_id)")
+    dev = torch.device(device)
+    if adapter.device != dev:
+        adapter.model.to(dev)  # explicit device request
+
+    # -- one prepared dataset/config through the D2/D3 runtime loader ------- #
+    ds, config, warnings, load = _load_dataset(dataset, tokenizer, cap, max_context, strict, rank_id)
+
+    # -- strict coverage checks on the full prepared dataset ----------------- #
+    all_qids = _question_order(ds)
+    if strict and len(set(all_qids)) != len(all_qids):
+        dup = sorted({q for q in all_qids if all_qids.count(q) > 1})
+        raise EvaluatorError(f"duplicate question IDs in prepared dataset: {dup[:5]}")
+    row_tasks_all: list[str] = []
+    for t in ds.tasks:
+        if t not in row_tasks_all:
+            row_tasks_all.append(t)
+    if strict and ds.task_table:
+        selected = {
+            str(t["task"]) for t in ds.task_table if int(t.get("n_selected", 1)) > 0
+        }
+        missing_rows = sorted(selected - set(row_tasks_all))
+        if missing_rows:
+            raise EvaluatorError(
+                f"manifest tasks with selected rows missing from prepared data: {missing_rows}"
+            )
+
+    # -- rank shard: disjoint stable question IDs ----------------------------- #
+    shard = shard_question_ids(all_qids, rank_id, world_size)
+    shard_set = set(shard)
+    rows = [ds.row(i) for i in range(ds.n_rows) if ds.question_ids[i] in shard_set]
+
+    # -- context bound: laptop limit and actual model capacity ---------------- #
+    model_cap = int(adapter.capabilities.max_context)
+    ctx = min(int(max_context), model_cap)  # crops are recorded, never silent
+
+    bos = int(tokenizer.get_bos_token_id())
+    compute_dtype = next(adapter.model.parameters()).dtype
+    head = _native_head(adapter, compute_dtype)
+
+    # -- run with eval mode set and state restored on normal/exceptional exit - #
+    was_training = adapter.model.training
+    try:
+        adapter.model.eval()
+        with torch.no_grad():
+            (
+                option_records,
+                lm_records,
+                skipped,
+                cropped,
+                counts,
+                audit_parts,
+                batch_logits,
+                qindex,
+                batches,
+            ) = _run_ordinary(
+                adapter, head, rows,
+                device=dev, max_rows=max_rows, max_context=ctx,
+                pad_token_id=bos, attention_backend=attention_backend, audit=audit,
+            )
+    finally:
+        adapter.model.train(was_training)
+
+    # -- device-side result assembly (single aggregate sync at the end) ------ #
+    q_meta = {m.question_id: m for b in batches for m in b.row_meta}
+    eval_qids = [q for q in shard if any(r[0] == q for r in option_records) or any(r[0] == q for r in lm_records)]
+    outcomes: dict[str, tuple[str, str, int, bool, int]] = {}
+    if eval_qids:
+        q_index = {q: i for i, q in enumerate(eval_qids)}
+        Q = len(eval_qids)
+        mc_records = [r for r in option_records if r[2] in ("mc", "schema")]
+        if mc_records:
+            scores = torch.cat([r[3] for r in mc_records], dim=0).to(dev)
+            q_of = torch.tensor([q_index[r[0]] for r in mc_records], dtype=torch.long, device=dev)
+            opt_of = torch.tensor([r[1] for r in mc_records], dtype=torch.long, device=dev)
+            min_s = torch.full((Q,), float("inf"), dtype=scores.dtype, device=dev).scatter_reduce_(
+                0, q_of, scores, reduce="amin", include_self=True
+            )
+            tie = scores == min_s[q_of]
+            # first option wins an exact tie: min option index among tied minima
+            # (float scatter: exact for option indices < 2**24, MPS-safe)
+            big = float(torch.iinfo(torch.int32).max)
+            opt_minf = torch.full((Q,), big, dtype=torch.float32, device=dev).scatter_reduce_(
+                0, q_of[tie], opt_of[tie].to(torch.float32), reduce="amin", include_self=True
+            )
+            winners = opt_minf.to(torch.long).tolist()
+            for qi, q in enumerate(eval_qids):
+                m = q_meta.get(q)
+                if m is not None and m.kind in ("mc", "schema"):
+                    outcomes[q] = (m.task, m.kind, m.gold, winners[qi] == m.gold, winners[qi])
+        if lm_records:
+            m_all = torch.cat([r[1] for r in lm_records], dim=0).to(torch.float32).to(dev)
+            q_of_lm = torch.tensor([q_index[r[0]] for r in lm_records], dtype=torch.long, device=dev)
+            allm = torch.ones((Q,), dtype=torch.float32, device=dev).scatter_reduce_(
+                0, q_of_lm, m_all, reduce="amin", include_self=True
+            )
+            lm_ok = (allm == 1.0).tolist()
+            for qi, q in enumerate(eval_qids):
+                m = q_meta.get(q)
+                if m is not None and m.kind == "lm":
+                    outcomes[q] = (m.task, m.kind, m.gold, bool(lm_ok[qi]), -1)
+
+    counts.questions_evaluated = len(outcomes)
+    per_task = _aggregate(outcomes, ds, warnings, strict)
+    core = _core(per_task)
+
+    # -- optional audit records (separate from the timed path) ---------------- #
+    audit_records: Optional[list[QuestionAudit]] = None
+    if audit:
+        score_by_q: dict[str, list[tuple[int, float]]] = {}
+        for qid, opt, _kind, sc in option_records:
+            score_by_q.setdefault(qid, []).append((opt, float(sc.reshape(()).item())))
+        audit_records = []
+        for q in eval_qids:
+            m = q_meta.get(q)
+            if m is None:
+                continue
+            part = audit_parts.get(q, {})
+            opts = sorted(score_by_q.get(q, []))
+            oc = outcomes.get(q, (m.task, m.kind, m.gold, False, -1))
+            tok_ids: list[list[int]] = []
+            spans: list[tuple[int, int]] = []
+            cropped_flags: list[bool] = []
+            for (bi, r) in part.get("batch_rows", []):
+                b = batches[bi]
+                mm = b.row_meta[r]
+                L = int(b.attention_mask[r].sum().item())
+                tok_ids.append(b.input_ids[r, :L].tolist())
+                spans.append((mm.score_start, mm.score_end))
+                cropped_flags.append(mm.cropped)
+            sel_logits = None
+            entries = part.get("logit_rows_by_batch", [])
+            if entries:
+                parts = []
+                for bi_l, rows_l in entries:
+                    bl = batch_logits[bi_l]
+                    parts.append(bl[torch.tensor(rows_l, dtype=torch.long, device=bl.device)])
+                sel_logits = torch.cat(parts, dim=0).tolist()
+            audit_records.append(
+                QuestionAudit(
+                    question_id=q, task=m.task, kind=m.kind, gold=m.gold,
+                    n_options=len(opts), winner=oc[4], correct=oc[3],
+                    option_scores=[s for _, s in opts],
+                    score_spans=spans, token_ids=tok_ids, cropped=cropped_flags,
+                    batch_rows=part.get("batch_rows", []),
+                    event_nlls=list(part.get("nlls", [])),
+                    greedy_tokens=list(part.get("greedy", [])),
+                    selected_logits=sel_logits,
+                )
+            )
+
+    return EvalResult(
+        core=core,
+        per_task=per_task,
+        counts=counts,
+        audit=audit_records,
+        skipped=skipped,
+        cropped=cropped,
+        warnings=warnings,
+        config=config,
+        strategy="ordinary",
+        attention_backend=attention_backend,
+        scoring="exact",
+        rank_id=rank_id,
+        world_size=world_size,
+        load=load,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Distributed global aggregation (from actual counts, never rank averages)    #
+# --------------------------------------------------------------------------- #
+
+
+def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> EvalResult:
+    """Combine per-rank :class:`EvalResult`s into the global result.
+
+    Global per-task ``n_correct``/``n_evaluated`` are SUMMED across ranks and
+    ``a_t``/``c_t``/``CORE`` recomputed from those totals — never an average of
+    rank averages — so uneven and empty shards are handled correctly.  Audit
+    records (when present on every rank) are concatenated across ranks.
+    """
+    if not results:
+        raise EvaluatorError("combine_results needs at least one EvalResult")
+    base = results[0]
+    for r in results:
+        for f in ("config", "strategy", "attention_backend", "scoring", "world_size"):
+            if getattr(r, f) != getattr(base, f):
+                raise EvaluatorError(
+                    f"cannot combine results with differing {f}: "
+                    f"{getattr(r, f)!r} vs {getattr(base, f)!r}"
+                )
+    if strict:
+        ranks = sorted(r.rank_id for r in results)
+        if len(set(ranks)) != len(ranks):
+            raise EvaluatorError(f"duplicate rank_id in results: {ranks}")
+
+    counts = ExecutionCounts()
+    for r in results:
+        c = r.counts
+        for f in ("batches", "forwards", "head_calls", "projected_states", "attention_calls",
+                  "rows", "questions_evaluated", "questions_skipped", "cropped_rows",
+                  "logical_tokens"):
+            setattr(counts, f, getattr(counts, f) + getattr(c, f))
+        counts.max_width = max(counts.max_width, c.max_width)
+
+    task_order: list[str] = list(base.per_task.keys())
+    totals: dict[str, dict] = {}
+    for r in results:
+        for task, ta in r.per_task.items():
+            if task not in totals:
+                totals[task] = {"task": task, "kind": ta.kind, "n_evaluated": 0, "n_correct": 0,
+                                "b_t": ta.b_t, "N_t": ta.N_t, "n_selected": ta.n_selected}
+                if task not in task_order:
+                    task_order.append(task)
+            totals[task]["n_evaluated"] += ta.n_evaluated
+            totals[task]["n_correct"] += ta.n_correct
+    per_task: dict[str, TaskAggregate] = {}
+    for task in task_order:
+        t = totals[task]
+        n_eval, n_correct = t["n_evaluated"], t["n_correct"]
+        a_t = n_correct / n_eval if n_eval else float("nan")
+        per_task[task] = TaskAggregate(
+            task=task, kind=t["kind"], n_evaluated=n_eval, n_correct=n_correct,
+            a_t=a_t, b_t=t["b_t"], c_t=_centered(a_t, t["b_t"]) if n_eval else float("nan"),
+            N_t=t["N_t"], n_selected=t["n_selected"],
+        )
+
+    audit = None
+    if any(r.audit is not None for r in results):
+        if strict and any(r.audit is None for r in results):
+            raise EvaluatorError("cannot combine: some ranks have audit records and some do not")
+        audit = [rec for r in results for rec in (r.audit or [])]
+        audit.sort(key=lambda rec: rec.question_id)
+    skipped = [s for r in results for s in r.skipped]
+    cropped = [c for r in results for c in r.cropped]
+    warnings = [w for r in results for w in r.warnings]
+    return EvalResult(
+        core=_core(per_task),
+        per_task=per_task,
+        counts=counts,
+        audit=audit,
+        skipped=skipped,
+        cropped=cropped,
+        warnings=warnings,
+        config=base.config,
+        strategy=base.strategy,
+        attention_backend=base.attention_backend,
+        scoring=base.scoring,
+        rank_id=-1,
+        world_size=base.world_size,
+        load=base.load,
+    )

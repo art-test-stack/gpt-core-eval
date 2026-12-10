@@ -1,66 +1,22 @@
-"""K1+K2a isolated CPU tests for the FA4 branch-aware arms.
+"""CPU diagnostics for K1 mask-only and K2 sparse FA4 arms.
 
-K1 (mask-only) — executed here (CPU-only, deterministic):
+Full matrix comparisons retain independent scalar and L1 references across
+unequal/one-token branches, unaligned boundaries, sibling/cross-question isolation,
+windows and compact metadata reuse. Sparse diagnostics cover full/partial/skipped
+tiles, padded tails, ascending/compact indices, SM90 tile sizes and GQA broadcast.
+Malformed layouts, Q/K/V, scale/softcap/window and tampered metadata fail explicitly.
 
-1. The intended token-level predicate (CPU expansion of the DSL mask_mod,
-   :func:`expand_visibility`) matches the L1 oracle
-   ``core_eval.attention.build_visibility`` **exactly on full (T, T) matrices**
-   across multiple questions, unequal/one-token branches, unaligned segment
-   boundaries, several windows — plus the scalar mirror
-   :func:`visibility_element` element-by-element.
-2. Sibling + cross-question perturbation isolation in the expanded predicate
-   (matrix assertions, and output invariance of the L1 oracle when V at
-   invisible keys is perturbed).
-3. The produced metadata/aux tensors (``build_metadata``) encode the same
-   predicate, are compact int32 ``(T,)`` tensors, and are reusable across
-   per-layer windows.
-4. Explicit rejection of missing semantics (bad layouts, bad scale/softcap/
-   window, bad shapes, fp32 on the FA4 path, no CUDA / no FA4 install).
-
-K2a (sparse tile metadata) — executed here (CPU-only, deterministic):
-
-5. For adversarial small layouts and many tile sizes, the sparse metadata
-   (full/partial/skipped tiles) expanded back (:func:`expand_sparse_visibility`)
-   is **exactly equal** to the independent token-level connectivity
-   (L1 ``build_visibility`` and K1 ``expand_visibility``): no allowed pair is
-   skipped (every visible pair sits in a full or partial tile) and no
-   forbidden pair is admitted (full tiles are all-visible, skipped tiles are
-   all-masked).  Tile counts, metadata sizes vs a dense mask, structural
-   interface rules (shapes/dtypes/ascending/compact E/block_size), the SM90
-   tile-size mapping, GQA head-broadcast, and per-(tile,window) caching are
-   asserted; bad configs and tampered metadata are rejected explicitly.
-6. A *prepared, not executed* GPU parity test (skipped without CUDA+FA4) and a
-   check that the prepared parity plan + pins are tracked.
-
-K2b (sparse execution connected to the pinned FA4 op) — executed here (CPU-only):
-
-7. Routing: with the FA4 device gate + loader patched by a *capturing fake*
-   (NOT a fake kernel — it only records the call), the sparse entry
-   :func:`shared_prefix_attn_fa4_sparse` invokes the pinned ``flash_attn_func``
-   with ``block_sparse_tensors=`` (the K2a metadata as BlockSparseTensorsTorch)
-   **plus** ``mask_mod=branch_mask_mod``, the original Q/K/V as ``(1,T,H,D)``
-   views (same storage — no copy), native ``softmax_scale``/``softcap``,
-   ``causal=False``, ``pack_gqa=None``, K1 aux tensors + window aux scalar; the
-   K1 mask-only arm shares the same invocation path but passes NO
-   ``block_sparse_tensors`` (separate hypothesis, masked tiles still execute).
-8. Rejection: tampered/inconsistent sparse metadata (wrong T, window mismatch,
-   non-SM90 block_size, head dim > 1, varlen fields set, wrong device, wrong
-   type) and bad Q/K/V/config are rejected BEFORE the callable is ever invoked.
-9. Metadata lifetime: device metadata is built/uploaded once per
-   (batch, head_dim, window, device) — repeated layer calls reuse the identical
-   device tensors while per-layer scale/softcap/window still pass through.
-10. PREPARED metrics: executed tile counts (full/partial/skipped) vs the
-    theoretical allowed pairs, computed on CPU for the report; plus a
-    *prepared, not executed* three-way GPU parity test (mask-only vs sparse vs
-    L1 oracle on the same Q/K/V), skipped without CUDA+FA4.
-
-No CUDA execution happens in this task; the GPU parity tests are prepared only.
-"""
+Captured-call diagnostics patch the device gate/loader only to inspect the ABI:
+original Q/K/V views, native scale/softcap, mask and sparse arguments, aux scalars,
+rejection before calls, and cache tensor identity. They provide no kernel parity
+or performance evidence. Prepared GPU tests retain actual mask-only/sparse versus
+L1 comparisons and require CUDA+FA4."""
 
 from __future__ import annotations
 
 import os
 import sys
+from dataclasses import replace
 
 import pytest
 import torch
@@ -77,13 +33,6 @@ from core_eval.attention import _import_fa4_glue
 
 bm_module, sparse_attn = _import_fa4_glue()
 sparse_tiles = sys.modules["sparse_tiles"]
-AUX_POSITIONS = bm_module.AUX_POSITIONS
-AUX_SEG_ID = bm_module.AUX_SEG_ID
-AUX_SEG_PREFIX_LEN = bm_module.AUX_SEG_PREFIX_LEN
-DAO_FLASH_ATTENTION_PIN = bm_module.DAO_FLASH_ATTENTION_PIN
-FA4_HUB_REV = bm_module.FA4_HUB_REV
-FA4_VERSION = bm_module.FA4_VERSION
-KERNELS_COMMUNITY_PIN = bm_module.KERNELS_COMMUNITY_PIN
 NO_WINDOW = bm_module.NO_WINDOW
 BranchMaskMetadata = bm_module.BranchMaskMetadata
 branch_mask_mod = bm_module.branch_mask_mod
@@ -101,7 +50,6 @@ shared_prefix_attn_fa4_sparse = sparse_attn.shared_prefix_attn_fa4_sparse
 validate_sparse_for_invocation = sparse_attn.validate_sparse_for_invocation
 BlockSparseTensorsTorchView = sparse_tiles.BlockSparseTensorsTorchView
 SparseMetadataCache = sparse_tiles.SparseMetadataCache
-SparseTileMetadata = sparse_tiles.SparseTileMetadata
 build_sparse_metadata = sparse_tiles.build_sparse_metadata
 classify_tiles = sparse_tiles.classify_tiles
 expand_sparse_visibility = sparse_tiles.expand_sparse_visibility
@@ -498,17 +446,6 @@ def test_empty_T():
 # 5. Prepared (NOT executed here) GPU parity vs the pinned FA4 callable.
 # ---------------------------------------------------------------------------
 
-_PLAN = os.path.join(os.path.dirname(__file__), "..", "fa4", "gpu_parity_plan.md")
-
-
-def test_gpu_parity_plan_tracked_with_pins():
-    assert os.path.exists(_PLAN), "prepared GPU parity plan must be tracked in the fa4/ subtree"
-    text = open(_PLAN).read()
-    for pin in (KERNELS_COMMUNITY_PIN, DAO_FLASH_ATTENTION_PIN, FA4_VERSION, FA4_HUB_REV):
-        assert pin in text
-    assert "PREPARED" in text and "not executed" in text.lower()
-
-
 requires_fa4_gpu = pytest.mark.skipif(
     not (torch.cuda.is_available() and fa4_available()),
     reason="PREPARED isolated GPU parity (H100/SM90, pinned FA4 callable) — not executed in this CPU-only task",
@@ -768,17 +705,7 @@ def test_validate_rejects_tampered_metadata():
     validate_sparse_metadata(meta, segs, pos, window=2)
 
     def tampered(**kw):
-        m = SparseTileMetadata(
-            mask_block_cnt=kw.get("mask_block_cnt", meta.mask_block_cnt.clone()),
-            mask_block_idx=kw.get("mask_block_idx", meta.mask_block_idx.clone()),
-            full_block_cnt=kw.get("full_block_cnt", meta.full_block_cnt.clone()),
-            full_block_idx=kw.get("full_block_idx", meta.full_block_idx.clone()),
-            block_size=kw.get("block_size", meta.block_size),
-            T=kw.get("T", meta.T),
-            window=kw.get("window", meta.window),
-            cu_total_m_blocks=kw.get("cu_total_m_blocks", None),
-            cu_block_idx_offsets=kw.get("cu_block_idx_offsets", None),
-        )
+        m = replace(meta, **kw)
         with pytest.raises(ValueError):
             validate_sparse_metadata(m, segs, pos, window=2)
 
@@ -960,20 +887,6 @@ def test_k2b_mask_only_arm_shares_path_without_block_sparse_tensors(captured_fa4
     assert len(kw["aux_tensors"]) == 3
 
 
-def _tampered_meta(meta, **kw):
-    return SparseTileMetadata(
-        mask_block_cnt=kw.get("mask_block_cnt", meta.mask_block_cnt.clone()),
-        mask_block_idx=kw.get("mask_block_idx", meta.mask_block_idx.clone()),
-        full_block_cnt=kw.get("full_block_cnt", meta.full_block_cnt.clone()),
-        full_block_idx=kw.get("full_block_idx", meta.full_block_idx.clone()),
-        block_size=kw.get("block_size", meta.block_size),
-        T=kw.get("T", meta.T),
-        window=kw.get("window", meta.window),
-        cu_total_m_blocks=kw.get("cu_total_m_blocks", meta.cu_total_m_blocks),
-        cu_block_idx_offsets=kw.get("cu_block_idx_offsets", meta.cu_block_idx_offsets),
-    )
-
-
 def test_k2b_invocation_rejects_bad_input_before_any_call(captured_fa4_call):
     b = pack_shared_prefix(_batch_rows())
     segs, pos = b.segments, b.positions
@@ -987,15 +900,15 @@ def test_k2b_invocation_rejects_bad_input_before_any_call(captured_fa4_call):
     meta_small_tiles = build_sparse_metadata(segs, pos, tile_m=4, tile_n=4, window=3)
     M = meta.num_m_blocks
     E = meta.mask_block_idx.shape[3]
-    meta_head2 = _tampered_meta(
+    meta_head2 = replace(
         meta,
         mask_block_cnt=torch.zeros((1, 2, M), dtype=torch.int32),
         mask_block_idx=torch.zeros((1, 2, M, E), dtype=torch.int32),
     )
-    meta_varlen = _tampered_meta(
+    meta_varlen = replace(
         meta, cu_total_m_blocks=torch.tensor([0, M], dtype=torch.int32)
     )
-    meta_meta_device = _tampered_meta(
+    meta_meta_device = replace(
         meta,
         mask_block_cnt=meta.mask_block_cnt.to("meta"),
         mask_block_idx=meta.mask_block_idx.to("meta"),

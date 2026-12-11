@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from types import SimpleNamespace
+from time import perf_counter
 
 import torch
 import torch.nn.functional as F
@@ -146,19 +147,27 @@ def _matched_batches(dataset, geometry, packed, context, max_rows, pad):
         raise EvaluatorError("incomplete or duplicate native reference membership")
 
 
-def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=False):
+def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=False, profile=False):
     """Use native full forwards and CE, retaining vocabulary logits for one batch.
 
     Questions retain prepared order. Options may span ordinary microbatches, and
     one unscorable option excludes its whole question from the denominator.
+    CPU profiling uses host wall time; the native forward phase includes its
+    full head. Other devices return no phases. Profiling adds no forwards or
+    timing hooks to the default path.
     """
     model, device = adapter.model, adapter.device
+    profile = profile and device.type == "cpu"
+    phase_seconds = dict.fromkeys(("collation_layout", "input_lowering_transfer",
+        "forward_attention_and_head", "output_scoring", "result_collection"), 0.0) if profile else None
     if getattr(model.config, "model_type", None) != "llama":
         raise EvaluatorError("native benchmark reference requires an HF Llama model")
     if not 1 <= max_rows <= MAX_ROWS_PER_FORWARD or not 1 <= max_context <= MAX_LOGICAL_CONTEXT:
         raise EvaluatorError("native reference row/context budget exceeds supported bounds")
     context = min(max_context, int(adapter.capabilities.max_context))
     max_rows = min(max_rows, adapter.max_rows or max_rows)
+    if profile:
+        phase_start = perf_counter()
     pad_token_id = get_pad_token_id(adapter.tokenizer)
     groups = {}
     for row in dataset.rows():
@@ -167,6 +176,8 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
     outcomes, skipped, cropped = {}, [], []
     records = [] if audit else None
     warnings = []
+    if profile:
+        phase_seconds["collation_layout"] += perf_counter() - phase_start
 
     def count_head(_module, inputs, _output):
         counts.head_calls += 1
@@ -177,6 +188,8 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
     try:
         with adapter.eval_mode(), torch.no_grad():
             for question_id, rows in groups.items():
+                if profile:
+                    phase_start = perf_counter()
                 batches, pending = [], []
                 for row in _reference_rows(rows, context):
                     if pending and (len(pending) == max_rows or
@@ -197,6 +210,8 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
                                 task=meta.task, original_length=meta.original_length,
                                 batch=bi, row=r, padded_width=batch.width))
                 first = rows[0]
+                if profile:
+                    phase_seconds["collation_layout"] += perf_counter() - phase_start
                 if unscorable:
                     skipped.append(dict(question_id=question_id, task=first.task,
                                         reason="unscorable: empty scored span after crop"))
@@ -205,17 +220,27 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
                 event_nlls, greedy_tokens = [], []
                 lm_correct = True
                 for bi, batch in enumerate(batches, offset):
+                    if profile:
+                        phase_start = perf_counter()
                     ids = batch.input_ids.to(device=device, dtype=torch.long)
-                    logits = model(input_ids=ids,
-                        attention_mask=batch.attention_mask.to(device),
-                        position_ids=batch.positions.to(device=device, dtype=torch.long),
+                    mask = batch.attention_mask.to(device)
+                    positions = batch.positions.to(device=device, dtype=torch.long)
+                    if profile:
+                        phase_seconds["input_lowering_transfer"] += perf_counter() - phase_start
+                        phase_start = perf_counter()
+                    logits = model(input_ids=ids, attention_mask=mask, position_ids=positions,
                         use_cache=False, return_dict=True).logits
+                    if profile:
+                        phase_seconds["forward_attention_and_head"] += perf_counter() - phase_start
                     counts.forwards += 1
                     counts.rows += batch.n_rows
+                    counts.physical_tokens += ids.numel()
                     counts.logical_tokens += batch.logical_tokens
                     counts.unique_tokens += batch.logical_tokens
                     counts.max_width = max(counts.max_width, batch.width)
                     for r, meta in enumerate(batch.row_meta):
+                        if profile:
+                            phase_start = perf_counter()
                         start, end = meta.score_start, meta.score_end
                         prediction_logits = logits[r, start - 1:end - 1].float()
                         targets = ids[r, start:end]
@@ -229,9 +254,13 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
                         counts.scoring_states += end - start
                         if meta.kind == "lm":
                             greedy = prediction_logits.argmax(dim=-1)
+                            counts.scoring_argmax += prediction_logits.shape[0]
                             lm_correct &= bool((greedy == targets).all())
                             if audit:
                                 greedy_tokens.extend(greedy.tolist())
+                        if profile:
+                            phase_seconds["output_scoring"] += perf_counter() - phase_start
+                            phase_start = perf_counter()
                         if audit:
                             length = int(batch.attention_mask[r].sum())
                             tokens.append(batch.input_ids[r, :length].tolist())
@@ -240,7 +269,11 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
                             traces.append((bi, r))
                             event_nlls.extend(nll.tolist())
                         del prediction_logits, nll
+                        if profile:
+                            phase_seconds["result_collection"] += perf_counter() - phase_start
                     del logits
+                if profile:
+                    phase_start = perf_counter()
                 winner = -1 if first.kind == "lm" else min(zip(scores, options))[1]
                 correct = lm_correct if first.kind == "lm" else winner == first.gold
                 outcomes[question_id] = (first.task, first.kind, first.gold, correct, winner)
@@ -252,8 +285,12 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
                         score_spans=spans, token_ids=tokens, cropped=flags,
                         batch_rows=traces, event_nlls=event_nlls, greedy_tokens=greedy_tokens,
                         option_ids=options))
+                if profile:
+                    phase_seconds["result_collection"] += perf_counter() - phase_start
     finally:
         hook.remove()
+    if profile:
+        phase_start = perf_counter()
     counts.questions_evaluated = len(outcomes)
     counts.questions_skipped = len(skipped)
     counts.cropped_rows = len(cropped)
@@ -278,12 +315,16 @@ def native_reference(adapter, dataset, *, max_rows=4, max_context=258, audit=Fal
         task = next(iter(remaining))
         raise EvaluatorError(f"task {task!r} has no manifest entry; cannot take its random baseline")
     core = sum(task.c_t for task in per_task.values()) / len(per_task) if per_task else float("nan")
-    return EvalResult(core=core, per_task=per_task, counts=counts,
+    result = EvalResult(core=core, per_task=per_task, counts=counts,
         audit=records, skipped=skipped, cropped=cropped, warnings=warnings,
         config=dataset.config or "full", strategy="ordinary", attention_backend="native",
         scoring="exact", rank_id=0, world_size=1,
         load={"source": dataset.source, "reader_backend": "given", "effective_context": context},
-        scoring_backend_detail={"backend": "torch", "impl": "native-full-head-ce"})
+        scoring_backend_detail={"backend": "torch", "impl": "native-full-head-ce"},
+        phase_seconds=phase_seconds)
+    if profile:
+        phase_seconds["result_collection"] += perf_counter() - phase_start
+    return result
 
 
 def shape_matched_native_nll(adapter, dataset, result, *, max_rows, max_context, pad_token_id, geometry):

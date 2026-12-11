@@ -1286,7 +1286,10 @@ def test_cpu_bf16_benchmark_matches_native(seed, kv_heads, tmp_path, monkeypatch
     if seed == 40 and kv_heads == 2:
         assert max(model_widths) <= 258 < max(attention_widths)
     report, = (tmp_path / "results").glob("*.json")
-    qualification = json.loads(report.read_text())["parity"]["per_arm"]
+    result = json.loads(report.read_text())
+    assert result["model"]["query_heads"] == 2
+    assert result["model"]["key_value_heads"] == kv_heads
+    qualification = result["parity"]["per_arm"]
     for arm in qualification.values():
         assert arm["nll_reference"] == "shape-matched-native"
         assert arm["max_token_nll_drift"] <= 1e-3
@@ -1435,3 +1438,88 @@ def test_native_reference_crop_requires_first_predictor(start, expected):
     cropped, = _reference_rows([row], 3)
     assert cropped.token_ids == (3, 4, 5)
     assert (cropped.score_start, cropped.score_end) == expected
+
+
+def test_benchmark_quality_uses_actual_sample_and_population_counts():
+    from types import SimpleNamespace
+    from benchmarks.run import _quality_summary
+    from core_eval.evaluator import TaskAggregate, weighted_core_alpha
+
+    tasks = {
+        "a": TaskAggregate("a", "multiple_choice", 1, 1, 1., 0., 1., 10, 2),
+        "b": TaskAggregate("b", "multiple_choice", 3, 0, 0., 0., 0., 30, 3),
+    }
+    result = SimpleNamespace(per_task=tasks, core=.5, selection="stock",
+        load={"selected_counts": {"a": 2, "b": 3}}, skipped=[{"task": "a"}, {"task": "c"}],
+        stratified=None, core_at_alpha=lambda alpha: weighted_core_alpha(tasks, alpha)[0])
+    table = [{"task": "c", "N_t": 5, "n_selected": 1}]
+    quality = _quality_summary(result, table)
+    assert quality["core"] == .5
+    assert quality["core_alpha1"] == .25
+    assert quality["per_task"]["a"]["evaluated_fraction_of_selected"] == .5
+    assert quality["per_task"]["a"]["selected_fraction_of_population"] == .2
+    assert quality["per_task"]["c"]["a_t"] is None
+    assert quality["per_task"]["c"]["n_skipped"] == 1
+    assert quality["stratified_estimate"] is None
+    result.stratified = SimpleNamespace(per_task={}, alpha=1., estimable=True,
+        se=.1, interval95=(.55, .95), c_at_alpha=lambda alpha: .75)
+    stratified = _quality_summary(result, table)["stratified_estimate"]
+    assert stratified["core_alpha1"] == .75
+    assert stratified["alpha"] == 1.
+    assert stratified["interval95"] == (.55, .95)
+    tasks["a"].N_t = 0
+    assert _quality_summary(result, table)["core_alpha1"] is None
+
+
+def test_benchmark_work_rates_use_each_run_and_actual_work():
+    from benchmarks.run import _work_summary
+    counts = dict(physical_tokens=12, logical_tokens=15, unique_tokens=10,
+                  shared_prefix_tokens_saved=5, scoring_events=6, questions_evaluated=2,
+                  scoring_candidate_projections=7, scoring_argmax=3)
+    work = _work_summary(counts, 2.)
+    assert work["padding_tokens"] == 2
+    assert work["shared_prefix_tokens_saved"] == 5
+    assert work["rates_per_second"]["executed_continuation_tokens"] == 3
+    assert work["rates_per_second"]["expanded_forwarded_tokens"] == 7.5
+    assert work["rates_per_second"]["questions_evaluated"] == 1
+    assert work["rates_per_second"]["scoring_candidate_projections"] == 3.5
+    assert all(value is None for value in _work_summary(counts, 0)["rates_per_second"].values())
+    assert _work_summary({}, 1)["padding_tokens"] is None
+
+
+def test_benchmark_profile_is_b1_only():
+    from benchmarks.run import parse_args
+    with pytest.raises(SystemExit):
+        parse_args(["--experiment", "r3", "--profile"])
+
+
+@pytest.mark.parametrize("warmups", [0, 1])
+def test_benchmark_profile_uses_existing_warmup_only(monkeypatch, tmp_path, warmups):
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    import benchmarks.run as runner
+
+    @dataclass
+    class Counts:
+        forwards: int = 1
+
+    run = runner.Runner(runner.parse_args(["--arms", "ordinary", "--profile",
+        "--repeats", "1", "--workdir", str(tmp_path), "--warmups", str(warmups)]))
+    run.arm_status = {"ordinary": "ok"}
+    run.adapter = SimpleNamespace(stats=SimpleNamespace(attention_calls=[]))
+    calls = []
+    result = SimpleNamespace(counts=Counts(), attention_backend_detail={}, scoring_backend_detail={},
+                             phase_seconds={"forward_attention": .01})
+    def arm(name, ds, *, audit, **kwargs):
+        calls.append((audit, kwargs))
+        return result
+    monkeypatch.setattr(run, "run_arm", arm)
+    monkeypatch.setattr(runner, "sync_device", lambda device: calls.append("sync"))
+    run.timing_pass(SimpleNamespace(task_table=[]))
+    assert bool(run.warmup_profiles) == bool(warmups)
+    timed = ["sync", (False, {}), "sync"]
+    if warmups:
+        assert calls == ["sync", (False, {"profile": True}), "sync", *timed]
+        assert run.warmup_profiles["ordinary"]["peak_memory_bytes"] is None
+    else:
+        assert calls == timed

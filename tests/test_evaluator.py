@@ -377,6 +377,7 @@ def test_rank_only_for_complete_shared_single_token_choices(tmp_path, model, tok
     assert rank.scoring == "rank" and rank.core == exact.core == core
     assert rank.counts.scoring_lse == exact.counts.scoring_lse - int(eligible)
     assert rank.counts.scoring_candidate_rows == (2 if eligible else 0)
+    assert rank.counts.scoring_candidate_projections == int(eligible)
     exact_audit = {r.question_id: r for r in exact.audit}
     for rec in rank.audit:
         native = reference[rec.question_id]
@@ -407,6 +408,57 @@ def test_rank_only_for_complete_shared_single_token_choices(tmp_path, model, tok
         inconsistent = replace(shifted, counts=replace(shifted.counts, scoring_candidate_rows=0))
         rejected = validate_audit({"rank": inconsistent, "packed": exact}, {}, ds, args, 64, tok.get_bos_token_id())
         assert any("proxy execution" in failure for failure in rejected["failures"])
+
+
+@pytest.mark.parametrize("strategy", ["ordinary", "packed"])
+def test_execution_work_and_opt_in_phases(prepared, model, tok, monkeypatch, strategy):
+    import core_eval.evaluator as evaluator
+    from types import SimpleNamespace
+
+    physical, argmax_states = [], []
+    argmax = torch.Tensor.argmax
+
+    def record_argmax(tensor, *args, **kwargs):
+        argmax_states.append(tensor.shape[0])
+        return argmax(tensor, *args, **kwargs)
+
+    hook = model.model.register_forward_pre_hook(
+        lambda module, args, kwargs: physical.append(kwargs["input_ids"].numel()), with_kwargs=True)
+    monkeypatch.setattr(torch.Tensor, "argmax", record_argmax)
+    try:
+        profiled = evaluate(model, tok, prepared, device="cpu", strategy=strategy, profile=True)
+    finally:
+        hook.remove()
+    assert profiled.counts.physical_tokens == sum(physical)
+    assert profiled.counts.scoring_argmax == sum(argmax_states) > 0
+    if strategy == "ordinary":
+        assert profiled.counts.physical_tokens > profiled.counts.unique_tokens  # real right padding
+        assert profiled.counts.shared_prefix_tokens_saved == 0
+    else:
+        assert profiled.counts.physical_tokens == profiled.counts.unique_tokens
+        assert profiled.counts.shared_prefix_tokens_saved == (
+            profiled.counts.logical_tokens - profiled.counts.unique_tokens)
+    assert profiled.counts.scoring_candidate_projections == 0
+    assert set(profiled.phase_seconds) == {
+        "data_loading", "backend_setup", "collation_layout", "input_lowering_transfer",
+        "forward_attention", "output_scoring", "result_collection",
+    }
+    assert all(math.isfinite(seconds) and seconds >= 0 for seconds in profiled.phase_seconds.values())
+    monkeypatch.setattr(evaluator, "time", SimpleNamespace(
+        perf_counter=lambda: pytest.fail("default evaluation read a phase timer")))
+    plain = evaluate(model, tok, prepared, device="cpu", strategy=strategy)
+    assert plain.phase_seconds is None
+    assert plain.core == profiled.core and plain.counts == profiled.counts
+
+
+def test_packed_prefix_savings_include_forwarded_unscorable_rows(prepared, model, tok):
+    prepared.score_start[0] = prepared.score_end[0]
+    result = evaluate(model, tok, prepared, device="cpu", strategy="packed")
+    counts = result.counts
+    assert counts.questions_skipped == 1 and counts.rows == prepared.n_rows
+    unshared_tokens = sum(row.length for row in prepared.rows())
+    assert counts.shared_prefix_tokens_saved == unshared_tokens - counts.physical_tokens > 0
+    assert counts.logical_tokens < unshared_tokens
 
 
 def test_mixed_batch_reuses_exact_projection_for_greedy(prepared, model, tok, monkeypatch):
@@ -903,7 +955,11 @@ def test_strict_combine_reconciles_skips_and_empty_ranks(tmp_path, model, tok):
     assert combine_results([single]).core == single.core
     ranks = [evaluate(model, tok, ds, device="cpu", max_context=8, rank_id=r, world_size=3, audit=True)
              for r in range(3)]
-    combined = combine_results(ranks)
+    combined = combine_results(list(reversed(ranks)))
+    for key in ("physical_tokens", "scoring_candidate_projections", "scoring_argmax",
+                "shared_prefix_tokens_saved"):
+        assert getattr(combined.counts, key) == sum(getattr(r.counts, key) for r in ranks)
+        assert getattr(ranks[2].counts, key) == 0
     assert combined.counts.questions_evaluated == len(combined.audit) == 1
     assert [s["question_id"] for s in combined.skipped] == ["lmq/0"]
     assert not ranks[2].per_task and not ranks[2].skipped

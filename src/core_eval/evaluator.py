@@ -26,6 +26,7 @@ import hashlib
 import json
 import math
 import os
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Mapping, Optional, Sequence
@@ -242,6 +243,10 @@ class ExecutionCounts:
     scoring_events: int = 0
     scoring_states: int = 0
     scoring_candidate_rows: int = 0
+    physical_tokens: int = 0  # actual B*W trunk inputs, including right padding
+    scoring_candidate_projections: int = 0  # candidate-only projection calls
+    scoring_argmax: int = 0  # full-vocabulary state argmax reductions actually executed
+    shared_prefix_tokens_saved: int = 0  # removed repeated prefix positions on executed batches
 
 
 @dataclass
@@ -302,6 +307,8 @@ class EvalResult:
     selection: str = "stock"                        # "stock" | "stratified" (R2 opt-in)
     stratified: Optional[StratifiedReport] = None   # R2 opt-in report
     weighted: Optional[dict] = None                 # {"alpha", "C_alpha", "weights", "label"}
+
+    phase_seconds: Optional[dict[str, float]] = None  # opt-in unsynchronized host wall time
 
     def core_at_alpha(self, alpha: float) -> float:
         """Recompute the opt-in weighted CORE ``C_alpha`` for another alpha from
@@ -466,6 +473,7 @@ def _run_batches(
     scoring: str,
     audit: bool,
     capture_logits: bool,
+    phases: Optional[dict[str, float]] = None,
 ):
     """Plan, execute and score all batches of this rank (ordinary or packed).
 
@@ -480,6 +488,8 @@ def _run_batches(
     ``(question_id, match_tensor, greedy_tensor)`` — everything stays on
     device until the final aggregate sync in :func:`evaluate`.
     """
+    if phases is not None:
+        started = time.perf_counter()
     if strategy == "packed":
         batches = plan_packed(rows, max_rows=max_rows, max_context=max_context, max_width=max_width)
     else:
@@ -500,6 +510,9 @@ def _run_batches(
     planned_rows = (Counter(m.question_id for batch in batches for m in batch.row_meta)
                     if scoring == "rank" and strategy == "packed" else {})
 
+    if phases is not None:
+        phases["collation_layout"] += time.perf_counter() - started
+        started = time.perf_counter()
     scoring_audit = ScoringAudit()
     option_records: list[tuple[str, int, str, torch.Tensor]] = []
     lm_records: list[tuple[str, torch.Tensor, torch.Tensor]] = []
@@ -512,7 +525,11 @@ def _run_batches(
     trunk_before = adapter.stats.trunk_calls
     attn_before = len(adapter.stats.attention_calls)
 
+    if phases is not None:
+        phases["result_collection"] += time.perf_counter() - started
     for bi, batch in enumerate(batches):
+        if phases is not None:
+            started = time.perf_counter()
         packed = isinstance(batch, PackedBatch)
         B, W = (1, batch.physical_width) if packed else batch.input_ids.shape
         seg = batch.segments if packed else None
@@ -521,6 +538,7 @@ def _run_batches(
         target_positions: list[int] = []
         offset = 0
         logical = 0 if packed else batch.logical_tokens
+        unscorable_tokens = 0
         for r, m in enumerate(batch.row_meta):
             if m.cropped:
                 cropped.append({
@@ -529,6 +547,9 @@ def _run_batches(
                 })
             if m.score_end <= m.score_start:
                 unscorable_qids.add(m.question_id)
+                if packed:
+                    s, e, pl = (int(x) for x in seg[m.segment])
+                    unscorable_tokens += (e - s) + pl
                 continue
             if packed:
                 s, e, pl = (int(x) for x in seg[m.segment])
@@ -542,6 +563,8 @@ def _run_batches(
             row_slice[r] = (offset, offset + n)
             offset += n
         if not row_slice:
+            if phases is not None:
+                phases["input_lowering_transfer"] += time.perf_counter() - started
             continue  # no scorable rows: no forward or head
 
         ids = batch.input_ids.to(device=device, dtype=torch.long).reshape(B, W)
@@ -553,11 +576,17 @@ def _run_batches(
             target_indices = torch.tensor(target_positions, dtype=torch.long, device=device)
             keys = target_indices - 1
         targets = ids.reshape(-1)[target_indices]
+        counts.physical_tokens += B * W
         counts.rows += batch.n_rows
         counts.logical_tokens += logical
         counts.unique_tokens += W if packed else logical
+        if packed:
+            counts.shared_prefix_tokens_saved += logical + unscorable_tokens - W
         counts.max_width = max(counts.max_width, W)
 
+        if phases is not None:
+            phases["input_lowering_transfer"] += time.perf_counter() - started
+            started = time.perf_counter()
         # Bind once per physical batch; retain the monkeypatchable Torch oracle.
         if attn_backend.name in ("metal", "fa4-mask", "fa4-sparse"):
             op = attn_backend.op_for_batch(
@@ -565,7 +594,13 @@ def _run_batches(
                 n_rows=B, row_width=W, device=device)
         else:
             op = shared_prefix_attn if attn_backend.name == "torch" else None
+        if phases is not None:
+            phases["backend_setup"] += time.perf_counter() - started
+            started = time.perf_counter()
         out = adapter.forward_hidden(ids, positions=pos, segments=seg, attention_op=op)
+        if phases is not None:
+            phases["forward_attention"] += time.perf_counter() - started
+            started = time.perf_counter()
         # ordinary (B, W, D); packed (1, T, D): ONE native trunk forward per batch;
         # selected predictor states deduplicated by the adapter (same op for both
         # strategies — a shared predictor is projected exactly once)
@@ -624,6 +659,7 @@ def _run_batches(
                                         mode=mode, audit=scoring_audit)
             if mode == "exact" and scoring_audit.greedy_states is not None:
                 lm_predictions = scoring_audit.greedy_tokens
+                counts.scoring_argmax += int(pass_hidden.shape[0])
             counts.head_calls += 1
             counts.projected_states += int(pass_hidden.shape[0])
             for r, score in zip(pass_rows, means):
@@ -647,6 +683,7 @@ def _run_batches(
                 lm_predictions = sc_backend.lm_argmax(hidden_u[lm_states], head)[lm_inverse]
                 counts.head_calls += 1
                 counts.projected_states += int(lm_states.numel())
+                counts.scoring_argmax += int(lm_states.numel())
             match = lm_predictions == lm_pairs[:, 1]
             off = 0
             for qid, r, ev in lm_parts:
@@ -676,6 +713,11 @@ def _run_batches(
             for qid, nlls in nlls_by_q.items():
                 audit_parts[qid]["nlls"].extend(nlls.tolist())
 
+        if phases is not None:
+            phases["output_scoring"] += time.perf_counter() - started
+
+    if phases is not None:
+        started = time.perf_counter()
     counts.forwards = adapter.stats.trunk_calls - trunk_before
     counts.attention_calls = len(adapter.stats.attention_calls) - attn_before
     # I2: actual scoring work executed by the resolved backend (not planned):
@@ -685,12 +727,15 @@ def _run_batches(
     counts.scoring_events = scoring_audit.n_events
     counts.scoring_states = scoring_audit.n_states_projected
     counts.scoring_candidate_rows = scoring_audit.n_candidate_rows_projected
+    counts.scoring_candidate_projections = scoring_audit.n_candidate_projections
     counts.cropped_rows = len(cropped)
     counts.questions_skipped = len(unscorable_qids)
     for q in sorted(unscorable_qids):
         skipped.append({"question_id": q, "reason": "unscorable: empty scored span after crop"})
     option_records = [r for r in option_records if r[0] not in unscorable_qids]
     lm_records = [r for r in lm_records if r[0] not in unscorable_qids]
+    if phases is not None:
+        phases["result_collection"] += time.perf_counter() - started
     return option_records, lm_records, skipped, cropped, counts, audit_parts, batch_logits, batches
 
 
@@ -1005,6 +1050,7 @@ def evaluate(
     stratified_cap: int | None = None,
     alpha: float | None = None,
     allow_metal_jit: bool | None = None,
+    profile: bool = False,
 ) -> EvalResult:
     """Evaluate an in-memory causal LM on one prepared CORE dataset/config.
 
@@ -1044,6 +1090,13 @@ def evaluate(
     with the kernel dispatch counts).  Both strategies (ordinary and packed)
     use the SAME scoring op — no fork.
 
+    On CPU, ``profile=True`` records host wall-clock phase seconds without
+    extra inference. Default evaluation adds no phase timer reads. Data loading includes
+    validation of supplied prepared inputs. Forward time includes
+    native attention; output scoring includes selected-state lowering and optional
+    audit materialization. Accelerator calls leave phase_seconds=None even when
+    requested; these CPU diagnostics are not device execution timings.
+
     ``scoring="rank"`` opts into candidate-only ranking for complete packed
     MC/schema questions whose single-token choices share one physical predictor
     state. Other questions use exact NLL. Audit ``score_kind`` labels each
@@ -1059,6 +1112,13 @@ def evaluate(
     equal-task CORE; recompute any alpha later via :meth:`EvalResult.core_at_alpha`
     without inference).
     """
+    profile = profile and torch.device(device).type == "cpu"
+    phases = ({key: 0.0 for key in (
+        "data_loading", "backend_setup", "collation_layout", "input_lowering_transfer",
+        "forward_attention", "output_scoring", "result_collection",
+    )} if profile else None)
+    if profile:
+        started = time.perf_counter()
     if strategy not in ("ordinary", "packed"):
         raise EvaluatorError(f"strategy must be 'ordinary' or 'packed', got {strategy!r}")
     if attention_backend not in ("torch", "native", "metal", "fa4-mask", "fa4-sparse"):
@@ -1127,9 +1187,15 @@ def evaluate(
     ctx = min(int(max_context), model_cap)  # crops are recorded, never silent
 
     # -- one prepared dataset/config through the D2/D3 runtime loader ------- #
+    if profile:
+        phases["backend_setup"] += time.perf_counter() - started
+        started = time.perf_counter()
     ds, config, warnings, load, source_root = _load_dataset(
         dataset, tokenizer, cap, ctx, strict, rank_id
     )
+    if profile:
+        phases["data_loading"] += time.perf_counter() - started
+        started = time.perf_counter()
     load["effective_context"] = ctx
 
     # -- R2 opt-in: load + validate the rank sidecar and select nested ranks - #
@@ -1232,6 +1298,9 @@ def evaluate(
     # native Metal op (MPS only).  Unknown names were rejected above;
     # unsupported hardware/config raises UnsupportedBackendError here with the
     # original load error chained (strict: surfaced, never silently replaced).
+    if profile:
+        phases["result_collection"] += time.perf_counter() - started
+        started = time.perf_counter()
     attn_backend = get_attention_backend(
         attention_backend, device=dev, allow_metal_jit=allow_metal_jit, dtype=compute_dtype
     )
@@ -1247,10 +1316,15 @@ def evaluate(
     sc_backend = get_scoring_backend(scoring_backend, device=dev, strict=strict)
     head = _native_head(adapter, compute_dtype)
 
+    if profile:
+        phases["backend_setup"] += time.perf_counter() - started
+        started = time.perf_counter()
     capture_logits = audit and (
         int((ds.score_end - ds.score_start).sum()) * adapter.vocab_size <= _MAX_AUDIT_LOGIT_VALUES
     )
     # -- run with eval mode set and state restored on normal/exceptional exit - #
+    if profile:
+        phases["result_collection"] += time.perf_counter() - started
     with adapter.eval_mode(), torch.no_grad():
         (
             option_records,
@@ -1266,8 +1340,10 @@ def evaluate(
             device=dev, max_rows=max_rows, max_context=ctx, max_width=packed_width or ctx,
             pad_token_id=pad, strategy=strategy,
             attn_backend=attn_backend, sc_backend=sc_backend, scoring=scoring,
-            audit=audit, capture_logits=capture_logits,
+            audit=audit, capture_logits=capture_logits, phases=phases,
         )
+    if profile:
+        started = time.perf_counter()
     backend_detail = attn_backend.stats()
     scoring_detail = sc_backend.stats()
     scoring_detail["requested"] = scoring_backend  # actual used backend is scoring_detail["backend"]
@@ -1410,7 +1486,10 @@ def evaluate(
                 )
             )
 
+    if profile:
+        phases["result_collection"] += time.perf_counter() - started
     return EvalResult(
+        phase_seconds=phases,
         core=core,
         per_task=per_task,
         counts=counts,
@@ -1547,8 +1626,9 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
         c = r.counts
         for f in ("batches", "forwards", "head_calls", "projected_states", "attention_calls",
                   "rows", "questions_evaluated", "questions_skipped", "cropped_rows",
-                  "logical_tokens", "unique_tokens",
-                  "scoring_lse", "scoring_events", "scoring_states", "scoring_candidate_rows"):
+                  "logical_tokens", "unique_tokens", "physical_tokens",
+                  "scoring_lse", "scoring_events", "scoring_states", "scoring_candidate_rows",
+                  "scoring_candidate_projections", "scoring_argmax", "shared_prefix_tokens_saved"):
             setattr(counts, f, getattr(counts, f) + getattr(c, f))
         counts.max_width = max(counts.max_width, c.max_width)
 

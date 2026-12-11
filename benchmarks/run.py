@@ -542,6 +542,8 @@ class Runner:
         self.reference_geometry = {}
         self.timing = {}
         self.timed_counts = {}
+        self.timed_results = {}
+        self.warmup_profiles = {}
         self.setup_seconds = {}
         self.load_report = None
 
@@ -623,7 +625,7 @@ class Runner:
         for rep in range(a.repeats):
             cdir = cache_root / f"cold-{rep}"  # fresh empty dir -> guaranteed cold miss
             for samples, stats in ((cold, cold_stats), (warm, warm_stats)):
-                load_stats = LoadStats()
+                load_stats = LoadStats(tokenize_seconds=0.0) if a.profile else LoadStats()
                 sync_device(self.device)
                 t0 = time.perf_counter()
                 ds = D.load_prepared(
@@ -657,6 +659,14 @@ class Runner:
             "cold_stats": [{k: cold_stats[-1][k] for k in
                             ("cache_hit", "parquet_rows_read", "tokenize_calls", "cache_writes",
                              "backend", "load_seconds")}],
+            "phase_measurement": {
+                "profiled": a.profile,
+                "cold_tokenize_seconds": cold_stats[-1].get("tokenize_seconds"),
+                "warm_tokenize_seconds": warm_stats[-1].get("tokenize_seconds"),
+                "cold_collation_seconds": None,
+                "collation_reason": "load_prepared does not collate; collation/layout belongs to prepared-input evaluation",
+                "warm_tokenize_calls": warm_stats[-1]["tokenize_calls"],
+            },
             "warm_stats": [{k: warm_stats[-1][k] for k in
                             ("cache_hit", "parquet_rows_read", "tokenize_calls", "cache_writes",
                              "backend", "load_seconds")}],
@@ -670,7 +680,7 @@ class Runner:
 
     # -- one arm execution --------------------------------------------------- #
 
-    def run_arm(self, name: str, ds, *, audit: bool):
+    def run_arm(self, name: str, ds, *, audit: bool, profile=False):
         a = self.args
         spec = ARM_SPECS[name]
         ctx = min(a.max_context, int(self.adapter.capabilities.max_context))
@@ -681,17 +691,18 @@ class Runner:
             scoring=spec["scoring"], scoring_backend=spec.get("scoring_backend", "torch"),
             strict=True, audit=audit,
         )
+        profile_options = {"profile": True} if profile else {}
         # actual substituted-attention call instrumentation (host-side only)
         attn_before = len(self.adapter.stats.attention_calls)
         if spec["kind"] == "reference":
             res = native_reference(self.adapter, ds, max_rows=a.max_rows,
-                                   max_context=ctx, audit=audit)
+                                   max_context=ctx, audit=audit, **profile_options)
         elif audit and self.device.type == "cpu" and a.dtype == "bfloat16":
             with observe_geometry(spec["strategy"], self.adapter) as geometry:
                 res = evaluate(**common)
             self.reference_geometry[name] = geometry
         else:
-            res = evaluate(**common)
+            res = evaluate(**common, **profile_options)
         if not audit:
             return res
         calls = self.adapter.stats.attention_calls[attn_before:]
@@ -763,9 +774,26 @@ class Runner:
         a = self.args
         ok_arms = [n for n in a.arms if self.arm_status.get(n) == "ok"]
         # setup/JIT separation: one full untimed warmup pass over all arms first
-        for _ in range(a.warmups):
+        for warmup in range(a.warmups):
             for name in ok_arms:
-                self.run_arm(name, ds, audit=False)
+                if a.profile and warmup == 0:
+                    cuda_peak = self.device.type == "cuda"
+                    sync_device(self.device)
+                    if cuda_peak:
+                        torch.cuda.reset_peak_memory_stats(self.device)
+                    t0 = time.perf_counter()
+                    result = (self.run_arm(name, ds, audit=False, profile=True)
+                              if self.device.type == "cpu" else self.run_arm(name, ds, audit=False))
+                    sync_device(self.device)
+                    self.warmup_profiles[name] = {
+                        "wall_seconds": time.perf_counter() - t0,
+                        "phase_seconds": result.phase_seconds,
+                        "peak_memory_bytes": torch.cuda.max_memory_allocated(self.device) if cuda_peak else None,
+                        "peak_memory_scope": "absolute PyTorch CUDA allocator peak including live model; excludes external allocations" if cuda_peak else None,
+                        "peak_memory_unavailable_reason": None if cuda_peak else "CPU/MPS absolute peak allocator memory is not measured",
+                    }
+                else:
+                    self.run_arm(name, ds, audit=False)
         samples = {name: [] for name in ok_arms}
         counts = {}
         timed_runs = {name: [] for name in ok_arms}
@@ -780,6 +808,7 @@ class Runner:
                 t1 = time.perf_counter()
                 samples[name].append(t1 - t0)
                 counts[name] = asdict(res.counts)
+                self.timed_results[name] = res
                 calls = self.adapter.stats.attention_calls[attn_before:]
                 evidence = {}
                 for key, detail in (("attention", res.attention_backend_detail),
@@ -791,6 +820,7 @@ class Runner:
                                      "probe_kernel_calls": probe_calls}
                 timed_runs[name].append({
                     "counts": counts[name], "backend_calls": evidence,
+                    "seconds": t1 - t0,
                     "attention": {"op_calls": len(calls),
                                   "query_tokens_executed": sum(int(c["T"]) for c in calls)},
                 })
@@ -828,7 +858,36 @@ class Runner:
             if name in self.timing:
                 entry["timing_seconds"] = self.timing[name]
                 entry["timed_counts"] = self.timed_counts[name]
-                entry["timed_runs"] = self.timed_runs[name]
+                entry["quality"] = {"source": "last timed unaudited run",
+                                    **_quality_summary(self.timed_results[name], ds.task_table)}
+                runs = [{
+                    **run,
+                    "work": _work_summary(run["counts"], run["seconds"]),
+                    "linear_head_estimate": _dense_head_estimate(
+                        self.adapter, run["counts"], run["backend_calls"]["scoring"]["backend"],
+                        self.device, ARM_SPECS[name]["kind"] == "reference"),
+                } for run in self.timed_runs[name]]
+                entry["timed_runs"] = runs
+                entry["work"] = {
+                    **{key: runs[-1]["work"][key] for key in ("padding_tokens", "shared_prefix_tokens_saved")},
+                    "rates_per_second": {
+                        key: statistics.median(values) if (values := [run["work"]["rates_per_second"][key]
+                            for run in runs if run["work"]["rates_per_second"][key] is not None]) else None
+                        for key in runs[0]["work"]["rates_per_second"]},
+                    "aggregation": "median of per-run count/seconds rates; token accounting from last timed run",
+                }
+                profile = self.warmup_profiles.get(name)
+                entry["profile"] = {
+                    "requested": self.args.profile, "source": "first existing untimed non-audit warmup",
+                    "warmup": profile,
+                    "phase_unavailable_reason": (None if profile and profile["phase_seconds"] is not None else
+                        "not requested, no existing warmup, or CPU phase clocks unavailable on this device"),
+                }
+                if self.load_report is not None:
+                    entry["estimated_cache_plus_evaluation_seconds"] = {
+                        kind: _timing_dict([load + run["seconds"] for load, run in
+                                           zip(self.load_report[f"{kind}_seconds"]["individuals"], runs)])
+                        for kind in ("cold", "warm")}
             arms[name] = entry
         # packed-vs-ordinary accounting on identical inputs (same logical tokens)
         packing = {}
@@ -889,6 +948,11 @@ class Runner:
                                  "--warmups untimed passes all precede timed runs",
                 "timed_scope": "end-to-end arm latency, including per-evaluation backend loading and "
                                "hardware probes; probe calls are counted separately from workload calls",
+                "timed_input": "already prepared dataset; excludes raw artifact loading and tokenization",
+                "estimated_cache_plus_evaluation_scope": "sum of same-index load and arm repetitions, measured separately; "
+                    "excludes setup/warmups and is neither contiguous latency nor trainer pause",
+                "profiling": "opt-in CPU perf_counter wall clocks on first existing untimed non-audit warmup; "
+                    "no extra forward when warmups=0; native forward includes its full head",
                 "interleaving": "repetition-outer / arm-inner matched repeats (no cold-first bias)",
                 "report": "median AND individuals per arm and per cold/warm load",
                 "actual_counts": "forwards, head_calls, attention op calls + query tokens, rows, "
@@ -900,8 +964,28 @@ class Runner:
                 "results_location": "git-ignored .tmp workdir only; nothing checked in",
             },
             "setup_seconds": self.setup_seconds,
-            "model": ({"checkpoint": self.args.checkpoint, "dtype": str(next(self.model.parameters()).dtype)}
-                      if ds is not None else None),
+            "work_definitions": {
+                "rates": "per-run actual counts divided by that run's seconds, then median; no audit counts",
+                "expanded_forwarded_tokens": "unique_tokens + shared_prefix_tokens_saved; actual forwarded tokens expanded over branches",
+                "scoring_events": "executed continuation scoring events, including work on questions later skipped; "
+                    "questions_evaluated is the separate useful-question denominator",
+                "padding_tokens": "physical_tokens - unique_tokens; physical is actual B*W including padding",
+                "shared_prefix_tokens_saved": "actual logical prefix tokens avoided by sharing, including skipped-row accounting",
+                "logical_tokens": "legacy logical row tokens; packed counts omit unscorable rows",
+                "scoring_candidate_rows": "distinct candidate vocabulary rows; candidate projections and LSE/argmax "
+                    "state counts are separate actual work counters",
+            },
+            "unavailable_measurements": {
+                "compilation_seconds": None,
+                "compilation_reason": "not measured separately; first warmup/backend setup may include probes or initialization, not necessarily compilation",
+                "trainer_pause_seconds": None, "total_flops": None, "hardware_activity": None,
+                "tflops_per_second": None, "mfu": None,
+                "reason": "no complete operation model, hardware trace/peak, or surrounding trainer measurement",
+            },
+            "model": ({"checkpoint": self.args.checkpoint, "dtype": str(next(self.model.parameters()).dtype),
+                       "query_heads": self.model.config.num_attention_heads,
+                       "key_value_heads": self.model.config.num_key_value_heads,
+                       "head_dim": self.model.config.head_dim} if ds is not None else None),
             "artifact": None if ds is None else {
                 "path": str(self.artifact), "config": self.config,
                 "n_rows": ds.n_rows, "n_questions": len(set(ds.question_ids)),
@@ -967,6 +1051,94 @@ def _timing_dict(samples):
         "min": min(samples),
         "max": max(samples),
         "spread": max(samples) - min(samples),
+    }
+
+
+def _quality_summary(result, task_table=None):
+    """Stock sample scores and optional design-based estimates are distinct."""
+    table = {str(row["task"]): row for row in
+             (task_table if task_table is not None else result.load.get("task_table", []))}
+    selected = result.load.get("selected_counts", {})
+    skips = Counter(row["task"] for row in result.skipped)
+    stratified = result.stratified
+    estimates = stratified.per_task if stratified else {}
+    tasks = dict.fromkeys([*table, *result.per_task, *estimates, *skips])
+    per_task = {}
+    for task in tasks:
+        raw, estimate = result.per_task.get(task), estimates.get(task)
+        population = (estimate.N_t if estimate else table.get(task, {}).get("N_t", raw.N_t if raw else None))
+        population = population if population is not None and population > 0 else None
+        n_selected = (estimate.n_selected if estimate else selected.get(task,
+                      table.get(task, {}).get("n_selected", raw.n_selected if raw else None)))
+        n_evaluated = raw.n_evaluated if raw else 0
+        per_task[task] = {
+            "N_t": population, "n_selected": n_selected, "n_evaluated": n_evaluated,
+            "n_correct": raw.n_correct if raw else 0, "n_skipped": skips[task],
+            "a_t": raw.a_t if raw else None, "c_t": raw.c_t if raw else None,
+            "selected_fraction_of_population": n_selected / population if population and n_selected is not None else None,
+            "evaluated_fraction_of_population": n_evaluated / population if population else None,
+            "evaluated_fraction_of_selected": n_evaluated / n_selected if n_selected else None,
+        }
+        if estimate:
+            per_task[task]["stratified_estimate"] = {
+                "a_hat_t": estimate.a_hat_t, "c_t": estimate.c_t,
+                "covered_stratum_population_fraction": estimate.coverage,
+                "complete": estimate.complete, "var_a": estimate.var_a,
+                "var_reason": estimate.var_reason,
+            }
+    evaluated = [raw for raw in result.per_task.values() if raw.n_evaluated > 0]
+    weighted_available = bool(evaluated) and all(
+        raw.N_t is not None and raw.N_t > 0 for raw in evaluated)
+    return {
+        "selection": result.selection, "core": result.core,
+        "core_alpha1": result.core_at_alpha(1.0) if weighted_available else None,
+        "core_alpha1_unavailable_reason": None if weighted_available else "no evaluated tasks or missing positive population sizes",
+        "score_scope": "stock sample accuracy and centered CORE over evaluated tasks; alpha1 weights use full populations",
+        "per_task": per_task,
+        "stratified_estimate": ({
+            "core_alpha0": stratified.c_at_alpha(0.0),
+            "core_alpha1": stratified.c_at_alpha(1.0) if weighted_available else None,
+            "alpha": stratified.alpha, "estimable": stratified.estimable, "se": stratified.se,
+            "interval95": stratified.interval95,
+        } if stratified else None),
+        "uncertainty_scope": ("design-based stratified sampling uncertainty" if stratified else
+                              "stock protocol: no sampling uncertainty estimated"),
+    }
+
+
+def _work_summary(counts, seconds):
+    """Rates use this run's measured wall time and actual executed work."""
+    valid_time = seconds is not None and math.isfinite(seconds) and seconds > 0
+    physical, unique = counts.get("physical_tokens"), counts.get("unique_tokens")
+    work = {key: counts.get(key) for key in (
+        "questions_evaluated", "scoring_events", "physical_tokens", "logical_tokens", "unique_tokens",
+        "forwards", "head_calls", "projected_states", "scoring_lse", "scoring_candidate_rows",
+        "scoring_candidate_projections", "scoring_argmax", "shared_prefix_tokens_saved",
+    )}
+    work["executed_continuation_tokens"] = counts.get("scoring_events")
+    saved = counts.get("shared_prefix_tokens_saved")
+    work["expanded_forwarded_tokens"] = unique + saved if unique is not None and saved is not None else None
+    return {
+        "padding_tokens": physical - unique if physical is not None and unique is not None else None,
+        "shared_prefix_tokens_saved": saved,
+        "rates_per_second": {key: value / seconds if valid_time and value is not None else None
+                             for key, value in work.items()},
+    }
+
+
+def _dense_head_estimate(adapter, counts, scoring_backend, device, reference):
+    """Conventional multiply-add estimate for a proven dense linear head only."""
+    head = getattr(adapter.model, "lm_head", None)
+    available = (device.type == "cpu" and type(head) is torch.nn.Linear
+                 and scoring_backend == "torch" and counts["scoring_candidate_projections"] == 0)
+    rows = (head.weight.shape[0] if reference else adapter.vocab_size) if available else None
+    available = available and 0 < rows <= head.weight.shape[0]
+    return {
+        "flops": 2 * counts["projected_states"] * head.weight.shape[1] * rows if available else None,
+        "hidden_dim": head.weight.shape[1] if available else None,
+        "vocab_rows": rows if available else None,
+        "scope": "partial dense linear multiply-adds only; excludes trunk, input casts, bias, softcap and reductions",
+        "unavailable_reason": None if available else "requires CPU native/Torch dense linear work with no candidate projections",
     }
 
 
@@ -1549,6 +1721,7 @@ def _r3_stock_summary(result, seconds):
                       ("a_t", "c_t", "b_t", "N_t", "n_evaluated", "n_correct")}
                      for task, value in result.per_task.items()},
         "counts": asdict(result.counts), "seconds": seconds,
+        "quality": _quality_summary(result), "work": _work_summary(asdict(result.counts), seconds),
     }
 
 
@@ -1589,6 +1762,7 @@ def _r3_cell_record(res, arm, cap, seed, name, seconds):
         "n_population": st.n_population if st else None,
         "per_task": per_task,
         "counts": asdict(res.counts),
+        "quality": _quality_summary(res), "work": _work_summary(asdict(res.counts), seconds),
         "warnings": res.warnings,
     }
 
@@ -1911,7 +2085,8 @@ def run_r3(args) -> int:
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git": _git_info(),
         "args": vars(args),
-        "model": {"dtype": model_dtype},
+        "model": {"dtype": model_dtype, "query_heads": args.heads, "key_value_heads": args.kv_heads,
+                  "head_dim": args.head_dim},
         "limits_enforced": {
             "max_layers": MAX_LAYERS, "max_dmodel_over_depth": MAX_DMODEL_OVER_DEPTH,
             "max_heads": MAX_HEADS, "max_rows_per_forward": MAX_ROWS_PER_FORWARD,
@@ -2002,6 +2177,8 @@ def parse_args(argv=None):
     p.add_argument("--max-context", type=int, default=MAX_LOGICAL_CONTEXT, help="token/logical-context budget")
     p.add_argument("--repeats", type=int, default=3, help="matched warm repetitions per arm/load (b1)")
     p.add_argument("--warmups", type=int, default=1, help="untimed warmup passes per arm (setup/JIT separation) (b1)")
+    p.add_argument("--profile", action="store_true",
+                   help="profile first existing non-audit warmup (CPU phases/CUDA allocator peak) plus load tokenization (b1 only; no extra forwards)")
     p.add_argument("--arms", default="reference,ordinary,torch-oracle,packed",
                    help="comma-separated subset of: " + ",".join(ARM_SPECS) + " (b1)")
     p.add_argument("--reader", default="auto", choices=["auto", "python", "rust"],
@@ -2026,6 +2203,8 @@ def parse_args(argv=None):
                    help="R1 min_stratum_size for the stratified arm (r3): H_t = min(max_strata, N_t//min_stratum_size)")
     p.add_argument("--r3-embed-dim", type=int, default=48, help="supplied hashed-BoW embedding dim (r3)")
     args = p.parse_args(argv)
+    if args.profile and args.experiment != "b1":
+        p.error("--profile is B1-only; R3 cell timings and rates remain unprofiled")
 
     if args.workdir is None:
         args.workdir = str(REPO / ".tmp" / "codex" / args.experiment / "run1")

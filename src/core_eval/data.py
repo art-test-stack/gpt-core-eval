@@ -132,6 +132,7 @@ class LoadStats:
     fingerprint: str = ""
     rust_convert_seconds: float = 0.0
     load_seconds: float = 0.0
+    tokenize_seconds: float | None = None  # initialize to 0.0 to time encoder calls
 
 
 def load_manifest(root: str | os.PathLike, config: str) -> dict:
@@ -499,7 +500,12 @@ def _encode_batch(tokenizer, prompts: Sequence[str], bos: int, stats: LoadStats 
     if stats is not None:
         stats.tokenize_calls += 1
         stats.tokenized_sequences += len(prompts)
+    timed = stats is not None and stats.tokenize_seconds is not None
+    if timed:
+        started = time.perf_counter()
     encoded = encoder(prompts, **{keyword: None if keyword == "prepend" else False})
+    if timed:
+        stats.tokenize_seconds += time.perf_counter() - started
     try:
         sequences = encoded["input_ids"] if isinstance(encoded, Mapping) else encoded
         out = [[bos] + [int(token) for token in

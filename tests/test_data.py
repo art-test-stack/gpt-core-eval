@@ -249,12 +249,13 @@ def expected_prepared(tok: TinyTokenizer):
 
 def test_roundtrip_exact_and_warm_bypass(artifact, tok, tmp_path):
     cache = tmp_path / "cache"
-    s1 = LoadStats()
+    s1 = LoadStats(tokenize_seconds=0.0)
     ds1 = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache, stats=s1)
     assert s1.cache_hit is False and s1.cache_writes == 1
     assert s1.parquet_rows_read == len(tiny_rows())  # cold: parsed every rendered row
     assert s1.tokenize_calls == len(tiny_rows())  # one stock tokenizer call per example
     assert s1.tokenized_sequences == 3 + 2 + 2 + 2  # mc3 + mc2 + schema2 + lm2
+    assert 0.0 < s1.tokenize_seconds <= s1.load_seconds
 
     exp = expected_prepared(tok)
     assert ds1.n_rows == len(exp)
@@ -276,10 +277,11 @@ def test_roundtrip_exact_and_warm_bypass(artifact, tok, tmp_path):
     assert not list(cache.rglob("*.pt"))
 
     # warm hit: lookup before any parsing/tokenization (instrumented)
-    s2 = LoadStats()
+    s2 = LoadStats(tokenize_seconds=0.0)
     ds2 = load_prepared(artifact, "cap16", tokenizer=tok, cache_dir=cache, stats=s2)
     assert s2.cache_hit is True and s2.cache_writes == 0
     assert s2.parquet_rows_read == 0 and s2.tokenize_calls == 0 and s2.tokenized_sequences == 0
+    assert s2.tokenize_seconds == 0.0
     assert ds2.content_digest() == ds1.content_digest()
     assert ds2.file_sha256() == ds1.file_sha256()
     assert [ (r.question_id, r.option, list(r.token_ids), r.score_start, r.score_end, r.gold) for r in ds2.rows() ] == \

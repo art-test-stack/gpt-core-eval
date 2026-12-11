@@ -778,8 +778,8 @@ class Runner:
             for name in ok_arms:
                 if a.profile and warmup == 0:
                     cuda_peak = self.device.type == "cuda"
+                    sync_device(self.device)
                     if cuda_peak:
-                        sync_device(self.device)
                         torch.cuda.reset_peak_memory_stats(self.device)
                     t0 = time.perf_counter()
                     result = (self.run_arm(name, ds, audit=False, profile=True)
@@ -982,8 +982,10 @@ class Runner:
                 "tflops_per_second": None, "mfu": None,
                 "reason": "no complete operation model, hardware trace/peak, or surrounding trainer measurement",
             },
-            "model": ({"checkpoint": self.args.checkpoint, "dtype": str(next(self.model.parameters()).dtype)}
-                      if ds is not None else None),
+            "model": ({"checkpoint": self.args.checkpoint, "dtype": str(next(self.model.parameters()).dtype),
+                       "query_heads": self.model.config.num_attention_heads,
+                       "key_value_heads": self.model.config.num_key_value_heads,
+                       "head_dim": self.model.config.head_dim} if ds is not None else None),
             "artifact": None if ds is None else {
                 "path": str(self.artifact), "config": self.config,
                 "n_rows": ds.n_rows, "n_questions": len(set(ds.question_ids)),
@@ -2083,7 +2085,8 @@ def run_r3(args) -> int:
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "git": _git_info(),
         "args": vars(args),
-        "model": {"dtype": model_dtype},
+        "model": {"dtype": model_dtype, "query_heads": args.heads, "key_value_heads": args.kv_heads,
+                  "head_dim": args.head_dim},
         "limits_enforced": {
             "max_layers": MAX_LAYERS, "max_dmodel_over_depth": MAX_DMODEL_OVER_DEPTH,
             "max_heads": MAX_HEADS, "max_rows_per_forward": MAX_ROWS_PER_FORWARD,

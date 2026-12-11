@@ -1286,7 +1286,10 @@ def test_cpu_bf16_benchmark_matches_native(seed, kv_heads, tmp_path, monkeypatch
     if seed == 40 and kv_heads == 2:
         assert max(model_widths) <= 258 < max(attention_widths)
     report, = (tmp_path / "results").glob("*.json")
-    qualification = json.loads(report.read_text())["parity"]["per_arm"]
+    result = json.loads(report.read_text())
+    assert result["model"]["query_heads"] == 2
+    assert result["model"]["key_value_heads"] == kv_heads
+    qualification = result["parity"]["per_arm"]
     for arm in qualification.values():
         assert arm["nll_reference"] == "shape-matched-native"
         assert arm["max_token_nll_drift"] <= 1e-3
@@ -1511,10 +1514,12 @@ def test_benchmark_profile_uses_existing_warmup_only(monkeypatch, tmp_path, warm
         calls.append((audit, kwargs))
         return result
     monkeypatch.setattr(run, "run_arm", arm)
+    monkeypatch.setattr(runner, "sync_device", lambda device: calls.append("sync"))
     run.timing_pass(SimpleNamespace(task_table=[]))
-    assert len(calls) == 1 + warmups
-    assert calls[-1] == (False, {})
     assert bool(run.warmup_profiles) == bool(warmups)
+    timed = ["sync", (False, {}), "sync"]
     if warmups:
-        assert calls[0] == (False, {"profile": True})
+        assert calls == ["sync", (False, {"profile": True}), "sync", *timed]
         assert run.warmup_profiles["ordinary"]["peak_memory_bytes"] is None
+    else:
+        assert calls == timed

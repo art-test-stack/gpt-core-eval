@@ -433,8 +433,11 @@ def test_execution_work_and_opt_in_phases(prepared, model, tok, monkeypatch, str
     assert profiled.counts.scoring_argmax == sum(argmax_states) > 0
     if strategy == "ordinary":
         assert profiled.counts.physical_tokens > profiled.counts.unique_tokens  # real right padding
+        assert profiled.counts.shared_prefix_tokens_saved == 0
     else:
         assert profiled.counts.physical_tokens == profiled.counts.unique_tokens
+        assert profiled.counts.shared_prefix_tokens_saved == (
+            profiled.counts.logical_tokens - profiled.counts.unique_tokens)
     assert profiled.counts.scoring_candidate_projections == 0
     assert set(profiled.phase_seconds) == {
         "data_loading", "backend_setup", "collation_layout", "input_lowering_transfer",
@@ -446,6 +449,16 @@ def test_execution_work_and_opt_in_phases(prepared, model, tok, monkeypatch, str
     plain = evaluate(model, tok, prepared, device="cpu", strategy=strategy)
     assert plain.phase_seconds is None
     assert plain.core == profiled.core and plain.counts == profiled.counts
+
+
+def test_packed_prefix_savings_include_forwarded_unscorable_rows(prepared, model, tok):
+    prepared.score_start[0] = prepared.score_end[0]
+    result = evaluate(model, tok, prepared, device="cpu", strategy="packed")
+    counts = result.counts
+    assert counts.questions_skipped == 1 and counts.rows == prepared.n_rows
+    unshared_tokens = sum(row.length for row in prepared.rows())
+    assert counts.shared_prefix_tokens_saved == unshared_tokens - counts.physical_tokens > 0
+    assert counts.logical_tokens < unshared_tokens
 
 
 def test_mixed_batch_reuses_exact_projection_for_greedy(prepared, model, tok, monkeypatch):
@@ -943,7 +956,8 @@ def test_strict_combine_reconciles_skips_and_empty_ranks(tmp_path, model, tok):
     ranks = [evaluate(model, tok, ds, device="cpu", max_context=8, rank_id=r, world_size=3, audit=True)
              for r in range(3)]
     combined = combine_results(list(reversed(ranks)))
-    for key in ("physical_tokens", "scoring_candidate_projections", "scoring_argmax"):
+    for key in ("physical_tokens", "scoring_candidate_projections", "scoring_argmax",
+                "shared_prefix_tokens_saved"):
         assert getattr(combined.counts, key) == sum(getattr(r.counts, key) for r in ranks)
         assert getattr(ranks[2].counts, key) == 0
     assert combined.counts.questions_evaluated == len(combined.audit) == 1

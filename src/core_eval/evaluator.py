@@ -246,6 +246,7 @@ class ExecutionCounts:
     physical_tokens: int = 0  # actual B*W trunk inputs, including right padding
     scoring_candidate_projections: int = 0  # candidate-only projection calls
     scoring_argmax: int = 0  # full-vocabulary state argmax reductions actually executed
+    shared_prefix_tokens_saved: int = 0  # removed repeated prefix positions on executed batches
 
 
 @dataclass
@@ -537,6 +538,7 @@ def _run_batches(
         target_positions: list[int] = []
         offset = 0
         logical = 0 if packed else batch.logical_tokens
+        unscorable_tokens = 0
         for r, m in enumerate(batch.row_meta):
             if m.cropped:
                 cropped.append({
@@ -545,6 +547,9 @@ def _run_batches(
                 })
             if m.score_end <= m.score_start:
                 unscorable_qids.add(m.question_id)
+                if packed:
+                    s, e, pl = (int(x) for x in seg[m.segment])
+                    unscorable_tokens += (e - s) + pl
                 continue
             if packed:
                 s, e, pl = (int(x) for x in seg[m.segment])
@@ -575,6 +580,8 @@ def _run_batches(
         counts.rows += batch.n_rows
         counts.logical_tokens += logical
         counts.unique_tokens += W if packed else logical
+        if packed:
+            counts.shared_prefix_tokens_saved += logical + unscorable_tokens - W
         counts.max_width = max(counts.max_width, W)
 
         if phases is not None:
@@ -1621,7 +1628,7 @@ def combine_results(results: Sequence[EvalResult], *, strict: bool = True) -> Ev
                   "rows", "questions_evaluated", "questions_skipped", "cropped_rows",
                   "logical_tokens", "unique_tokens", "physical_tokens",
                   "scoring_lse", "scoring_events", "scoring_states", "scoring_candidate_rows",
-                  "scoring_candidate_projections", "scoring_argmax"):
+                  "scoring_candidate_projections", "scoring_argmax", "shared_prefix_tokens_saved"):
             setattr(counts, f, getattr(counts, f) + getattr(c, f))
         counts.max_width = max(counts.max_width, c.max_width)
 
